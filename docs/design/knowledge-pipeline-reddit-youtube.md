@@ -71,8 +71,10 @@ pub trait Source {
 
 - The ledger `Entry.id: u64` becomes `key: ItemKey`. Existing Raindrop
   lines (bare `id`) are read as `raindrop/<id>`, so no ledger rewrite.
-- The sink writes `raw/<source>/<id>.md`, the layout the move into
-  remind-me already expects (#763: "without re-clipping").
+- The sink writes `raw/<source>/<id>.md`. Batch 1's default folder is
+  already `~/knowledge/raw/raindrop/` (#1310), so no Raindrop file moves;
+  if Nano chose another folder, the existing files stay where they are
+  and only new sources use the per-source layout.
 - Frontmatter gains `source_kind` and `source_id`; `raindrop_id` stays for
   Raindrop files so nothing written by batch 1 changes.
 - Renderers are pure (data in, markdown out) and live in `dbs-clip` next
@@ -81,7 +83,10 @@ pub trait Source {
 - Acquisition stays in the existing connector crates. The pipeline
   adapters call their pure mapping functions (`record_from_child`,
   the yt-dlp entry mapping) and their acquisition scripts; nothing is
-  duplicated and no new third-party dependency is added.
+  duplicated and no new third-party dependency is added (the optional
+  speech-to-text in Q3(b) is the one exception and needs Nano's yes).
+- Redaction applies unchanged when these files are ingested into
+  remind-me (#1311): Reddit and YouTube text gets no exemption.
 
 ## 3. Sources
 
@@ -209,11 +214,14 @@ ingest + distill like a Raindrop clip.
 ## 5. Questions for Nano
 
 1. **Followed subreddits:** (a) top 5 a week per subreddit, raw kept 90
-   days *(recommended)*; (b) every new post; (c) not now, saved items only.
+   days *(recommended; this approves the 90-day automatic deletion of raw
+   followed-subreddit threads in the rusty_dbs raw folder, not in
+   remind-me)*; (b) every new post; (c) not now, saved items only.
 2. **YouTube subscriptions:** (a) allowlisted channels get transcripts,
    the rest metadata only *(recommended)*; (b) every upload with a
    transcript; (c) not now, Liked and Watch Later only.
 3. **No captions:** (a) skip and record *(recommended)*; (b) local
-   speech-to-text for Liked and Watch Later.
+   speech-to-text for Liked and Watch Later (adds whisper.cpp or
+   faster-whisper and a model: a new dependency).
 4. **Reddit backlog:** request the Reddit data export once so saves older
    than the newest ~1,000 can be recovered and the cap measured. Yes/no.
