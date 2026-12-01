@@ -71,9 +71,35 @@ _FETCH_JS = (
 )
 
 
+# The www.reddit.com document the same-origin fetches run in. Reddit
+# serves it behind a JavaScript bot check that redirects to
+# `/?js_challenge=1&solution=...` just after load; passing it is what
+# lets the fetches through, so the page must be the real home page, and a
+# fetch that the redirect interrupts ("Execution context was destroyed")
+# is retried once the page settles.
+_ANCHOR_URL = "https://www.reddit.com/"
+_NAVIGATION_RETRIES = 3
+# Reddit's login cookie: without it the profile isn't signed in.
+_LOGIN_COOKIE = "reddit_session"
+
+
 def _page_get(page: Any, url: str) -> tuple[int, str]:
-    payload = page.evaluate(_FETCH_JS, url)
-    return int(payload["status"]), payload["text"]
+    """GET `url` from inside the page, retried if the page navigates mid-fetch."""
+    for attempt in range(_NAVIGATION_RETRIES):
+        try:
+            payload = page.evaluate(_FETCH_JS, url)
+            return int(payload["status"]), payload["text"]
+        except Exception as exc:  # noqa: BLE001 - only navigation is retried
+            if "Execution context was destroyed" not in str(exc):
+                raise
+            if attempt == _NAVIGATION_RETRIES - 1:
+                raise
+            # Let the navigation finish; then make sure the page is back
+            # on reddit.com, where the session cookies apply.
+            page.wait_for_load_state("load")
+            if not page.url.startswith("https://www.reddit.com/"):
+                page.goto(_ANCHOR_URL, wait_until="load")
+    raise AssertionError("unreachable")
 
 
 def _check_status(status: int, url: str) -> None:
@@ -92,6 +118,17 @@ def _check_status(status: int, url: str) -> None:
     if status == 429:
         _fail("rate_limited", f"reddit: rate-limited (HTTP 429) at {url}")
     _fail("transient", f"reddit: HTTP {status} from {url}")
+
+
+def _require_login_cookie(context: Any) -> None:
+    names = {c["name"] for c in context.cookies("https://www.reddit.com")}
+    if _LOGIN_COOKIE not in names:
+        _fail(
+            "auth",
+            "the captured Reddit session isn't signed in (no reddit_session "
+            "cookie) -- re-run the 'Reddit login' capture, and make sure "
+            "reddit.com shows you signed in BEFORE closing the window.",
+        )
 
 
 def _verify_login(page: Any) -> str:
@@ -151,7 +188,9 @@ def main() -> None:
     if len(sys.argv) != 5:
         _fail("config", "usage: acquire.py <session_dir> <headless> <max_pages> <delay>")
 
-    session_dir = Path(sys.argv[1])
+    # Chromium given a Windows `\\?\` verbatim path silently fails to
+    # save or load the profile's cookies; older captures stored one.
+    session_dir = Path(sys.argv[1].removeprefix("\\\\?\\"))
     headless = sys.argv[2].strip().lower() == "true"
     max_pages = int(sys.argv[3])
     delay = float(sys.argv[4])
@@ -172,11 +211,12 @@ def main() -> None:
             try:
                 page = context.new_page()
                 # Establish a real www.reddit.com document for the
-                # same-origin fetches below. Deliberately not checking
-                # the navigation status: a blocked page still sets the
-                # origin, and the me.json fetch produces the real,
-                # actionable error.
-                page.goto("https://www.reddit.com/", wait_until="domcontentloaded")
+                # same-origin fetches below (see _ANCHOR_URL). Deliberately
+                # not checking the navigation status: a blocked page
+                # still sets the origin, and the me.json fetch produces
+                # the real, actionable error.
+                page.goto(_ANCHOR_URL, wait_until="load")
+                _require_login_cookie(context)
                 name = _verify_login(page)
                 children = _walk_saved_json(page, name, max_pages, delay)
             finally:
