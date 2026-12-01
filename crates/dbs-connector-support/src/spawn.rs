@@ -19,7 +19,11 @@ const BUSY_RETRIES: u32 = 20;
 const BUSY_PAUSE: Duration = Duration::from_millis(50);
 
 /// [`Command::spawn`], retried briefly while the executable is busy.
+/// Also starts it without a console window on Windows
+/// ([`dbs_core::process::no_console_window`]): these are tools such as
+/// yt-dlp, run with piped output by a connector that has no console.
 pub fn spawn_retrying_busy(cmd: &mut Command) -> io::Result<Child> {
+    dbs_core::process::no_console_window(cmd);
     let mut attempt = 0;
     loop {
         match cmd.spawn() {

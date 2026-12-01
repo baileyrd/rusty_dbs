@@ -65,7 +65,7 @@ impl std::error::Error for PythonLaunchError {}
 /// `update-ytdlp` command uses).
 pub fn find_python() -> Option<&'static str> {
     ["python3", "python"].into_iter().find(|bin| {
-        Command::new(bin)
+        dbs_core::process::no_console_window(&mut Command::new(bin))
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -105,6 +105,7 @@ pub fn run_python_script_using(
     timeout: Duration,
 ) -> Result<Output, PythonLaunchError> {
     let mut cmd = Command::new(interpreter);
+    dbs_core::process::no_console_window(&mut cmd);
     cmd.arg(script).args(args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

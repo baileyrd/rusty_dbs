@@ -17,8 +17,23 @@ use std::process::Command;
 
 use crate::models::{ResearchError, VideoMeta};
 
+/// `Command::new(program)`, started without a console window on
+/// Windows so the server doesn't flash one (see
+/// `dbs_core::process::no_console_window`; this crate doesn't depend
+/// on `dbs-core`, so it keeps its own copy).
+fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 fn find_yt_dlp() -> Option<&'static str> {
-    Command::new("yt-dlp")
+    hidden_command("yt-dlp")
         .arg("--version")
         .output()
         .ok()
@@ -110,7 +125,7 @@ fn search_videos_with_stats_using(
 /// whole search.
 fn search_one(yt_dlp: &str, query: &str, per_query: u32) -> Vec<serde_json::Value> {
     let search_spec = format!("ytsearch{per_query}:\"{query}\"");
-    let output = match Command::new(yt_dlp)
+    let output = match hidden_command(yt_dlp)
         .args([
             "--dump-json",
             "--skip-download",

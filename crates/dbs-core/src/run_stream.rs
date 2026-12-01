@@ -243,7 +243,7 @@ pub fn run_connector_subprocess_with_progress(
     let max_media_bytes = wire_ctx.max_media_bytes;
     let initial_cursor = wire_ctx.cursor.clone();
 
-    let mut child = match Command::new(&connector.command)
+    let mut child = match crate::process::no_console_window(&mut Command::new(&connector.command))
         .args(&connector.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
