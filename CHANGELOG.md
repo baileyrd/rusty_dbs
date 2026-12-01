@@ -11,6 +11,9 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **Source filter panel:** each source's page lists its playlists,
+  subreddits, communities and tags with counts. Pick one to filter the
+  tiles.
 - **Knowledge pipeline runner** (`dbs-pipeline`, #1308): Raindrop source,
   live/Raindrop-copy/Wayback fetch chain, resumable JSONL ledger.
 - **Clip core** (`dbs-clip`, #1306): pure HTML-to-markdown clipper with
@@ -83,6 +86,16 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- Browser login capture works. The YouTube, Reddit and Skool login
+  buttons open a browser, save the session when you close it, and set
+  the connector's key. `dbs capture` does the same on a desktop for
+  importing into a headless server. Playwright is installed on first
+  use.
+- `dbs serve` on Windows no longer flashes console windows every
+  minute while it checks connectors.
+- Library tiles show thumbnails again. Remote cover images (such as
+  Raindrop's) are downloaded once by the server and cached under the
+  config directory.
 - A relative `database` path in `dbs.toml` now resolves against the
   config file's directory, as documented, instead of the directory you
   run `dbs` from. Running from the config's directory is unchanged.

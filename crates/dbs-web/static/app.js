@@ -894,7 +894,9 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawe
 // config, per-kind counts, recent runs) plus a paginated card view of its
 // items. Reached via the dynamic sub-links rendered under Library in the nav.
 
-const SOURCE_PAGE = { name: null, offset: 0 };
+// `tag`: the list/category picked in the source page's filter panel
+// (null = all items); `tags`: that source's tag counts, for the panel.
+const SOURCE_PAGE = { name: null, offset: 0, tag: null, tags: [], expanded: new Set() };
 const SRC_LIMIT = 50;
 
 function updateNavSources(rows) {
@@ -917,7 +919,11 @@ function openSourcePage(name) {
   if (SOURCE_PAGE.name !== name) {
     SOURCE_PAGE.name = name;
     SOURCE_PAGE.offset = 0;
+    SOURCE_PAGE.tag = null;
+    SOURCE_PAGE.tags = [];
+    SOURCE_PAGE.expanded = new Set();
     $("#src-q").value = "";
+    $("#src-tag-q").value = "";
     const del = $("#src-deleted");
     del.classList.remove("on");
     del.setAttribute("aria-pressed", "false");
@@ -997,15 +1003,137 @@ async function loadSourcePage() {
   if (!runs.length) feed.append(el("div", { className: "empty-row", textContent: "No runs yet." }));
   else runs.forEach((r) => feed.append(feedItem(r)));
 
+  loadSourceTags();
   loadSourceItems();
 }
 LOADERS.source = loadSourcePage;
+
+// --- source page: filter panel (lists / categories) ------------------------
+// Connectors tag items with where they came from: a YouTube playlist
+// ("playlist:Claude"), a subreddit, a Skool community, a Raindrop tag.
+// Tags written "<kind>:<name>" are grouped under that kind (Playlists),
+// listed first; plain tags go under "Tags".
+
+const TAG_GROUP_PREVIEW = 12;   // entries shown per group before "Show all"
+const TAG_SEARCH_LIMIT = 200;   // matches shown while searching
+
+async function loadSourceTags() {
+  const name = SOURCE_PAGE.name;
+  let data;
+  try { data = await api(`/api/sources/${encodeURIComponent(name)}/tags`); }
+  catch (e) { toast(e.message, "err"); return; }
+  if (SOURCE_PAGE.name !== name) return;  // the person moved on meanwhile
+  SOURCE_PAGE.tags = data.tags || [];
+  // A tag picked earlier that no longer exists would filter to nothing.
+  if (SOURCE_PAGE.tag && !SOURCE_PAGE.tags.some((t) => t.tag === SOURCE_PAGE.tag)) {
+    SOURCE_PAGE.tag = null;
+  }
+  $("#src-tag-panel").classList.toggle("hidden", !SOURCE_PAGE.tags.length);
+  renderSourceTags();
+}
+
+// "playlist:Claude" -> { group: "playlist", label: "Claude" }.
+function splitTag(tag) {
+  const i = tag.indexOf(":");
+  if (i > 0 && i < tag.length - 1 && !/\s/.test(tag.slice(0, i))) {
+    return { group: tag.slice(0, i), label: tag.slice(i + 1) };
+  }
+  return { group: "", label: tag };
+}
+
+function groupTitle(group) {
+  if (!group) return "Tags";
+  const word = humanize(group);
+  return word.endsWith("s") ? word : word + "s";
+}
+
+function groupTags(tags) {
+  const groups = new Map();
+  tags.forEach((t) => {
+    const { group, label } = splitTag(t.tag);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push({ ...t, label });
+  });
+  // Named kinds (Playlists, ...) first, biggest first; plain tags last.
+  return [...groups.entries()].sort(([a, ea], [b, eb]) => {
+    if (!a !== !b) return a ? -1 : 1;
+    return eb.length - ea.length;
+  });
+}
+
+function tagButton(t) {
+  const on = SOURCE_PAGE.tag === t.tag;
+  const btn = el("button", {
+    type: "button",
+    className: "tag-row" + (on ? " on" : ""),
+    title: t.tag,
+  },
+    el("span", { className: "tag-name", textContent: t.label }),
+    el("span", { className: "tag-count mono", textContent: num(t.count) }),
+  );
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  btn.addEventListener("click", () => pickSourceTag(on ? null : t.tag));
+  return btn;
+}
+
+function renderSourceTags() {
+  const list = $("#src-tag-list");
+  list.innerHTML = "";
+  const all = el("button", { type: "button", className: "tag-row all" + (SOURCE_PAGE.tag ? "" : " on") },
+    el("span", { className: "tag-name", textContent: "All items" }));
+  all.addEventListener("click", () => pickSourceTag(null));
+  list.append(all);
+
+  const needle = $("#src-tag-q").value.trim().toLowerCase();
+  if (needle) {
+    const hits = SOURCE_PAGE.tags
+      .filter((t) => t.tag.toLowerCase().includes(needle))
+      .slice(0, TAG_SEARCH_LIMIT)
+      .map((t) => ({ ...t, label: t.tag }));
+    if (!hits.length) list.append(el("div", { className: "tag-empty muted", textContent: "No match." }));
+    hits.forEach((t) => list.append(tagButton(t)));
+    return;
+  }
+
+  groupTags(SOURCE_PAGE.tags).forEach(([group, entries]) => {
+    const section = el("div", { className: "tag-group" });
+    section.append(el("div", { className: "tag-group-title" },
+      el("span", { textContent: groupTitle(group) }),
+      el("span", { className: "mono muted", textContent: num(entries.length) })));
+    const expanded = SOURCE_PAGE.expanded.has(group);
+    const shown = expanded ? entries : entries.slice(0, TAG_GROUP_PREVIEW);
+    // Keep the picked tag visible even when its group is collapsed.
+    const picked = entries.find((t) => t.tag === SOURCE_PAGE.tag);
+    if (picked && !shown.includes(picked)) shown.push(picked);
+    shown.forEach((t) => section.append(tagButton(t)));
+    if (entries.length > TAG_GROUP_PREVIEW) {
+      const more = el("button", { type: "button", className: "btn ghost small tag-more",
+        textContent: expanded ? "Show fewer" : `Show all ${num(entries.length)}` });
+      more.addEventListener("click", () => {
+        if (expanded) SOURCE_PAGE.expanded.delete(group); else SOURCE_PAGE.expanded.add(group);
+        renderSourceTags();
+      });
+      section.append(more);
+    }
+    list.append(section);
+  });
+}
+
+function pickSourceTag(tag) {
+  SOURCE_PAGE.tag = tag;
+  SOURCE_PAGE.offset = 0;
+  renderSourceTags();
+  loadSourceItems();
+}
+
+$("#src-tag-q").addEventListener("input", renderSourceTags);
 
 function srcParams() {
   const qs = new URLSearchParams();
   qs.append("source", SOURCE_PAGE.name);
   const q = $("#src-q").value.trim();
   if (q) qs.set("q", q);
+  if (SOURCE_PAGE.tag) qs.set("tag", SOURCE_PAGE.tag);
   if ($("#src-deleted").classList.contains("on")) qs.set("include_deleted", "true");
   qs.set("limit", SRC_LIMIT);
   qs.set("offset", SOURCE_PAGE.offset);
@@ -1205,7 +1333,9 @@ function streamSetup(jobId, title) {
     // An install from the Connectors page doesn't create a source; say so,
     // since "Done" alone reads like setup is finished.
     const fromConnectors = !$("#tab-connectors").classList.contains("hidden") && title.startsWith("Installing");
-    const doneMsg = fromConnectors ? "Installed. Next: add a source that uses it." : "Setup finished.";
+    const isLogin = /login/i.test(title);
+    const doneMsg = isLogin ? "Login saved. Backups can use it now."
+      : fromConnectors ? "Installed. Next: add a source that uses it." : "Setup finished.";
     toast(ok ? doneMsg : `Setup failed: ${snap.error || "error"}`, ok ? "ok" : "err");
     loadConnectors();
     loadSecrets();

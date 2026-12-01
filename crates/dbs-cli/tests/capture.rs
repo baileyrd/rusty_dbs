@@ -9,8 +9,9 @@
 //! coverage. These tests cover what the CLI *can* honestly produce
 //! today: target-resolution failures (no such connector/source, or a
 //! configured source whose connector type isn't registered) and flag
-//! parsing — the actual browser capture isn't implemented in this port
-//! (gap-analysis.md's Connectors cluster rows).
+//! parsing. The capture itself opens a real browser, so it is tested in
+//! `dbs-web::setup` (`capture_login`, `zip_dir`) and through the web
+//! API with a fake Python.
 
 use std::io::Write;
 use std::path::PathBuf;

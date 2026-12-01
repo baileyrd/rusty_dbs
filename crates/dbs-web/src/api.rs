@@ -33,9 +33,9 @@ use serde_json::{json, Value};
 
 use dbs_core::service::{BackupAllOptions, BackupService, BackupSourceOptions, ProgressSink};
 use dbs_core::{
-    build_registry, get_exporter, in_named_netns, named_netns_exists, CancelToken, DbsError,
-    ExportQuery, ItemRow, ProgressEvent, SqliteStorage, Storage, SubprocessRunner, VpnGuard,
-    CURRENT_API_VERSION,
+    build_registry, get_exporter, in_named_netns, named_netns_exists, AuthCapture, CancelToken,
+    DbsError, ExportQuery, ItemRow, ProgressEvent, SqliteStorage, Storage, SubprocessRunner,
+    VpnGuard, CURRENT_API_VERSION,
 };
 use dbs_research::models::VideoMeta;
 use dbs_research::notebooklm::{resolve_auth_state, UnimplementedClient};
@@ -66,7 +66,8 @@ const EXPORT_FORMATS: &[&str] = &[
 /// `HTTPException`'s default error body shape), so `error` would
 /// silently swallow every server-side error message the frontend was
 /// built to show, falling back to a bare HTTP status text instead.
-struct ApiError(StatusCode, String);
+#[derive(Debug)]
+pub(crate) struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -114,6 +115,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/sources/:name",
             delete(delete_source).patch(update_source),
         )
+        .route("/api/sources/:name/tags", get(source_tags))
         .route("/api/secrets", get(secrets).post(set_secret))
         .route("/api/secrets/:name", delete(delete_secret))
         .route("/api/backup", post(start_backup))
@@ -381,8 +383,8 @@ fn validate_date_range(
 
 /// `GET /api/items` — mirrors `dbs items`' (`cmd_items` in
 /// `dbs-cli/src/main.rs`) list branch: `source`/`type` (repeatable),
-/// `q` (search text), `since`/`until`, `include_deleted`, `limit`,
-/// `offset`. Response envelope (`{items, total, limit, offset}`)
+/// `tag` (repeatable: items carrying any of them), `q` (search text),
+/// `since`/`until`, `include_deleted`, `limit`, `offset`. Response envelope (`{items, total, limit, offset}`)
 /// matches both the CLI's own `--json` output and what `app.js`'s
 /// `loadBrowseCardsFlat`/`loadBrowseTable`/`updateBrowsePager` expect.
 async fn items(
@@ -392,6 +394,7 @@ async fn items(
     let q = MultiQuery::parse(raw.as_deref());
     let sources = q.all("source");
     let item_types = q.all("type");
+    let tags = q.all("tag");
     let search = q.one("q");
     let since = parse_date_param(q.one("since"))?;
     let until = parse_date_param(q.one("until"))?;
@@ -401,25 +404,51 @@ async fn items(
     let offset: u32 = q.one("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
 
     let config = state.config.current();
+    // Reads storage directly: this runs for every page of tiles, and
+    // building the service would rediscover (start) every connector.
     let result = tokio::task::spawn_blocking(move || -> Result<Value, DbsError> {
-        let mut storage = open_storage(&config)?;
-        let (registry, _report) = build_registry(&config);
-        let runner = SubprocessRunner::new(&config);
-        let service = BackupService::new(&mut storage, &config, &registry, &runner);
+        let storage = open_storage(&config)?;
         let query = ExportQuery {
             sources: (!sources.is_empty()).then_some(sources),
             item_types: (!item_types.is_empty()).then_some(item_types),
+            tags: (!tags.is_empty()).then_some(tags),
             since,
             until,
             include_deleted,
             ..Default::default()
         };
-        let (rows, total) = service.browse_items(&query, search.as_deref(), limit, offset)?;
+        let (rows, total) = storage.browse_items(&query, search.as_deref(), limit, offset)?;
         Ok(json!({"items": rows, "total": total, "limit": limit, "offset": offset}))
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(result))
+}
+
+/// `GET /api/sources/:name/tags` — every tag on that source's items
+/// with how many carry it, most used first: the source page's filter
+/// panel (playlists, subreddits, communities, ...). `include_deleted`
+/// matches `/api/items`. Pick one with `/api/items?tag=...`.
+async fn source_tags(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let include_deleted = MultiQuery::parse(raw.as_deref())
+        .one("include_deleted")
+        .as_deref()
+        == Some("true");
+    let config = state.config.current();
+    let tags = tokio::task::spawn_blocking(move || -> Result<Vec<(String, u64)>, DbsError> {
+        open_storage(&config)?.tag_counts(&name, include_deleted)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let tags: Vec<Value> = tags
+        .into_iter()
+        .map(|(tag, count)| json!({"tag": tag, "count": count}))
+        .collect();
+    Ok(Json(json!({ "tags": tags })))
 }
 
 /// `GET /api/items/:id` — mirrors `dbs items <id>`'s detail branch.
@@ -517,23 +546,24 @@ enum ThumbOutcome {
 
 /// `GET /api/thumb/:id` — `:id` is an *item* id, not a media id (see
 /// `app.js`'s `thumbUrl(it)`: `withToken(\`/api/thumb/${it.id}\`)`).
-/// Serves the item's own locally-stored image media if it has one
-/// (same bytes `/api/media/:id` would, just resolved from the item
-/// side); otherwise, for a YouTube item whose URL carries a `v=`
-/// video id, redirects to YouTube's public thumbnail CDN rather than
-/// proxying bytes this server never stored (YouTube connector items
-/// have no image media rows at all — `app.js`'s own comment on this).
+/// In order:
+///
+/// 1. the item's own locally-stored image media (same bytes
+///    `/api/media/:id` would serve);
+/// 2. for a YouTube item whose URL carries a `v=` video id, a redirect
+///    to YouTube's public thumbnail CDN (YouTube items have no image
+///    media rows);
+/// 3. the item's `thumbnail` URL (Raindrop's cover, a site's
+///    og:image), downloaded once into [`crate::thumbs`]' cache.
+///
+/// Reads the item straight from storage: this route is hit once per
+/// tile, so it must not rediscover connectors (which starts every
+/// connector binary) the way the service-backed routes do.
 async fn thumb(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Response, ApiError> {
     let config = state.config.current();
     let outcome = tokio::task::spawn_blocking(move || -> Result<ThumbOutcome, DbsError> {
-        let mut storage = open_storage(&config)?;
-        let item = {
-            let (registry, _report) = build_registry(&config);
-            let runner = SubprocessRunner::new(&config);
-            let service = BackupService::new(&mut storage, &config, &registry, &runner);
-            service.get_item(id)?
-        };
-        let Some(item) = item else {
+        let storage = open_storage(&config)?;
+        let Some(item) = storage.get_item(id)? else {
             return Ok(ThumbOutcome::NotFound);
         };
 
@@ -570,15 +600,46 @@ async fn thumb(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Res
                 )));
             }
         }
-        Ok(ThumbOutcome::NotFound)
+
+        // Same source as the listing's `thumbnail`: the first image media
+        // row's URL, kept even when the image bytes weren't stored.
+        let remote = item
+            .get("media")
+            .and_then(Value::as_array)
+            .and_then(|media| {
+                media
+                    .iter()
+                    .find(|m| m.get("kind").and_then(Value::as_str) == Some("image"))
+            })
+            .and_then(|m| m.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cache = crate::thumbs::cache_dir(&config.base_dir);
+        Ok(
+            match crate::thumbs::cached_or_fetch(&cache, remote, crate::thumbs::fetch_over_http) {
+                Some(t) => ThumbOutcome::Media {
+                    data: t.data,
+                    mime: t.mime,
+                },
+                None => ThumbOutcome::NotFound,
+            },
+        )
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     Ok(match outcome {
-        ThumbOutcome::Media { data, mime } => {
-            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], data).into_response()
-        }
+        // A day in the browser's cache: a thumbnail doesn't change, and
+        // a page of tiles shouldn't re-request each one on every visit.
+        ThumbOutcome::Media { data, mime } => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+            ],
+            data,
+        )
+            .into_response(),
         ThumbOutcome::Redirect(url) => Redirect::temporary(&url).into_response(),
         ThumbOutcome::NotFound => not_found("no thumbnail available"),
     })
@@ -1223,10 +1284,21 @@ async fn start_capture_job(
                 let (registry, _report) = build_registry(&config);
                 let runner = SubprocessRunner::new(&config);
                 let service = BackupService::new(&mut storage, &config, &registry, &runner);
-                service
+                let (_rc, spec) = service
                     .resolve_capture_target(&target_for_job)
                     .map_err(|e| e.to_string())?;
-                crate::setup::run_capture_job(&job, &target_for_job)
+                if spec.secret_key.is_empty() {
+                    return Err(format!(
+                        "{target_for_job:?}'s connector declares no secret_key for its capture"
+                    ));
+                }
+                let path = capture_target_path(&config, &target_for_job, &spec).map_err(|e| e.1)?;
+                crate::setup::run_capture_job(&job, &spec, &path)?;
+                register_capture(&config, &spec, &path).map_err(|e| e.1)?;
+                job.emit(json!({
+                    "line": format!("Signed in \u{2014} {} set.", spec.secret_key)
+                }));
+                Ok(())
             });
     match result {
         Ok(job) => Ok(Json(job.snapshot())),
@@ -1266,6 +1338,55 @@ fn write_capture_file(path: &FsPath, data: &[u8]) -> Result<(), ApiError> {
             format!("could not write {}: {e}", path.display()),
         )
     })
+}
+
+/// Where a capture or import for `target` is stored: the connector's
+/// declared `AuthCapture::target_path`, or a default under
+/// `<base_dir>/captures/` (every real connector today declares none).
+///
+/// Returned without Windows' `\\?\` verbatim prefix (which `base_dir`
+/// carries once canonicalized): the path goes to Chromium and into
+/// `.env` for Python, and Chromium given a `\\?\` profile directory
+/// silently fails to save cookies, so a captured login was lost.
+pub(crate) fn capture_target_path(
+    config: &dbs_core::Config,
+    target: &str,
+    spec: &AuthCapture,
+) -> Result<PathBuf, ApiError> {
+    if !spec.target_path.is_empty() {
+        return Ok(PathBuf::from(&spec.target_path));
+    }
+    let suffix = match spec.kind.as_str() {
+        "browser_session" => "session",
+        "browser_cookies" => "cookies.txt",
+        "browser_storage_state" => "storage_state.json",
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported capture kind: {other:?}"),
+            ))
+        }
+    };
+    let path = config
+        .base_dir
+        .join("captures")
+        .join(format!("{target}-{suffix}"));
+    Ok(PathBuf::from(dbs_core::display_path(&path)))
+}
+
+/// Points the capture's secret (`spec.secret_key`) at `path` in the
+/// env file, so the connector finds the session on its next run.
+fn register_capture(
+    config: &dbs_core::Config,
+    spec: &AuthCapture,
+    path: &FsPath,
+) -> Result<(), ApiError> {
+    crate::envfile::set_var(
+        &config.env_file_path(),
+        &spec.secret_key,
+        &path.to_string_lossy(),
+    )
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// Shared body for `POST /api/connectors/:type/import` and
@@ -1324,52 +1445,24 @@ async fn import_capture(
             ));
         }
 
-        let default_path = |suffix: &str| -> PathBuf {
-            config
-                .base_dir
-                .join("captures")
-                .join(format!("{target}-{suffix}"))
-        };
-        let explicit_path =
-            (!spec.target_path.is_empty()).then(|| PathBuf::from(&spec.target_path));
-
-        let target_path = match spec.kind.as_str() {
-            "browser_session" => {
-                let dir = explicit_path.unwrap_or_else(|| default_path("session"));
-                crate::setup::extract_session_zip(&data, &dir)
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                dir
-            }
+        let target_path = capture_target_path(&config, &target, &spec)?;
+        match spec.kind.as_str() {
+            "browser_session" => crate::setup::extract_session_zip(&data, &target_path)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?,
             "browser_cookies" => {
                 let text = String::from_utf8_lossy(&data);
                 crate::setup::validate_netscape_cookies(&text)
                     .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                let path = explicit_path.unwrap_or_else(|| default_path("cookies.txt"));
-                write_capture_file(&path, &data)?;
-                path
+                write_capture_file(&target_path, &data)?;
             }
-            "browser_storage_state" => {
+            _ => {
                 let text = String::from_utf8_lossy(&data);
                 crate::setup::validate_storage_state(&text)
                     .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                let path = explicit_path.unwrap_or_else(|| default_path("storage_state.json"));
-                write_capture_file(&path, &data)?;
-                path
+                write_capture_file(&target_path, &data)?;
             }
-            other => {
-                return Err(ApiError(
-                    StatusCode::BAD_REQUEST,
-                    format!("unsupported capture kind: {other:?}"),
-                ))
-            }
-        };
-
-        crate::envfile::set_var(
-            &config.env_file_path(),
-            &spec.secret_key,
-            &target_path.to_string_lossy(),
-        )
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        register_capture(&config, &spec, &target_path)?;
 
         Ok(json!({
             "note": format!("Imported \u{2014} {} set.", spec.secret_key),

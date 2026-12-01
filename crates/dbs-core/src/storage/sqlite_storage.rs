@@ -93,6 +93,15 @@ fn build_filter(query: &ExportQuery) -> (String, Vec<SqlValue>) {
             params.extend(item_types.iter().cloned().map(SqlValue::Text));
         }
     }
+    if let Some(tags) = &query.tags {
+        if !tags.is_empty() {
+            let placeholders = vec!["?"; tags.len()].join(",");
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM json_each(i.tags_json) WHERE json_each.value IN ({placeholders}))"
+            ));
+            params.extend(tags.iter().cloned().map(SqlValue::Text));
+        }
+    }
     if let Some(since) = query.since {
         clauses.push("i.item_created_at >= ?".to_string());
         params.push(SqlValue::Text(iso_z(since)));
@@ -913,6 +922,29 @@ impl Storage for SqliteStorage {
         Err(last_err.unwrap_or_else(|| {
             DbsError::Storage("browse_items produced no query attempts".to_string())
         }))
+    }
+
+    fn tag_counts(
+        &self,
+        source: &str,
+        include_deleted: bool,
+    ) -> Result<Vec<(String, u64)>, DbsError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT j.value, COUNT(*) FROM items i \
+                 JOIN sources s ON s.id = i.source_id, json_each(i.tags_json) j \
+                 WHERE s.name = ?1 AND (?2 OR i.deleted = 0) AND j.type = 'text' \
+                 GROUP BY j.value ORDER BY COUNT(*) DESC, j.value",
+            )
+            .map_err(|e| storage_err("failed to prepare tag_counts", e))?;
+        let rows = stmt
+            .query_map(params![source, include_deleted], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| storage_err("failed to count tags", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| storage_err("failed to read tag counts", e))
     }
 
     fn get_item(&self, item_id: i64) -> Result<Option<ItemRow>, DbsError> {

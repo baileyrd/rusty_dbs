@@ -8,3 +8,11 @@
 /crates/*/dbs.toml
 /crates/*/dbs.sqlite3
 /crates/*/.env.example
+
+# Written next to dbs.toml by `dbs serve`: captured logins (cookies,
+# browser profiles: credentials) and the thumbnail cache.
+/captures/
+/cache/
+
+# Python bytecode from running the embedded connector/capture scripts.
+__pycache__/
