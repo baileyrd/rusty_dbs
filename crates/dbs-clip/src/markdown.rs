@@ -153,31 +153,58 @@ impl Renderer<'_> {
         lines.join("\n")
     }
 
-    /// The item's own text (nested blocks flattened inline) and its
-    /// nested lists, already rendered one level deeper.
+    /// The item's own text (nested blocks flattened inline), then what
+    /// renders under it: nested lists one level deeper, and code blocks
+    /// fenced and indented, all in document order. Text after either
+    /// becomes an indented continuation paragraph.
     fn list_item(&self, li: ElementRef<'_>, depth: usize) -> (String, Vec<String>) {
-        let mut text = String::new();
+        let mut head: Option<String> = None;
+        let mut run = String::new();
         let mut nested = Vec::new();
         for child in li.children().filter(|n| self.dom.is_live(*n)) {
             match ElementRef::wrap(child) {
                 Some(c) if matches!(c.value().name(), "ul" | "ol") => {
+                    flush_item_text(&mut run, &mut head, &mut nested, depth);
                     nested.push(self.list(c, depth + 1));
                 }
-                Some(c) if BLOCK_TAGS.contains(&c.value().name()) => {
-                    text.push(' ');
-                    text.push_str(&self.inline(c));
-                    text.push(' ');
+                Some(c) if self.holds_code_block(c) => {
+                    flush_item_text(&mut run, &mut head, &mut nested, depth);
+                    nested.push(self.indented_blocks(c, depth + 1));
                 }
-                Some(c) => text.push_str(&self.inline(c)),
+                Some(c) if BLOCK_TAGS.contains(&c.value().name()) => {
+                    run.push(' ');
+                    run.push_str(&self.inline(c));
+                    run.push(' ');
+                }
+                Some(c) => run.push_str(&self.inline(c)),
                 None => {
                     if let Node::Text(t) = child.value() {
-                        text.push_str(&collapse_keeping_edges(t));
+                        run.push_str(&collapse_keeping_edges(t));
                     }
                 }
             }
         }
-        let text = one_line(&text);
-        (text, nested.into_iter().filter(|n| !n.is_empty()).collect())
+        flush_item_text(&mut run, &mut head, &mut nested, depth);
+        let nested = nested
+            .into_iter()
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        (head.unwrap_or_default(), nested)
+    }
+
+    /// A `pre`, or a block wrapping one (GitHub's `div.highlight`).
+    fn holds_code_block(&self, el: ElementRef<'_>) -> bool {
+        self.dom
+            .live_elements(el)
+            .any(|inner| inner.value().name() == "pre")
+    }
+
+    /// `el` rendered as blocks, every line indented `depth` levels so it
+    /// stays inside the list item.
+    fn indented_blocks(&self, el: ElementRef<'_>, depth: usize) -> String {
+        let mut blocks = Vec::new();
+        self.block(el, &mut blocks);
+        indent(&blocks.join("\n\n"), depth)
     }
 
     fn blockquote(&self, el: ElementRef<'_>) -> Option<String> {
@@ -330,6 +357,42 @@ impl Renderer<'_> {
     }
 }
 
+/// The list item's text so far: its first line if it has none yet,
+/// otherwise an indented continuation paragraph.
+fn flush_item_text(
+    run: &mut String,
+    head: &mut Option<String>,
+    nested: &mut Vec<String>,
+    depth: usize,
+) {
+    let text = one_line(run);
+    run.clear();
+    if text.is_empty() {
+        return;
+    }
+    if head.is_none() {
+        *head = Some(text);
+        return;
+    }
+    nested.push(indent(&text, depth + 1));
+}
+
+/// Every non-empty line prefixed with `depth` list indents.
+fn indent(text: &str, depth: usize) -> String {
+    let prefix = LIST_INDENT.repeat(depth);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}{line}")
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
 fn flush(run: &mut String, out: &mut Vec<String>) {
     let text = tidy(run);
     if !text.is_empty() {
@@ -447,6 +510,26 @@ mod tests {
         assert_eq!(
             md("<ul><li>one<ul><li>inner</li></ul></li><li><p>two</p><em>x</em>.</li></ul><ol><li>a</li><li>b</li></ol>"),
             "- one\n    - inner\n- two *x*.\n\n1. a\n2. b\n"
+        );
+    }
+
+    #[test]
+    fn code_inside_list_items_stays_fenced_and_indented() {
+        assert_eq!(
+            md(concat!(
+                "<ol><li><p>Install:</p>",
+                "<div class=\"highlight highlight-source-shell\"><pre>pip install x\n  --pre</pre></div>",
+                "then run it.<ul><li>nested<pre>y()</pre></li></ul></li>",
+                "<li>plain</li></ol>"
+            )),
+            concat!(
+                "1. Install:\n",
+                "    ```\n    pip install x\n      --pre\n    ```\n",
+                "    then run it.\n",
+                "    - nested\n",
+                "        ```\n        y()\n        ```\n",
+                "2. plain\n"
+            )
         );
     }
 
