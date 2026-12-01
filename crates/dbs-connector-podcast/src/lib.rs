@@ -530,7 +530,8 @@ impl Connector for PodcastConnector {
                     "default": [],
                     "description": "RSS/podcast feed URLs to back up."
                 }
-            }
+            },
+            "required": ["feeds"]
         })
     }
 

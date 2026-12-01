@@ -317,19 +317,18 @@ impl Connector for BlueskyConnector {
             "properties": {
                 "identifier": {
                     "type": "string",
-                    "default": "",
-                    "description": "The Bluesky handle or DID to authenticate as."
+                    "description": "Your Bluesky handle (e.g. you.bsky.social) or DID."
                 }
-            }
+            },
+            // Without it the sign-in is sent with an empty handle, which
+            // Bluesky rejects as bad credentials.
+            "required": ["identifier"]
         })
     }
 
     /// Reads `identifier` (the handle or DID to authenticate as) from
-    /// this source's `[sources.NAME]` config (ADR-0002). Unlike
-    /// `instance`/`feeds` on the mastodon/podcast connectors, an empty
-    /// `identifier` doesn't block a run today (nothing validates it
-    /// before the `createSession` call), but a real backup still needs
-    /// the right one to authenticate as the right account.
+    /// this source's `[sources.NAME]` config (ADR-0002). An empty one is
+    /// rejected in `fetch`, before any sign-in is attempted.
     fn configure(
         &mut self,
         options: &std::collections::HashMap<String, Value>,
@@ -371,6 +370,14 @@ impl Connector for BlueskyConnector {
                 return Box::new(out.into_iter());
             }
         };
+        if self.config.identifier.trim().is_empty() {
+            out.push(Err(ConnectorError::Config(
+                "no Bluesky account set: add identifier = \"you.bsky.social\" (your handle) \
+                 to this source's [sources.<name>] block in dbs.toml"
+                    .to_string(),
+            )));
+            return Box::new(out.into_iter());
+        }
         let base = self.config.service.trim_end_matches('/').to_string();
         let (token, did) =
             match self.create_session(http, &base, &self.config.identifier, &password) {
@@ -532,6 +539,35 @@ mod tests {
         let result: Vec<_> = connector.fetch(&ctx).collect();
         assert_eq!(result.len(), 1);
         assert!(matches!(result[0], Err(ConnectorError::Config(_))));
+    }
+
+    #[test]
+    fn fetch_without_an_identifier_is_a_config_error_and_never_signs_in() {
+        let mut server = mockito::Server::new();
+        let sign_in = server
+            .mock(
+                "POST",
+                mockito::Matcher::Regex(r"^/xrpc/com.atproto.server.createSession".to_string()),
+            )
+            .expect(0)
+            .create();
+        let mut config = config_for(&server.url());
+        config.identifier = "  ".to_string();
+        let mut connector = BlueskyConnector::new(config);
+        let ctx = ctx_with(no_sleep_client(), Some("app-password"));
+        let result: Vec<_> = connector.fetch(&ctx).collect();
+        assert_eq!(result.len(), 1);
+        match &result[0] {
+            Err(ConnectorError::Config(msg)) => assert!(msg.contains("identifier"), "{msg}"),
+            other => panic!("expected a config error, got {other:?}"),
+        }
+        sign_in.assert();
+    }
+
+    #[test]
+    fn the_schema_marks_the_identifier_as_required() {
+        let schema = BlueskyConnector::new(BlueskyConfig::default()).config_schema();
+        assert_eq!(schema["required"], serde_json::json!(["identifier"]));
     }
 
     #[test]

@@ -390,7 +390,8 @@ impl Connector for MastodonConnector {
                     "default": "",
                     "description": "The Mastodon instance domain to back up from, e.g. https://mastodon.social."
                 }
-            }
+            },
+            "required": ["instance"]
         })
     }
 
