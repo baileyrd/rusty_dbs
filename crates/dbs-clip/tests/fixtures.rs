@@ -8,7 +8,7 @@
 //! own fetched pages are captured by the first batch run (#1310).
 
 use chrono::NaiveDate;
-use dbs_clip::{clip, ClipError, Clipped, FetchPath, SourceMeta, Url};
+use dbs_clip::{clip, ClipError, Clipped, FetchPath, ItemKey, SourceKind, SourceMeta, Url};
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}.html", env!("CARGO_MANIFEST_DIR"));
@@ -20,7 +20,7 @@ fn meta(source: &str) -> SourceMeta {
         source: Url::parse(source).expect("fixture url"),
         clipped: NaiveDate::from_ymd_opt(2026, 11, 24).expect("date"),
         fetch_path: FetchPath::Live,
-        raindrop_id: Some(1914904474),
+        key: Some(ItemKey::raindrop(1914904474)),
         saved: NaiveDate::from_ymd_opt(2026, 11, 2),
         title: Some("Bookmark title".to_string()),
         tags: vec!["Rust".to_string()],
@@ -60,6 +60,8 @@ tags:
   - \"Rust\"
   - \"ownership\"
   - \"api design\"
+source_kind: raindrop
+source_id: \"1914904474\"
 raindrop_id: 1914904474
 saved: 2026-11-02
 highlights:
@@ -223,9 +225,9 @@ fn the_same_page_saved_twice_hashes_the_same() {
     // the body hash is what dedupes them; the frontmatter differs.
     let html = fixture("article");
     let mut first = meta("https://example.com/blog/ownership");
-    first.raindrop_id = Some(1902093857);
+    first.key = Some(ItemKey::raindrop(1902093857));
     let mut second = meta("https://example.com/blog/ownership?utm_source=feed");
-    second.raindrop_id = Some(1900852003);
+    second.key = Some(ItemKey::raindrop(1900852003));
     second.fetch_path = FetchPath::Wayback;
     let a = clip(&html, &first).expect("first");
     let b = clip(&html, &second).expect("second");
@@ -242,4 +244,24 @@ fn markdown_joins_frontmatter_and_body() {
         format!("{}\n{}", clipped.frontmatter, clipped.body)
     );
     assert!(clipped.markdown().contains("---\n\n# The quiet return"));
+}
+
+#[test]
+fn frontmatter_names_the_source_and_keeps_raindrop_id_for_raindrop_only() {
+    let html = fixture("article");
+    let mut reddit = meta("https://example.com/blog/ownership");
+    reddit.key = Some(ItemKey::new(SourceKind::Reddit, "t3_abc").expect("key"));
+    let fm = clip(&html, &reddit).expect("reddit").frontmatter;
+    assert!(
+        fm.contains("source_kind: reddit\nsource_id: \"t3_abc\"\nraindrop_id:\n"),
+        "{fm}"
+    );
+
+    let mut unkeyed = meta("https://example.com/blog/ownership");
+    unkeyed.key = None;
+    let fm = clip(&html, &unkeyed).expect("unkeyed").frontmatter;
+    assert!(
+        fm.contains("source_kind:\nsource_id:\nraindrop_id:\n"),
+        "{fm}"
+    );
 }

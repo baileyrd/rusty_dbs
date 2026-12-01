@@ -11,7 +11,7 @@ use dbs_core::ManagedHttpClient;
 use serde_json::Value;
 use url::Url;
 
-use crate::source::{Bookmark, RaindropApi};
+use crate::source::{ItemKey, RaindropApi};
 
 /// Pages larger than this are refused before the body is read.
 const MAX_PAGE_BYTES: u64 = 20 * 1024 * 1024;
@@ -83,7 +83,7 @@ impl CopyStore for Mutex<RaindropApi> {
     }
 }
 
-/// Runs the fallback chain for one bookmark at a time.
+/// Runs the fallback chain for one page at a time.
 pub struct Fetcher<'a, C: CopyStore + ?Sized> {
     pages: ManagedHttpClient,
     copies: &'a C,
@@ -101,15 +101,15 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         }
     }
 
-    /// Live page, then stored copy, then Wayback.
-    pub fn fetch(&mut self, bookmark: &Bookmark) -> Result<Fetched, FetchFailure> {
+    /// Live page, then stored copy (Raindrop keys only), then Wayback.
+    pub fn fetch(&mut self, key: &ItemKey, url: &Url) -> Result<Fetched, FetchFailure> {
         let mut attempts = Vec::new();
         for path in [
             FetchPath::Live,
             FetchPath::RaindropCache,
             FetchPath::Wayback,
         ] {
-            match self.try_path(path, bookmark) {
+            match self.try_path(path, key, url) {
                 Ok((url, content)) => {
                     return Ok(Fetched {
                         path,
@@ -124,11 +124,19 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         Err(FetchFailure { attempts })
     }
 
-    fn try_path(&mut self, path: FetchPath, bookmark: &Bookmark) -> Result<(Url, Content), String> {
+    fn try_path(
+        &mut self,
+        path: FetchPath,
+        key: &ItemKey,
+        url: &Url,
+    ) -> Result<(Url, Content), String> {
         match path {
-            FetchPath::Live => self.get_page(&bookmark.link),
-            FetchPath::RaindropCache => self.stored_copy(bookmark.id),
-            FetchPath::Wayback => self.wayback(&bookmark.link),
+            FetchPath::Live => self.get_page(url),
+            FetchPath::RaindropCache => {
+                let id = key.raindrop_id().ok_or("not a Raindrop item")?;
+                self.stored_copy(id)
+            }
+            FetchPath::Wayback => self.wayback(url),
         }
     }
 

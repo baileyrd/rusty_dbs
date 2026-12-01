@@ -28,6 +28,7 @@
 mod article;
 mod dom;
 mod frontmatter;
+mod key;
 mod markdown;
 mod metadata;
 mod patterns;
@@ -38,6 +39,7 @@ use std::fmt;
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
 
+pub use key::{ItemKey, KeyError, SourceKind};
 pub use url::Url;
 
 /// How the page's HTML was obtained; recorded in the frontmatter.
@@ -77,8 +79,9 @@ pub struct SourceMeta {
     pub clipped: NaiveDate,
     /// How the HTML was fetched.
     pub fetch_path: FetchPath,
-    /// Raindrop's bookmark id, when the page came from Raindrop.
-    pub raindrop_id: Option<u64>,
+    /// The saved item this page is for, if any: `source_kind` and
+    /// `source_id` in the frontmatter, and `raindrop_id` for Raindrop.
+    pub key: Option<ItemKey>,
     /// When the bookmark was saved.
     pub saved: Option<NaiveDate>,
     /// The bookmark's own title, used when the page has no `<title>`.

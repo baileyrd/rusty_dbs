@@ -1,5 +1,10 @@
 //! Source port and its Raindrop adapter.
 //!
+//! The port is source-neutral (design §2 of
+//! `docs/design/knowledge-pipeline-reddit-youtube.md`, #1663): an adapter
+//! yields [`Item`]s keyed by [`ItemKey`] whose [`Body`] is either a page
+//! to fetch and clip or a document already rendered by `dbs-clip`.
+//!
 //! The backup connector (`dbs-connector-raindrop`) pages collections for
 //! the engine's incremental/reconcile/full modes and yields engine items;
 //! the pipeline needs something narrower (the newest N bookmarks, or
@@ -8,6 +13,8 @@
 //! limit) and validates each bookmark at the boundary.
 
 use chrono::{DateTime, NaiveDate};
+use dbs_clip::Clipped;
+pub use dbs_clip::{ItemKey, SourceKind};
 use dbs_core::{HttpError, ManagedHttpClient};
 use serde_json::Value;
 use url::Url;
@@ -19,29 +26,58 @@ const PAGE_SIZE: usize = 50;
 /// The "all collections except Trash" pseudo-collection.
 const ALL_COLLECTIONS: i64 = 0;
 
-/// A validated bookmark: what the pipeline needs, nothing else.
+/// A validated saved item: what the pipeline needs, nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bookmark {
-    pub id: u64,
-    pub link: Url,
-    pub title: String,
-    pub tags: Vec<String>,
+pub struct Item {
+    pub key: ItemKey,
     pub saved: Option<NaiveDate>,
+    pub tags: Vec<String>,
+    pub body: Body,
+}
+
+/// What an adapter hands the runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    /// A page to fetch and clip (a Raindrop bookmark; a Reddit link
+    /// post's target).
+    Link(Link),
+    /// Already rendered by a pure renderer in `dbs-clip`; written as is.
+    /// Its `content_hash` dedupes it like a clipped page.
+    Document(Clipped),
+}
+
+/// A page to fetch, with what the saver added to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub url: Url,
+    /// The saved title, used when the page has none.
+    pub title: String,
+    /// Highlights made on the saved page, verbatim.
     pub highlights: Vec<String>,
 }
 
-/// A bookmark the source returned but the pipeline cannot use.
+impl Item {
+    /// The page to fetch, for a [`Body::Link`] item.
+    pub fn link(&self) -> Option<&Link> {
+        match &self.body {
+            Body::Link(link) => Some(link),
+            Body::Document(_) => None,
+        }
+    }
+}
+
+/// An item the source returned but the pipeline cannot use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
-    /// The id, when the item had a usable one.
-    pub id: Option<u64>,
+    /// The key, when the item had a usable id.
+    pub key: Option<ItemKey>,
     pub reason: String,
 }
 
 /// What a listing produced.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Listing {
-    pub bookmarks: Vec<Bookmark>,
+    pub items: Vec<Item>,
     pub rejected: Vec<Rejected>,
 }
 
@@ -65,12 +101,13 @@ impl std::fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-/// The source port: where bookmarks come from.
-pub trait BookmarkSource {
-    /// The newest `n` bookmarks, newest first.
+/// The source port: where saved items come from.
+pub trait Source {
+    /// The newest `n` items, newest first.
     fn newest(&mut self, n: usize) -> Result<Listing, SourceError>;
-    /// The given bookmarks, in the order asked.
-    fn by_ids(&mut self, ids: &[u64]) -> Result<Listing, SourceError>;
+    /// The given items (ids in the source's own spelling), in the order
+    /// asked.
+    fn by_ids(&mut self, ids: &[String]) -> Result<Listing, SourceError>;
 }
 
 /// Raindrop REST API v1 client: bookmarks and their stored copies.
@@ -148,14 +185,14 @@ impl RaindropApi {
     }
 }
 
-impl BookmarkSource for RaindropApi {
+impl Source for RaindropApi {
     fn newest(&mut self, n: usize) -> Result<Listing, SourceError> {
         let mut listing = Listing::default();
         let mut page = 0;
-        while listing.bookmarks.len() + listing.rejected.len() < n {
+        while listing.items.len() + listing.rejected.len() < n {
             let items = self.page(page)?;
             let last_page = items.len() < PAGE_SIZE;
-            let wanted = n - listing.bookmarks.len() - listing.rejected.len();
+            let wanted = n - listing.items.len() - listing.rejected.len();
             for raw in items.iter().take(wanted) {
                 push_parsed(&mut listing, raw);
             }
@@ -167,14 +204,21 @@ impl BookmarkSource for RaindropApi {
         Ok(listing)
     }
 
-    fn by_ids(&mut self, ids: &[u64]) -> Result<Listing, SourceError> {
+    fn by_ids(&mut self, ids: &[String]) -> Result<Listing, SourceError> {
         let mut listing = Listing::default();
-        for id in ids {
+        for text in ids {
+            let Some(id) = text.parse::<u64>().ok().filter(|id| *id > 0) else {
+                listing.rejected.push(Rejected {
+                    key: None,
+                    reason: format!("invalid Raindrop id {text:?}"),
+                });
+                continue;
+            };
             let url = self.endpoint(&format!("rest/v1/raindrop/{id}"))?;
             match self.get_json(&url) {
                 Ok(body) => push_parsed(&mut listing, body.get("item").unwrap_or(&Value::Null)),
                 Err(SourceError::Http(reason)) => listing.rejected.push(Rejected {
-                    id: Some(*id),
+                    key: Some(ItemKey::raindrop(id)),
                     reason,
                 }),
                 Err(e) => return Err(e),
@@ -206,17 +250,17 @@ fn classify(e: HttpError) -> SourceError {
 
 fn push_parsed(listing: &mut Listing, raw: &Value) {
     match parse_bookmark(raw) {
-        Ok(b) => listing.bookmarks.push(b),
+        Ok(item) => listing.items.push(item),
         Err(r) => listing.rejected.push(r),
     }
 }
 
 /// Validates one Raindrop item: a positive id and an http(s) link are
 /// required; everything else is optional and defaults to empty.
-pub fn parse_bookmark(raw: &Value) -> Result<Bookmark, Rejected> {
+pub fn parse_bookmark(raw: &Value) -> Result<Item, Rejected> {
     let id = raw.get("_id").and_then(Value::as_u64).filter(|id| *id > 0);
     let reject = |reason: &str| Rejected {
-        id,
+        key: id.map(ItemKey::raindrop),
         reason: reason.to_string(),
     };
     let id = id.ok_or_else(|| reject("missing or invalid _id"))?;
@@ -226,17 +270,19 @@ pub fn parse_bookmark(raw: &Value) -> Result<Bookmark, Rejected> {
         .and_then(|l| Url::parse(l.trim()).ok())
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .ok_or_else(|| reject("missing or non-http(s) link"))?;
-    Ok(Bookmark {
-        id,
-        link,
-        title: str_field(raw, "title"),
-        tags: strings(raw.get("tags")),
+    Ok(Item {
+        key: ItemKey::raindrop(id),
         saved: raw
             .get("created")
             .and_then(Value::as_str)
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.date_naive()),
-        highlights: highlights(raw.get("highlights")),
+        tags: strings(raw.get("tags")),
+        body: Body::Link(Link {
+            url: link,
+            title: str_field(raw, "title"),
+            highlights: highlights(raw.get("highlights")),
+        }),
     })
 }
 
@@ -293,21 +339,22 @@ mod tests {
             "highlights": [{"text": "key line", "note": "mine"}, {"text": ""}]
         }))
         .expect("valid");
-        assert_eq!(b.id, 1914904474);
-        assert_eq!(b.link.as_str(), "https://example.com/a");
-        assert_eq!(b.title, "A title");
+        assert_eq!(b.key, ItemKey::raindrop(1914904474));
         assert_eq!(b.tags, ["rust", "llm"]);
         assert_eq!(b.saved, NaiveDate::from_ymd_opt(2026, 11, 2));
-        assert_eq!(b.highlights, ["key line"]);
+        let link = b.link().expect("a link item");
+        assert_eq!(link.url.as_str(), "https://example.com/a");
+        assert_eq!(link.title, "A title");
+        assert_eq!(link.highlights, ["key line"]);
     }
 
     #[test]
     fn rejects_bad_ids_and_links_at_the_boundary() {
         let no_id = parse_bookmark(&json!({"link": "https://e.com"})).unwrap_err();
-        assert_eq!(no_id.id, None);
+        assert_eq!(no_id.key, None);
         let bad_link =
             parse_bookmark(&json!({"_id": 5, "link": "javascript:alert(1)"})).unwrap_err();
-        assert_eq!(bad_link.id, Some(5));
+        assert_eq!(bad_link.key, Some(ItemKey::raindrop(5)));
         assert!(parse_bookmark(&json!({"_id": -1, "link": "https://e.com"})).is_err());
     }
 }

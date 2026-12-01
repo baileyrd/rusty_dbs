@@ -1,5 +1,9 @@
-//! Append-only JSONL ledger: one line per settled bookmark, so a batch
-//! resumes where it stopped and never refetches a done id.
+//! Append-only JSONL ledger: one line per settled item, so a batch
+//! resumes where it stopped and never refetches a done key.
+//!
+//! Lines are keyed by [`ItemKey`], written as `"key":"<source>/<id>"`.
+//! Lines from before #1663 hold a bare Raindrop `"id"` number and are read
+//! as `raindrop/<id>`, so an existing ledger is never rewritten.
 //!
 //! Each line is written whole and synced before the next item starts.
 //! A crash can leave at most one torn last line; loading skips it (and
@@ -11,11 +15,11 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use dbs_clip::FetchPath;
+use dbs_clip::{FetchPath, ItemKey};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// How a bookmark settled.
+/// How an item settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -30,10 +34,12 @@ pub enum Status {
 /// One ledger line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    pub id: u64,
+    #[serde(alias = "id", with = "key_serde")]
+    pub key: ItemKey,
     pub status: Status,
-    /// The bookmark's link as saved.
-    pub url: String,
+    /// The link as saved; `None` for a document, which has no page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(
         default,
         with = "fetch_path_serde",
@@ -46,8 +52,12 @@ pub struct Entry {
     /// Why it failed or was skipped (the whole fetch chain on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duplicate_of: Option<u64>,
+    #[serde(
+        default,
+        with = "key_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duplicate_of: Option<ItemKey>,
 }
 
 /// What loading found.
@@ -62,11 +72,11 @@ pub struct LoadReport {
 pub struct Ledger {
     /// `None` for a read-only (dry-run) ledger.
     file: Option<File>,
-    settled: HashMap<u64, Status>,
-    /// Normalised URL to the id that owns it (done, or claimed this run).
-    url_owner: HashMap<String, u64>,
-    /// Body hash to the done id that has it.
-    hash_owner: HashMap<String, u64>,
+    settled: HashMap<ItemKey, Status>,
+    /// Normalised URL to the key that owns it (done, or claimed this run).
+    url_owner: HashMap<String, ItemKey>,
+    /// Body hash to the done key that has it.
+    hash_owner: HashMap<String, ItemKey>,
 }
 
 impl Ledger {
@@ -117,50 +127,53 @@ impl Ledger {
         (ledger, report)
     }
 
-    /// Later lines win: a failed id that later succeeds is done. A failed
-    /// id gives up the URL it claimed, so a later save of the same page
+    /// Later lines win: a failed key that later succeeds is done. A failed
+    /// key gives up the URL it claimed, so a later save of the same page
     /// can still be tried.
     fn apply(&mut self, entry: &Entry) {
-        self.settled.insert(entry.id, entry.status);
+        self.settled.insert(entry.key.clone(), entry.status);
         if entry.status == Status::Failed {
-            self.url_owner.retain(|_, owner| *owner != entry.id);
+            self.url_owner.retain(|_, owner| *owner != entry.key);
         }
         if entry.status != Status::Done {
             return;
         }
-        if let Some(norm) = Url::parse(&entry.url).ok().map(|u| normalize_url(&u)) {
-            self.url_owner.entry(norm).or_insert(entry.id);
+        let url = entry.url.as_deref().and_then(|u| Url::parse(u).ok());
+        if let Some(norm) = url.map(|u| normalize_url(&u)) {
+            self.url_owner.entry(norm).or_insert(entry.key.clone());
         }
         if let Some(hash) = &entry.content_hash {
-            self.hash_owner.entry(hash.clone()).or_insert(entry.id);
+            self.hash_owner
+                .entry(hash.clone())
+                .or_insert(entry.key.clone());
         }
     }
 
-    /// Done and skipped ids are final; failed ones are retried.
-    pub fn is_settled(&self, id: u64) -> bool {
-        matches!(self.settled.get(&id), Some(Status::Done | Status::Skipped))
+    /// Done and skipped keys are final; failed ones are retried.
+    pub fn is_settled(&self, key: &ItemKey) -> bool {
+        matches!(self.settled.get(key), Some(Status::Done | Status::Skipped))
     }
 
-    /// The id that already owns this URL (done earlier, or claimed this
-    /// run), or `None` after claiming it for `id`.
-    pub fn claim_url(&mut self, id: u64, url: &Url) -> Option<u64> {
+    /// The key that already owns this URL (done earlier, or claimed this
+    /// run), or `None` after claiming it for `key`.
+    pub fn claim_url(&mut self, key: &ItemKey, url: &Url) -> Option<ItemKey> {
         let norm = normalize_url(url);
         match self.url_owner.get(&norm) {
-            Some(owner) if *owner != id => Some(*owner),
+            Some(owner) if owner != key => Some(owner.clone()),
             Some(_) => None,
             None => {
-                self.url_owner.insert(norm, id);
+                self.url_owner.insert(norm, key.clone());
                 None
             }
         }
     }
 
-    /// The other done id with this body hash, if any.
-    pub fn hash_owner(&self, id: u64, hash: &str) -> Option<u64> {
+    /// The other done key with this body hash, if any.
+    pub fn hash_owner(&self, key: &ItemKey, hash: &str) -> Option<ItemKey> {
         self.hash_owner
             .get(hash)
-            .copied()
-            .filter(|owner| *owner != id)
+            .filter(|owner| *owner != key)
+            .cloned()
     }
 
     /// Appends one line and syncs it to disk before returning.
@@ -204,6 +217,54 @@ pub fn normalize_url(url: &Url) -> String {
         format!("?{}", query.join("&"))
     };
     format!("//{host}{port}{path}{query}")
+}
+
+/// An [`ItemKey`] is written as `"<source>/<id>"`; a bare number (a
+/// line from before #1663) is read as a Raindrop id.
+mod key_serde {
+    use dbs_clip::ItemKey;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Raindrop(u64),
+        Key(String),
+    }
+
+    impl Wire {
+        fn key<E: serde::de::Error>(self) -> Result<ItemKey, E> {
+            match self {
+                Wire::Raindrop(id) => Ok(ItemKey::raindrop(id)),
+                Wire::Key(text) => text.parse().map_err(E::custom),
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(key: &ItemKey, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(key)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ItemKey, D::Error> {
+        Wire::deserialize(d)?.key()
+    }
+
+    pub mod option {
+        use super::Wire;
+        use dbs_clip::ItemKey;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(key: &Option<ItemKey>, s: S) -> Result<S::Ok, S::Error> {
+            match key {
+                Some(k) => super::serialize(k, s),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ItemKey>, D::Error> {
+            Option::<Wire>::deserialize(d)?.map(Wire::key).transpose()
+        }
+    }
 }
 
 mod fetch_path_serde {
@@ -255,9 +316,9 @@ mod tests {
     #[test]
     fn entry_round_trips_and_omits_empty_fields() {
         let entry = Entry {
-            id: 1,
+            key: ItemKey::raindrop(1),
             status: Status::Done,
-            url: "https://e.com/a".into(),
+            url: Some("https://e.com/a".into()),
             fetch_path: Some(FetchPath::RaindropCache),
             content_hash: Some("ab".into()),
             at: DateTime::parse_from_rfc3339("2026-11-24T08:00:00Z")
@@ -269,9 +330,34 @@ mod tests {
         let line = serde_json::to_string(&entry).expect("json");
         assert_eq!(
             line,
-            r#"{"id":1,"status":"done","url":"https://e.com/a","fetch_path":"raindrop_cache","content_hash":"ab","at":"2026-11-24T08:00:00Z"}"#
+            r#"{"key":"raindrop/1","status":"done","url":"https://e.com/a","fetch_path":"raindrop_cache","content_hash":"ab","at":"2026-11-24T08:00:00Z"}"#
         );
         assert_eq!(serde_json::from_str::<Entry>(&line).expect("parse"), entry);
         assert!(serde_json::from_str::<Entry>(&line.replace("raindrop_cache", "ftp")).is_err());
+    }
+
+    #[test]
+    fn lines_from_before_item_keys_load_as_raindrop_keys() {
+        let old = r#"{"id":1914904474,"status":"skipped","url":"https://e.com/a","at":"2026-11-24T08:00:00Z","reason":"duplicate: same URL","duplicate_of":1900852003}"#;
+        let entry: Entry = serde_json::from_str(old).expect("old line");
+        assert_eq!(entry.key, ItemKey::raindrop(1914904474));
+        assert_eq!(entry.duplicate_of, Some(ItemKey::raindrop(1900852003)));
+
+        let (ledger, report) = Ledger::replay(&format!("{old}\n"));
+        assert_eq!(report.entries, 1);
+        assert!(ledger.is_settled(&"raindrop/1914904474".parse().expect("key")));
+    }
+
+    #[test]
+    fn keys_from_other_sources_round_trip_and_bad_keys_are_unreadable() {
+        let line = r#"{"key":"reddit/t3_abc","status":"done","content_hash":"ab","at":"2026-11-24T08:00:00Z","duplicate_of":"youtube/dQw4w9WgXcQ"}"#;
+        let entry: Entry = serde_json::from_str(line).expect("line");
+        assert_eq!(entry.key.to_string(), "reddit/t3_abc");
+        assert_eq!(entry.url, None);
+        assert_eq!(serde_json::to_string(&entry).expect("json"), line);
+        for bad in [r#""reddit/../x""#, r#""pocket/1""#, "-1"] {
+            let line = format!(r#"{{"key":{bad},"status":"done","at":"2026-11-24T08:00:00Z"}}"#);
+            assert!(serde_json::from_str::<Entry>(&line).is_err(), "{bad}");
+        }
     }
 }
