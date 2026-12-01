@@ -86,6 +86,11 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Knowledge pipeline** (`dbs-pipeline`, #1658, #1659): a live page that
+  clips to nothing (a JS-only x.com post) now falls back to Raindrop's
+  stored copy, then Wayback. The ledger records where a redirected link
+  landed (`resolved_url`), notes cite it without `shem`/`utm_*`, and two
+  links that land on the same page settle as duplicates.
 - Browser login capture works. The YouTube, Reddit and Skool login
   buttons open a browser, save the session when you close it, and set
   the connector's key. `dbs capture` does the same on a desktop for

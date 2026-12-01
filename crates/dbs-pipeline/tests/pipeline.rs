@@ -252,6 +252,140 @@ fn every_path_failing_records_the_whole_chain_and_is_retried_later() {
     assert!(!ledger.is_settled(44), "failed ids are retried");
 }
 
+/// What a JS-only page (x.com, an SPA) serves: a 200 with an empty shell.
+const JS_SHELL: &str = "<html><head><title>X</title></head><body><div id=\"root\"></div>\
+<script>boot()</script></body></html>";
+
+/// A copy store whose stored copy for every id lives at `location`.
+struct CopyAt(Url);
+
+impl CopyStore for CopyAt {
+    fn copy_location(&self, _id: u64) -> Result<Option<Url>, String> {
+        Ok(Some(self.0.clone()))
+    }
+}
+
+#[test]
+fn live_page_with_no_article_falls_back_to_the_stored_copy() {
+    let mut site = Server::new();
+    site.mock("GET", "/share/1")
+        .with_status(302)
+        .with_header("location", "/status/1?shem=g1")
+        .create();
+    let live = site
+        .mock("GET", "/status/1")
+        .match_query(Matcher::Any)
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let copy = site
+        .mock("GET", "/copies/66")
+        .with_header("content-type", "text/html")
+        .with_body(ARTICLE)
+        .create();
+    let dir = Dir::new("no-content-cache");
+    let store = CopyAt(Url::parse(&format!("{}/copies/66", site.url())).expect("url"));
+    let summary = run_with(
+        &dir,
+        vec![bookmark(66, &format!("{}/share/1", site.url()))],
+        &store,
+        "http://unused.invalid/",
+        &CancelToken::new(),
+    );
+    live.assert();
+    copy.assert();
+    assert_eq!(summary.done, 1);
+    let e = &entries(&dir.ledger_path())[0];
+    assert_eq!(
+        (e.status, e.fetch_path.map(|p| p.as_str())),
+        (Status::Done, Some("raindrop_cache"))
+    );
+    let resolved = format!("{}/status/1", site.url());
+    assert_eq!(e.resolved_url.as_deref(), Some(resolved.as_str()));
+    let note = fs::read_to_string(dir.0.join("notes/66.md")).expect("note");
+    assert!(note.contains(&format!("source: \"{resolved}\"")), "{note}");
+}
+
+#[test]
+fn every_path_with_no_article_fails_naming_all_three() {
+    let mut site = Server::new();
+    site.mock("GET", Matcher::Regex("^/(spa|copies/77)$".into()))
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .expect(2)
+        .create();
+    let mut wayback = Server::new();
+    let original = format!("{}/spa", site.url());
+    let snapshot = format!("{}/web/20260101000000/{original}", wayback.url());
+    wayback
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(format!(r#"{{"archived_snapshots":{{"closest":{{"available":true,"status":"200","url":"{snapshot}"}}}}}}"#))
+        .create();
+    wayback
+        .mock("GET", format!("/web/20260101000000id_/{original}").as_str())
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let dir = Dir::new("no-content-all");
+    let store = CopyAt(Url::parse(&format!("{}/copies/77", site.url())).expect("url"));
+    let summary = run_with(
+        &dir,
+        vec![bookmark(77, &original)],
+        &store,
+        &format!("{}/", wayback.url()),
+        &CancelToken::new(),
+    );
+    assert_eq!(summary.failed, 1);
+    let e = &entries(&dir.ledger_path())[0];
+    assert_eq!(e.status, Status::Failed);
+    assert_eq!(
+        e.reason.as_deref(),
+        Some(
+            "live: page had no article content; \
+             raindrop_cache: page had no article content; \
+             wayback: page had no article content"
+        )
+    );
+}
+
+#[test]
+fn links_that_redirect_to_the_same_page_settle_as_a_duplicate() {
+    let mut site = Server::new();
+    for share in ["/share/a", "/share/b"] {
+        site.mock("GET", share)
+            .with_status(302)
+            .with_header("location", "/post?shem=g&utm_source=share&id=9")
+            .create();
+    }
+    site.mock("GET", "/post")
+        .match_query(Matcher::Any)
+        .with_header("content-type", "text/html")
+        .with_body(ARTICLE)
+        .expect(2)
+        .create();
+    let dir = Dir::new("resolved-dedupe");
+    let summary = run_with(
+        &dir,
+        vec![
+            bookmark(1, &format!("{}/share/a", site.url())),
+            bookmark(2, &format!("{}/share/b", site.url())),
+        ],
+        &NoCopies,
+        "http://unused.invalid/",
+        &CancelToken::new(),
+    );
+    assert_eq!((summary.done, summary.skipped), (1, 1));
+    let e = entries(&dir.ledger_path());
+    let resolved = format!("{}/post?id=9", site.url());
+    assert_eq!(e[0].resolved_url.as_deref(), Some(resolved.as_str()));
+    assert_eq!(e[1].resolved_url.as_deref(), Some(resolved.as_str()));
+    assert_eq!(e[1].duplicate_of, Some(1));
+    assert_eq!(e[1].reason.as_deref(), Some("duplicate: same resolved URL"));
+    let note = fs::read_to_string(dir.0.join("notes/1.md")).expect("note");
+    assert!(note.contains(&format!("source: \"{resolved}\"")), "{note}");
+}
+
 #[test]
 fn pdf_is_recorded_as_skipped() {
     let mut site = Server::new();
