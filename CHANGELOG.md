@@ -86,6 +86,9 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Reddit backup no longer soft-deletes old saves** (Mill Board #1662):
+  a saved walk of 990 or more items withholds its reconcile marker, since
+  Reddit's ~1,000-item listing cap may have hidden older saves.
 - Browser login capture works. The YouTube, Reddit and Skool login
   buttons open a browser, save the session when you close it, and set
   the connector's key. `dbs capture` does the same on a desktop for

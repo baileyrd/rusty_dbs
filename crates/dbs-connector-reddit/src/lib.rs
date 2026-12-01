@@ -36,7 +36,8 @@
 //! from the feed (no trash to poll). So this is a **full-enumeration**
 //! source: `supports_incremental = false`, and a full run yields a
 //! single [`ReconcileMarker`][dbs_core::ReconcileMarker] covering
-//! every live id.
+//! every live id, unless the walk is large enough to have hit Reddit's
+//! ~1,000-item listing cap (see `LISTING_CAP_GUARD`).
 //!
 //! Auth is a **path-valued secret**: `REDDIT_SESSION_DIR` points at
 //! the Playwright persistent-context directory holding the logged-in
@@ -818,6 +819,19 @@ enum Stage {
     Done,
 }
 
+/// A saved walk at or above this many children is treated as truncated,
+/// so its run withholds the reconcile marker.
+///
+/// Reddit listings, Saved included, stop at about 1,000 items (PRAW's
+/// documented limit; Reddit only documents the 100-per-page cap). Past
+/// that, the oldest saves silently drop out of the walk, and a marker
+/// over only the ids seen would soft-delete saves that still exist. The
+/// guard sits a little under 1,000 so a cap that lands slightly early
+/// still counts. Below it the walk is complete and un-saves are swept as
+/// before; at or above it un-saves are not detected until the feed
+/// shrinks again, which is the safe direction for a backup.
+const LISTING_CAP_GUARD: usize = 990;
+
 /// Progress through the acquired saved feed.
 struct ChildrenState {
     acquired: AcquireOutput,
@@ -958,6 +972,16 @@ impl RedditConnector {
             },
             note: "final".to_string(),
         })));
+        let walked = state.acquired.children.len();
+        if walked >= LISTING_CAP_GUARD {
+            eprintln!(
+                "reddit: withholding the reconcile marker: the saved walk returned {walked} \
+                 items (>= {LISTING_CAP_GUARD}), so Reddit's ~1,000-item listing cap may have \
+                 hidden older saves, and a sweep would soft-delete them although they are \
+                 still saved. Un-saves are not detected on this run."
+            );
+            return;
+        }
         out.push_back(Ok(FetchEvent::ReconcileMarker(ReconcileMarker::new(
             std::mem::take(&mut state.live_ids),
         ))));
@@ -1155,6 +1179,50 @@ mod tests {
                 "marker t1_c,t3_a,t3_b,t3_d",
             ]
         );
+    }
+
+    /// Runs a walk of `n` post children and reports whether the run
+    /// ended with a reconcile marker.
+    fn walk_emits_marker(n: usize) -> bool {
+        let connector = RedditConnector::new(RedditConfig::default());
+        let ctx = ctx_with(no_sleep_client(), None, false);
+        let children: Vec<Value> = (0..n)
+            .map(|i| {
+                let name = format!("t3_{i}");
+                post_child(&name, "T", &format!("/r/rust/{i}/"), "", "")
+            })
+            .collect();
+        let evs: Vec<FetchEvent> = connector
+            .fetch_with_acquire(&ctx, String::new(), fake_acquire(children))
+            .map(|r| r.unwrap())
+            .collect();
+        let items = evs
+            .iter()
+            .filter(|e| matches!(e, FetchEvent::Item(_)))
+            .count();
+        assert_eq!(items, n, "every child is still backed up");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, FetchEvent::Checkpoint(cp) if cp.note == "final")),
+            "the run still queues its final checkpoint"
+        );
+        evs.iter()
+            .any(|e| matches!(e, FetchEvent::ReconcileMarker(_)))
+    }
+
+    #[test]
+    fn a_walk_just_under_the_listing_cap_guard_emits_the_marker() {
+        assert!(walk_emits_marker(LISTING_CAP_GUARD - 1));
+    }
+
+    #[test]
+    fn a_walk_at_the_listing_cap_guard_withholds_the_marker() {
+        assert!(!walk_emits_marker(LISTING_CAP_GUARD));
+    }
+
+    #[test]
+    fn a_walk_past_the_listing_cap_withholds_the_marker() {
+        assert!(!walk_emits_marker(1_000));
     }
 
     #[test]
