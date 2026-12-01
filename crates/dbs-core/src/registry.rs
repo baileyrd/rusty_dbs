@@ -506,7 +506,7 @@ fn spawn_and_read_handshake_line(
     candidate: &ConnectorCandidate,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut child = Command::new(&candidate.command)
+    let mut child = crate::process::no_console_window(&mut Command::new(&candidate.command))
         .args(&candidate.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

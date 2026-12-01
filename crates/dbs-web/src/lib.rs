@@ -51,6 +51,7 @@ pub mod envfile;
 pub mod jobs;
 mod scheduler;
 pub mod setup;
+pub mod thumbs;
 
 use auth::SecurityConfig;
 
@@ -635,6 +636,239 @@ mod tests {
             location,
             "https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
         );
+    }
+
+    /// An item whose only image is a remote URL (stored without its
+    /// bytes, as Raindrop's covers are), in a config based at its own
+    /// temp dir so the thumbnail cache lives there.
+    fn seed_remote_cover_item(label: &str, cover_url: &str) -> (dbs_core::Config, i64) {
+        use dbs_core::{MediaRef, PreparedItem, SqliteStorage, Storage};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dbs-web-api-thumb-remote-test-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dbs.sqlite3");
+        let mut storage = SqliteStorage::open(db_path.to_str().unwrap()).unwrap();
+        storage.migrate().unwrap();
+        let source = storage
+            .upsert_source("rd", "raindrop", "p", "{}", 1)
+            .unwrap();
+        let run_id = storage
+            .begin_run(source.id, "p", "incremental", None)
+            .unwrap();
+        let cover = MediaRef {
+            url: cover_url.to_string(),
+            kind: "image".to_string(),
+            filename: None,
+            mime: None,
+            data: None,
+        };
+        let item = PreparedItem {
+            external_id: "r1".to_string(),
+            item_kind: "link".to_string(),
+            title: Some("A bookmark".to_string()),
+            url: Some("https://example.com/page".to_string()),
+            body: None,
+            tags: vec![],
+            item_created_at: Some("2026-01-01T00:00:00Z".to_string()),
+            item_updated_at: Some("2026-01-01T00:00:00Z".to_string()),
+            content_hash: "h1".to_string(),
+            raw_json: "{}".to_string(),
+            deleted: false,
+            media: vec![serde_json::to_value(&cover).unwrap()],
+        };
+        storage
+            .upsert_items(source.id, run_id, &[item], true, 0)
+            .unwrap();
+        let (rows, _) = storage
+            .browse_items(&dbs_core::ExportQuery::default(), None, 10, 0)
+            .unwrap();
+        assert_eq!(
+            rows[0]["thumbnail"], cover_url,
+            "the tile asks for this one"
+        );
+        let item_id = rows[0]["id"].as_i64().unwrap();
+
+        let mut config = test_config();
+        config.database = db_path.to_str().unwrap().to_string();
+        config.base_dir = dir;
+        (config, item_id)
+    }
+
+    #[tokio::test]
+    async fn api_thumb_serves_a_remote_cover_from_the_thumbnail_cache() {
+        let cover = "https://covers.example.test/a.png";
+        let (config, item_id) = seed_remote_cover_item("cached", cover);
+        // Fill the cache the way a first request's download would, so
+        // the route never needs the network.
+        let png = crate::thumbs::Thumb {
+            data: b"\x89PNG cached".to_vec(),
+            mime: "image/png".to_string(),
+        };
+        let cache = crate::thumbs::cache_dir(&config.base_dir);
+        crate::thumbs::cached_or_fetch(&cache, cover, |_| Ok(png.clone())).unwrap();
+        let base_dir = config.base_dir.clone();
+
+        let opts = ServeOptions {
+            config,
+            allow_setup: true,
+            schedule: false,
+        };
+        let response = router(None, opts)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/thumb/{item_id}"))
+                    .header(header::HOST, "127.0.0.1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert!(response.headers().contains_key(header::CACHE_CONTROL));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"\x89PNG cached");
+        std::fs::remove_dir_all(&base_dir).ok();
+    }
+
+    /// Three YouTube-like items: two in playlist "A" (one also in "B"),
+    /// one deleted item in "B", one untagged.
+    fn seed_tagged_items(label: &str) -> (dbs_core::Config, std::path::PathBuf) {
+        use dbs_core::{PreparedItem, SqliteStorage, Storage};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dbs-web-api-tags-test-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dbs.sqlite3");
+        let mut storage = SqliteStorage::open(db_path.to_str().unwrap()).unwrap();
+        storage.migrate().unwrap();
+        let source = storage
+            .upsert_source("yt", "youtube", "p", "{}", 1)
+            .unwrap();
+        let run_id = storage.begin_run(source.id, "p", "full", None).unwrap();
+        let item = |id: &str, tags: &[&str], deleted: bool| PreparedItem {
+            external_id: id.to_string(),
+            item_kind: "video".to_string(),
+            title: Some(format!("video {id}")),
+            url: None,
+            body: None,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            item_created_at: Some("2026-01-01T00:00:00Z".to_string()),
+            item_updated_at: Some("2026-01-01T00:00:00Z".to_string()),
+            content_hash: format!("h-{id}"),
+            raw_json: "{}".to_string(),
+            deleted,
+            media: Vec::new(),
+        };
+        storage
+            .upsert_items(
+                source.id,
+                run_id,
+                &[
+                    item("v1", &["playlist:A", "playlist:B"], false),
+                    item("v2", &["playlist:A"], false),
+                    item("v3", &["playlist:B"], true),
+                    item("v4", &[], false),
+                ],
+                true,
+                0,
+            )
+            .unwrap();
+        let mut config = test_config();
+        config.database = db_path.to_str().unwrap().to_string();
+        (config, dir)
+    }
+
+    #[tokio::test]
+    async fn api_source_tags_counts_each_tag_on_live_items_most_used_first() {
+        let (config, dir) = seed_tagged_items("counts");
+        let opts = ServeOptions {
+            config,
+            allow_setup: true,
+            schedule: false,
+        };
+        let router = router(None, opts);
+        let (status, body) = get_json(router.clone(), "/api/sources/yt/tags").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["tags"],
+            serde_json::json!([
+                {"tag": "playlist:A", "count": 2},
+                {"tag": "playlist:B", "count": 1},
+            ])
+        );
+        let (_, body) = get_json(router, "/api/sources/yt/tags?include_deleted=true").await;
+        assert_eq!(
+            body["tags"][1],
+            serde_json::json!({"tag": "playlist:B", "count": 2})
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn api_items_filters_by_tag() {
+        let (config, dir) = seed_tagged_items("filter");
+        let opts = ServeOptions {
+            config,
+            allow_setup: true,
+            schedule: false,
+        };
+        let router = router(None, opts);
+        let ids = |body: &serde_json::Value| {
+            let mut ids: Vec<String> = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["external_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let (status, body) =
+            get_json(router.clone(), "/api/items?source=yt&tag=playlist%3AA").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body), ["v1", "v2"]);
+        assert_eq!(body["total"], 2);
+        // Repeated `tag`: items carrying any of them.
+        let (_, body) = get_json(
+            router.clone(),
+            "/api/items?source=yt&tag=playlist%3AB&tag=playlist%3AA",
+        )
+        .await;
+        assert_eq!(ids(&body), ["v1", "v2"]);
+        let (_, body) = get_json(router, "/api/items?source=yt").await;
+        assert_eq!(body["total"], 3, "no tag filter: every live item");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_capture_path_never_carries_the_windows_verbatim_prefix() {
+        // Chromium given a `\\?\` profile directory saves no cookies,
+        // and a canonicalized `base_dir` carries that prefix on Windows.
+        let mut config = test_config();
+        config.base_dir = std::path::PathBuf::from(r"\\?\C:\data");
+        let spec = dbs_core::AuthCapture {
+            kind: "browser_session".to_string(),
+            secret_key: "K".to_string(),
+            login_url: String::new(),
+            label: String::new(),
+            target_dir_option: String::new(),
+            target_path: String::new(),
+            per_source: true,
+        };
+        let path = crate::api::capture_target_path(&config, "reddit", &spec).unwrap();
+        let text = path.to_string_lossy();
+        assert!(!text.starts_with(r"\\?\"), "{text}");
+        assert!(text.ends_with("reddit-session"), "{text}");
     }
 
     #[tokio::test]
@@ -1821,6 +2055,42 @@ mod tests {
         dir
     }
 
+    /// Points [`crate::setup::CAPTURE_PYTHON_ENV`] at a fake Python for
+    /// the whole test process, so capture tests never open a browser or
+    /// install anything. "import playwright" succeeds; a capture prints
+    /// a line and writes what the real script would: a profile directory
+    /// for `browser_session`, else a storage-state JSON with one cookie.
+    /// Every caller sets the same value, so concurrent tests agree.
+    #[cfg(unix)]
+    fn use_fake_capture_python() {
+        use std::os::unix::fs::PermissionsExt;
+        static FAKE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        FAKE.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "dbs-web-fake-capture-python-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("python");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\n\
+                 [ \"$2\" = \"import playwright\" ] && exit 0\n\
+                 echo 'A browser window is open.'\n\
+                 case \"$4\" in\n\
+                 browser_session) mkdir -p \"$6\" && echo profile > \"$6/Default\" ;;\n\
+                 *) printf '%s' '{\"cookies\":[{\"domain\":\".example.com\",\"name\":\"sid\",\
+                 \"value\":\"v\",\"path\":\"/\"}],\"origins\":[]}' > \"$6\" ;;\n\
+                 esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // SAFETY: runs once per process (inside `get_or_init`), and
+            // only capture tests read this variable.
+            unsafe { std::env::set_var(crate::setup::CAPTURE_PYTHON_ENV, &path) };
+        });
+    }
+
     /// Polls `GET /api/setup/:id` (the plain JSON snapshot route
     /// `jobs::sse_router` nests under `/api/setup`) until the job is no
     /// longer `running`.
@@ -1895,14 +2165,16 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn api_capture_connector_fails_cleanly_pending_issue_99() {
+    async fn api_capture_connector_saves_cookies_and_registers_the_secret() {
+        use_fake_capture_python();
         let dir = connectors_dir_with_a_fixture_auth_capture_connector(
             "capture-connector",
             "browser_cookies",
             "FIXTURE_COOKIES_FILE",
         );
         let mut config = test_config();
-        config.connectors_dir = Some(dir);
+        config.connectors_dir = Some(dir.clone());
+        config.base_dir = dir.clone();
         let opts = ServeOptions {
             config,
             allow_setup: true,
@@ -1918,11 +2190,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let id = body["id"].as_u64().unwrap();
         let snap = wait_until_setup_job_done(router, id).await;
-        assert_eq!(snap["status"], "error");
-        assert!(snap["error"]
-            .as_str()
-            .unwrap()
-            .contains("dedicated Playwright script"));
+        assert_eq!(snap["status"], "done", "{snap}");
+        let cookies = dir.join("captures").join("fixture-cookies.txt");
+        let text = std::fs::read_to_string(&cookies).unwrap();
+        assert!(
+            text.contains(".example.com\tTRUE\t/\tFALSE\t0\tsid\tv"),
+            "{text}"
+        );
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        assert!(env.contains("FIXTURE_COOKIES_FILE="), "{env}");
+        assert!(snap["events"]
+            .to_string()
+            .contains("A browser window is open."));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
@@ -1933,8 +2213,10 @@ mod tests {
             "browser_session",
             "FIXTURE_SESSION_DIR",
         );
+        use_fake_capture_python();
         let mut config = test_config();
-        config.connectors_dir = Some(dir);
+        config.connectors_dir = Some(dir.clone());
+        config.base_dir = dir.clone();
         config.sources.insert(
             "a".to_string(),
             dbs_core::SourceConfig {
@@ -1966,11 +2248,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let id = body["id"].as_u64().unwrap();
         let snap = wait_until_setup_job_done(router, id).await;
-        assert_eq!(snap["status"], "error");
-        assert!(snap["error"]
-            .as_str()
-            .unwrap()
-            .contains("dedicated Playwright script"));
+        assert_eq!(snap["status"], "done", "{snap}");
+        // Keyed by the source name, kept as the browser profile itself.
+        let profile = dir.join("captures").join("a-session");
+        assert!(profile.join("Default").is_file());
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        assert!(env.contains("FIXTURE_SESSION_DIR="), "{env}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

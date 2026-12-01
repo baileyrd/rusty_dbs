@@ -176,7 +176,9 @@ def main() -> None:
         _fail("config", "usage: acquire.py <communities|courses> <session_dir> <headless> <payload_json>")
 
     mode = sys.argv[1]
-    session_dir = Path(sys.argv[2])
+    # Chromium given a Windows `\\?\` verbatim path silently fails to
+    # save or load the profile's cookies; older captures stored one.
+    session_dir = Path(sys.argv[2].removeprefix("\\\\?\\"))
     headless = sys.argv[3].strip().lower() == "true"
     payload = json.loads(sys.argv[4])
     if mode not in ("communities", "courses"):

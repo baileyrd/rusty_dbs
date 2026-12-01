@@ -131,6 +131,9 @@ pub struct ExportQuery {
     pub sources: Option<Vec<String>>,
     /// Restrict to these item kinds; `None`/empty means every kind.
     pub item_types: Option<Vec<String>>,
+    /// Restrict to items carrying any of these tags (a playlist, a
+    /// subreddit, ...); `None`/empty means no tag filter.
+    pub tags: Option<Vec<String>>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub since_updated: Option<DateTime<Utc>>,
@@ -150,6 +153,7 @@ impl Default for ExportQuery {
         Self {
             sources: None,
             item_types: None,
+            tags: None,
             since: None,
             until: None,
             since_updated: None,
@@ -319,6 +323,19 @@ pub trait Storage: Send {
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<ItemRow>, u64), DbsError>;
+
+    /// Every tag on the source named `source`'s items, with how many
+    /// items carry it, most used first (ties by tag). Deleted items count
+    /// only with `include_deleted`. The web UI's per-source filter panel
+    /// lists these. The default reports none, for storages that don't
+    /// keep tags.
+    fn tag_counts(
+        &self,
+        _source: &str,
+        _include_deleted: bool,
+    ) -> Result<Vec<(String, u64)>, DbsError> {
+        Ok(Vec::new())
+    }
 
     /// Full detail for one item (raw payload + its media list), by
     /// internal id.

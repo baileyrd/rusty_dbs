@@ -1604,6 +1604,7 @@ fn cmd_export(
         } else {
             Some(item_type)
         },
+        tags: None,
         since: since_dt,
         until: until_dt,
         since_updated: since_updated_dt,
@@ -2771,15 +2772,36 @@ fn cmd_capture(config_path: &Path, target: &str, out: Option<PathBuf>) -> i32 {
     };
     let out_path = out.unwrap_or_else(|| PathBuf::from(default_out));
 
-    eprintln!(
-        "dbs capture: interactive browser capture isn't implemented in this port yet (see \
-         gap-analysis.md's Connectors cluster rows) \u{2014} resolved {target:?} to connector \
-         {:?} ({} capture); would write to {}",
-        rc.type_,
-        spec.kind,
-        out_path.display()
-    );
-    CONFIG_ERROR_EXIT_CODE
+    eprintln!("Capturing a {} login for {:?}.", rc.type_, target);
+    match capture_to_file(&spec, &out_path) {
+        Ok(()) => {
+            println!(
+                "Saved {}. Import it on the server: Sources \u{2192} {target} \u{2192} Import\u{2026}",
+                out_path.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("dbs capture: {e}");
+            STUB_EXIT_CODE
+        }
+    }
+}
+
+/// Runs the browser login for `spec` and writes the artifact the
+/// server's Import takes to `out`. A `browser_session` profile is
+/// captured into a temporary directory and zipped, since a profile is a
+/// directory and an upload is one file.
+fn capture_to_file(spec: &dbs_core::AuthCapture, out: &Path) -> Result<(), String> {
+    let progress = |line: String| eprintln!("{line}");
+    if spec.kind != "browser_session" {
+        return dbs_web::setup::capture_login(spec, out, &progress);
+    }
+    let profile = std::env::temp_dir().join(format!("dbs-capture-profile-{}", std::process::id()));
+    let result = dbs_web::setup::capture_login(spec, &profile, &progress)
+        .and_then(|()| dbs_web::setup::zip_dir(&profile, out));
+    std::fs::remove_dir_all(&profile).ok();
+    result
 }
 
 /// Mirrors the reference's `_slugify`: lowercase, runs of non-`[a-z0-9]`

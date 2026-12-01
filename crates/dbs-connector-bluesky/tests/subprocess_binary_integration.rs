@@ -7,17 +7,11 @@
 //! `SqliteStorage` ends up with the items a mock Bluesky (AT Protocol)
 //! API served.
 //!
-//! Unlike raindrop, `BlueskyConfig::identifier` (the handle/DID) has no
-//! non-empty default and `src/main.rs` has no way to inject one today
-//! (see its doc comment) — but that turns out not to block a real run:
-//! `identifier` is only ever used as an opaque value sent in the
-//! `createSession` request body, and nothing in `fetch()` validates it
-//! is non-empty before making that HTTP call. A permissive mock that
-//! doesn't care what `identifier` it was sent — exactly like a real
-//! Bluesky PDS, which authenticates off the app password, not the
-//! identifier string's shape — is therefore enough for a full,
-//! successful run. So this file uses the same two-test shape as
-//! raindrop's, rather than the honest-failure shape.
+//! `BlueskyConfig::identifier` (the handle/DID) has no default, and a
+//! real Bluesky PDS rejects a sign-in with an empty one as bad
+//! credentials, so `fetch()` refuses an empty identifier up front. Each
+//! run here therefore carries an `identifier` in its wire config, the way
+//! `[sources.NAME]` supplies it, and the mock checks it arrives.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -170,7 +164,10 @@ fn a_real_run_against_a_mock_api_commits_items_through_the_full_subprocess_bound
         store_media: false,
         max_media_bytes: 0,
         download_dir: None,
-        config: HashMap::new(),
+        config: HashMap::from([(
+            "identifier".to_string(),
+            serde_json::json!("alice.bsky.social"),
+        )]),
         http_timeout: 30.0,
         http_rate_limit_per_min: 0,
     };
@@ -187,11 +184,9 @@ fn a_real_run_against_a_mock_api_commits_items_through_the_full_subprocess_bound
 
 /// ADR-0002: proves the *real* per-source config path — `WireRunContext.config`
 /// → `Connector::configure` → `self.config.identifier` — works end to end.
-/// Unlike `mastodon`/`podcast`, an empty `identifier` doesn't make a run
-/// fail today (see this file's module doc comment), so this can't be
-/// proven by a run succeeding or failing — instead it asserts the mock
-/// `createSession` endpoint actually received the `identifier` the wire
-/// config carried, not `BlueskyConfig::default()`'s empty string.
+/// Asserts the mock `createSession` endpoint received the `identifier`
+/// the wire config carried, not `BlueskyConfig::default()`'s empty
+/// string.
 #[test]
 fn a_real_run_sends_the_wire_configs_identifier_in_create_session() {
     let _guard = ENV_LOCK.lock().unwrap();

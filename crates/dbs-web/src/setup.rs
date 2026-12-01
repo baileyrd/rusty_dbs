@@ -13,7 +13,7 @@
 //! event, so a setup job's log line is just `json!({"line": line})` —
 //! no second manager needed.
 //!
-//! **Two job kinds, two different levels of "real":**
+//! **Two job kinds:**
 //!
 //! - [`run_install_job`] is fully real: it derives `pip
 //!   install`/`playwright install chromium` steps from a connector's
@@ -21,14 +21,12 @@
 //!   [`dbs_core::Handshake::needs_playwright_browser`] (or the fixed
 //!   [`playwright_install_commands`] steps directly) and runs them for
 //!   real via [`run_commands`], streaming each line to the job.
-//! - [`run_capture_job`] is a documented stub: driving a real
-//!   Playwright browser *login* session needs a dedicated capture
-//!   script this port hasn't written yet — unlike the generic
-//!   Playwright-subprocess launcher itself (#99's
-//!   `dbs_connector_support::python_launch`), which is done and has
-//!   real callers (`dbs-connector-reddit`/`-skool`'s own
-//!   `scripts/acquire.py`, #187/#188). It fails cleanly with that
-//!   explanation rather than pretending to open a browser.
+//! - [`run_capture_job`] is real too: it runs `scripts/capture_login.py`,
+//!   which opens a visible browser on the server host at the
+//!   connector's login page and saves the session when the person
+//!   closes the window (a profile directory for Reddit/Skool, a
+//!   `cookies.txt` for YouTube). NotebookLM's login
+//!   ([`run_notebooklm_login_job`]) is still a stub.
 //!
 //! The pure validation/formatting helpers below
 //! ([`validate_netscape_cookies`], [`validate_storage_state`],
@@ -49,6 +47,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use dbs_core::process::no_console_window;
 use dbs_core::RegisteredConnector;
 use serde_json::json;
 
@@ -60,21 +59,42 @@ use crate::jobs::Job;
 /// since the two crates don't otherwise depend on each other in that
 /// direction and it's a few lines.
 fn find_python() -> Option<&'static str> {
-    ["python3", "python"]
-        .into_iter()
-        .find(|candidate| Command::new(candidate).arg("--version").output().is_ok())
+    ["python3", "python"].into_iter().find(|candidate| {
+        no_console_window(&mut Command::new(candidate))
+            .arg("--version")
+            .output()
+            .is_ok()
+    })
 }
 
 /// Whether the Playwright Python package is importable (capture needs
 /// it). `false` if no Python interpreter is found at all.
 pub fn playwright_present() -> bool {
-    let Some(python) = find_python() else {
-        return false;
-    };
-    Command::new(python)
+    find_python().is_some_and(playwright_importable)
+}
+
+/// Whether `python` can import the Playwright package.
+fn playwright_importable(python: &str) -> bool {
+    no_console_window(&mut Command::new(python))
         .args(["-c", "import playwright"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Names the Python that runs login capture, for example a virtualenv
+/// that already has Playwright. Unset: the first `python3`/`python` on
+/// `PATH`.
+pub const CAPTURE_PYTHON_ENV: &str = "DBS_CAPTURE_PYTHON";
+
+/// The Python to run login capture with: [`CAPTURE_PYTHON_ENV`] if set,
+/// else the one on `PATH`.
+fn capture_python() -> Option<String> {
+    std::env::var(CAPTURE_PYTHON_ENV)
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| find_python().map(str::to_string))
 }
 
 /// Fixed steps to make browser capture possible, as `(label, argv)`
@@ -193,7 +213,7 @@ pub fn run_commands(
         let [program, args @ ..] = argv.as_slice() else {
             return Err(format!("`{label}` has an empty argv"));
         };
-        let output = Command::new(program)
+        let output = no_console_window(&mut Command::new(program))
             .args(args)
             .output()
             .map_err(|e| format!("`{label}` failed to launch: {e}"))?;
@@ -224,21 +244,223 @@ pub fn run_install_job(job: &Arc<Job>, commands: &[(String, Vec<String>)]) -> Re
     run_commands(commands, |line| job.emit(json!({ "line": line })))
 }
 
+/// The login-capture script: opens a visible browser at the login page
+/// and saves the session when the person closes the window. See its
+/// docstring for the arguments and exit codes.
+const CAPTURE_SCRIPT: &str = include_str!("../scripts/capture_login.py");
+
+/// The capture script's exit code for "no browser could be started".
+const NO_BROWSER_EXIT: i32 = 3;
+
+/// How long a capture waits for the person to sign in and close the
+/// window before it saves the session as it is.
+const CAPTURE_TIMEOUT_SECS: u32 = 15 * 60;
+
 /// A [`crate::jobs::JobManager::start`]-compatible browser-auth
-/// capture job body. Always fails cleanly — see the module doc-comment
-/// on why real browser login capture isn't implemented in this port
-/// yet (a dedicated capture script, not the generic Playwright
-/// launcher itself, which is done — #99).
-pub fn run_capture_job(job: &Arc<Job>, target: &str) -> Result<(), String> {
-    job.emit(json!({
-        "line": format!("Opening a browser window on the server host for {target:?}.")
-    }));
-    Err(
-        "browser login capture needs a dedicated Playwright script this port hasn't written \
-         yet — capture on a desktop build of the reference and import the resulting session \
-         file instead."
-            .to_string(),
+/// capture job body: [`capture_login`], with each line emitted as
+/// `{"line": ...}` on `job`.
+pub fn run_capture_job(
+    job: &Arc<Job>,
+    spec: &dbs_core::AuthCapture,
+    target_path: &Path,
+) -> Result<(), String> {
+    capture_login(spec, target_path, &|line| job.emit(json!({ "line": line })))
+}
+
+/// Opens a visible browser on this machine at `spec.login_url`; when
+/// the person closes it, writes what the connector reads to
+/// `target_path`:
+///
+/// - `browser_session`: the browser profile directory itself.
+/// - `browser_cookies`: a Netscape `cookies.txt` (what yt-dlp reads).
+/// - `browser_storage_state`: a Playwright `storageState` JSON.
+///
+/// Installs the Playwright package first if it is missing, and
+/// Playwright's Chromium if no browser can be started. Progress goes to
+/// `emit`. The caller registers `target_path` under `spec.secret_key`
+/// (the server) or tells the person to import it (`dbs capture`).
+pub fn capture_login(
+    spec: &dbs_core::AuthCapture,
+    target_path: &Path,
+    emit: &impl Fn(String),
+) -> Result<(), String> {
+    let python = capture_python().ok_or(
+        "browser login needs Python 3 on the server's PATH (to run Playwright); install it \
+         or import a session file instead",
+    )?;
+    let python = python.as_str();
+    if !playwright_importable(python) {
+        emit("Playwright isn't installed; installing it first.".to_string());
+        run_commands(&[pip_install_playwright(python)], emit)?;
+    }
+
+    let script_out = match spec.kind.as_str() {
+        "browser_session" => target_path.to_path_buf(),
+        "browser_cookies" | "browser_storage_state" => std::env::temp_dir().join(format!(
+            "dbs-capture-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )),
+        other => return Err(format!("unsupported capture kind: {other:?}")),
+    };
+    let argv = capture_argv(python, spec, &script_out);
+
+    emit(format!("Opening {} on the server host.", spec.login_url));
+    match run_streaming(&argv, emit) {
+        Err(StepFailure::Exit(Some(NO_BROWSER_EXIT), _)) => {
+            emit("No browser could be started; installing Playwright's Chromium.".to_string());
+            run_commands(&[playwright_install_chromium(python)], emit)?;
+            run_streaming(&argv, emit).map_err(StepFailure::describe)?;
+        }
+        other => other.map_err(StepFailure::describe)?,
+    }
+
+    if spec.kind == "browser_session" {
+        return Ok(());
+    }
+    let result = save_captured_state(&spec.kind, &script_out, target_path);
+    std::fs::remove_file(&script_out).ok();
+    result?;
+    emit(format!("Saved to {}.", target_path.display()));
+    Ok(())
+}
+
+/// The argv that runs [`CAPTURE_SCRIPT`] for `spec`, writing to `out`.
+fn capture_argv(python: &str, spec: &dbs_core::AuthCapture, out: &Path) -> Vec<String> {
+    vec![
+        python.to_string(),
+        "-u".to_string(),
+        "-c".to_string(),
+        CAPTURE_SCRIPT.to_string(),
+        spec.kind.clone(),
+        spec.login_url.clone(),
+        out.to_string_lossy().into_owned(),
+        CAPTURE_TIMEOUT_SECS.to_string(),
+    ]
+}
+
+/// Turns the script's storage-state JSON at `script_out` into the file
+/// a `kind` capture's connector reads, written to `target_path`.
+fn save_captured_state(kind: &str, script_out: &Path, target_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(script_out)
+        .map_err(|e| format!("the capture wrote no session ({e})"))?;
+    let state = validate_storage_state(&text)?;
+    let cookies = state
+        .get("cookies")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if cookies.is_empty() {
+        return Err("the browser closed without any cookies; sign in, then close it".to_string());
+    }
+    let contents = match kind {
+        "browser_cookies" => to_netscape_cookies(&cookies),
+        _ => text,
+    };
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(target_path, contents)
+        .map_err(|e| format!("could not write {}: {e}", target_path.display()))
+}
+
+/// `pip install playwright` through `python`.
+fn pip_install_playwright(python: &str) -> (String, Vec<String>) {
+    (
+        "pip install playwright".to_string(),
+        [python, "-m", "pip", "install", "playwright"]
+            .map(str::to_string)
+            .to_vec(),
     )
+}
+
+/// `playwright install chromium` through `python`.
+fn playwright_install_chromium(python: &str) -> (String, Vec<String>) {
+    (
+        "playwright install chromium".to_string(),
+        [python, "-m", "playwright", "install", "chromium"]
+            .map(str::to_string)
+            .to_vec(),
+    )
+}
+
+/// Why a [`run_streaming`] step failed.
+#[derive(Debug)]
+enum StepFailure {
+    /// It could not be started.
+    Launch(String),
+    /// It exited unsuccessfully: the code (`None` if killed by a signal)
+    /// and the last non-blank line of its stderr.
+    Exit(Option<i32>, String),
+}
+
+impl StepFailure {
+    fn describe(self) -> String {
+        match self {
+            Self::Launch(e) => format!("could not start Python: {e}"),
+            Self::Exit(_, reason) if !reason.is_empty() => {
+                format!("login capture failed: {reason}")
+            }
+            Self::Exit(code, _) => format!(
+                "login capture failed (exit {})",
+                code.map_or("signal".to_string(), |c| c.to_string())
+            ),
+        }
+    }
+}
+
+/// Runs `argv`, passing each stdout line to `emit` as it is printed
+/// (a login can take minutes, so the job shows progress live). Stderr
+/// is collected for the failure reason.
+fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFailure> {
+    use std::io::{BufRead, Read};
+    use std::process::Stdio;
+
+    let [program, args @ ..] = argv else {
+        return Err(StepFailure::Launch("empty argv".to_string()));
+    };
+    let mut child = no_console_window(&mut Command::new(program))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| StepFailure::Launch(e.to_string()))?;
+    let mut stderr = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(stderr) = stderr.as_mut() {
+            stderr.read_to_string(&mut text).ok();
+        }
+        text
+    });
+    if let Some(stdout) = child.stdout.take() {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            emit(line);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| StepFailure::Launch(e.to_string()))?;
+    let stderr_text = stderr_reader.join().unwrap_or_default();
+    if status.success() {
+        return Ok(());
+    }
+    let reason = stderr_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    Err(StepFailure::Exit(status.code(), reason))
 }
 
 /// Raises unless `text` looks like a Netscape `cookies.txt`: the
@@ -325,6 +547,49 @@ pub fn to_netscape_cookies(cookies: &[serde_json::Value]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Zips the directory `dir` (a captured browser profile) into `out`, the
+/// format [`extract_session_zip`] and the server's Import take. Entry
+/// names are relative to `dir`, with `/` separators.
+pub fn zip_dir(dir: &Path, out: &Path) -> Result<(), String> {
+    let file = std::fs::File::create(out)
+        .map_err(|e| format!("could not create {}: {e}", out.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries = std::fs::read_dir(&current)
+            .map_err(|e| format!("could not read {}: {e}", current.display()))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("could not read {}: {e}", current.display()))?
+                .path();
+            let name = path
+                .strip_prefix(dir)
+                .map_err(|e| e.to_string())?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if path.is_dir() {
+                zip.add_directory(name, options)
+                    .map_err(|e| format!("could not add {}: {e}", path.display()))?;
+                pending.push(path);
+                continue;
+            }
+            let data = std::fs::read(&path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            zip.start_file(name, options)
+                .map_err(|e| format!("could not add {}: {e}", path.display()))?;
+            std::io::Write::write_all(&mut zip, &data)
+                .map_err(|e| format!("could not write {}: {e}", out.display()))?;
+        }
+    }
+    zip.finish()
+        .map_err(|e| format!("could not finish {}: {e}", out.display()))?;
+    Ok(())
 }
 
 /// Extracts a zipped Playwright profile directory into `target_dir`,
@@ -559,24 +824,145 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
-    async fn run_capture_job_fails_clearly_through_a_real_job() {
-        let manager = crate::jobs::JobManager::new();
-        let job = manager
-            .start(json!({"kind": "capture"}), |job| {
-                run_capture_job(&job, "reddit")
-            })
-            .ok()
-            .unwrap();
-        for _ in 0..200 {
-            if job.status() != crate::jobs::JobStatus::Running {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(job.status(), crate::jobs::JobStatus::Error);
-        let error = job.snapshot().error.unwrap();
-        assert!(error.contains("dedicated Playwright script"), "{error}");
+    fn write_state(dir: &Path, state: &serde_json::Value) -> std::path::PathBuf {
+        let path = dir.join("state.json");
+        std::fs::write(&path, state.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_cookies_capture_is_saved_as_netscape_cookies() {
+        let dir = temp_dir("save-cookies");
+        let state = json!({"cookies": [{"domain": ".youtube.com", "name": "SID",
+            "value": "v", "path": "/", "secure": true, "expires": 2000000000.0}],
+            "origins": []});
+        let script_out = write_state(&dir, &state);
+        let target = dir.join("captures").join("yt-cookies.txt");
+        save_captured_state("browser_cookies", &script_out, &target).unwrap();
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.starts_with("# Netscape HTTP Cookie File"), "{text}");
+        assert!(text.contains(".youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tv"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_storage_state_capture_is_saved_as_is() {
+        let dir = temp_dir("save-state");
+        let state = json!({"cookies": [{"domain": "a.com", "name": "n", "value": "v"}],
+            "origins": []});
+        let script_out = write_state(&dir, &state);
+        let target = dir.join("out.json");
+        save_captured_state("browser_storage_state", &script_out, &target).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(saved, state);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_capture_without_cookies_is_an_error_and_writes_nothing() {
+        let dir = temp_dir("save-empty");
+        let script_out = write_state(&dir, &json!({"cookies": [], "origins": []}));
+        let target = dir.join("cookies.txt");
+        let err = save_captured_state("browser_cookies", &script_out, &target).unwrap_err();
+        assert!(err.contains("without any cookies"), "{err}");
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_capture_that_wrote_nothing_is_an_error() {
+        let dir = temp_dir("save-missing");
+        let err = save_captured_state(
+            "browser_cookies",
+            &dir.join("nope.json"),
+            &dir.join("c.txt"),
+        )
+        .unwrap_err();
+        assert!(err.contains("wrote no session"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_zipped_profile_extracts_back_to_the_same_files() {
+        let dir = temp_dir("zip-roundtrip");
+        let profile = dir.join("profile");
+        std::fs::create_dir_all(profile.join("Default").join("Network")).unwrap();
+        std::fs::write(profile.join("Local State"), "{}").unwrap();
+        std::fs::write(profile.join("Default").join("Network").join("Cookies"), "c").unwrap();
+        let zip_path = dir.join("session.zip");
+        zip_dir(&profile, &zip_path).unwrap();
+
+        let out = dir.join("extracted");
+        extract_session_zip(&std::fs::read(&zip_path).unwrap(), &out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("Local State")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("Default").join("Network").join("Cookies")).unwrap(),
+            "c"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_capture_reports_the_scripts_last_stderr_line() {
+        let failure = StepFailure::Exit(Some(1), "the browser closed".to_string());
+        assert_eq!(
+            failure.describe(),
+            "login capture failed: the browser closed"
+        );
+        assert_eq!(
+            StepFailure::Exit(Some(2), String::new()).describe(),
+            "login capture failed (exit 2)"
+        );
+    }
+
+    #[test]
+    fn the_capture_script_is_passed_the_spec_and_output_path() {
+        let spec = dbs_core::AuthCapture {
+            kind: "browser_cookies".to_string(),
+            secret_key: "K".to_string(),
+            login_url: "https://example.com/login".to_string(),
+            label: String::new(),
+            target_dir_option: String::new(),
+            target_path: String::new(),
+            per_source: true,
+        };
+        let argv = capture_argv("py", &spec, Path::new("out.json"));
+        assert_eq!(argv[..3], ["py", "-u", "-c"]);
+        assert!(argv[3].contains("launch_persistent_context"));
+        assert_eq!(
+            argv[4..],
+            [
+                "browser_cookies",
+                "https://example.com/login",
+                "out.json",
+                &CAPTURE_TIMEOUT_SECS.to_string()
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_streaming_passes_stdout_lines_and_reports_the_exit() {
+        let dir = temp_dir("streaming");
+        let ok = write_script(&dir, "ok.sh", "echo one\necho two");
+        let lines = std::sync::Mutex::new(Vec::new());
+        run_streaming(&[ok.to_string_lossy().into_owned()], &|l| {
+            lines.lock().unwrap().push(l)
+        })
+        .unwrap();
+        assert_eq!(*lines.lock().unwrap(), ["one", "two"]);
+
+        let bad = write_script(&dir, "bad.sh", "echo why >&2\nexit 3");
+        let err = run_streaming(&[bad.to_string_lossy().into_owned()], &|_| {}).unwrap_err();
+        assert!(
+            matches!(&err, StepFailure::Exit(Some(3), r) if r == "why"),
+            "{err:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

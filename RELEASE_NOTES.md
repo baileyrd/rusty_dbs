@@ -8,6 +8,156 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Browser login capture works, and the server stops flashing windows
+**2026-11-27**
+
+**Login capture was never implemented.** The "YouTube login (opens a
+browser)" button, and the same buttons for Reddit and Skool, started a
+job that always failed with "browser login capture needs a dedicated
+Playwright script this port hasn't written yet". `dbs capture` was the
+same stub. So no login-based source could be set up except by importing
+a file that this port gave you no way to produce.
+
+- **The capture is real now.** `dbs-web/scripts/capture_login.py`
+  (embedded with `include_str!` and run as `python -u -c`) opens a
+  visible browser at the connector's login page. You sign in and close
+  the window. The session is read every second while the window is
+  open, because nothing can be read once it has closed. Each read
+  takes the cookies from the browser directly and local storage from
+  the tabs already open. Playwright's `storage_state()` isn't used: it
+  opens a tab for every site with local storage on each call, so the
+  first version flashed a tab every second and you couldn't sign in.
+  After 15
+  minutes the browser is closed and the session saved as it was.
+  - **YouTube (`browser_cookies`):** the script uses your installed
+    Chrome, or Edge, with a throwaway profile. Google refuses sign-in
+    from a browser marked as automated, so the automation flag and bar
+    are removed. The cookies are saved as a Netscape `cookies.txt`,
+    which is what yt-dlp reads.
+  - **Reddit and Skool (`browser_session`):** the profile directory is
+    the session. It is captured with Playwright's own Chromium, the
+    browser their `acquire.py` reopens it with.
+  - **A Reddit or Skool login could be lost on close.** Chromium
+    writes cookies to the profile only every ~30s and on a clean
+    shutdown. Closing the window ended the browser before it saved, so a
+    capture right after signing in left a profile with no cookies, and
+    the backup then said it wasn't signed in. After the window closes,
+    the script reopens the profile headless, writes in the cookies it
+    read while the window was open, and closes it cleanly. Cookies that
+    had no expiry get 30 days, since Chromium drops session cookies on
+    restart. Then it reopens the profile to count what was kept, and
+    fails if nothing was.
+  - **Chromium lost the cookies of a profile given a `\\?\` path.**
+    The capture path came from the canonicalized `base_dir`, so on
+    Windows it carried the verbatim prefix. Given such a profile
+    directory, Chromium starts normally but saves no cookies (checked: 1
+    cookie kept on a plain path, 0 on the prefixed one), so even the
+    re-save above came back empty. Capture and import paths, and the
+    `.env` entry, are now written without the prefix. The capture script
+    and Reddit's and Skool's `acquire.py` also strip it from paths an
+    older capture stored.
+  - The file goes where Import already put it
+    (`<config dir>/captures/<source>-cookies.txt` or `-session`), and
+    the connector's secret key is pointed at it in `.env`. The import
+    and capture routes now share that path and registration code.
+  - **Missing pieces are installed on first use.** If Playwright isn't
+    importable, the job runs `pip install playwright`. If no browser
+    starts (script exit code 3), it runs `playwright install chromium`
+    and tries once more. Each step streams to the setup log.
+  - `DBS_CAPTURE_PYTHON` picks the Python used for capture, for example
+    a virtualenv that already has Playwright. The tests use it to
+    swap in a fake Python, so they never open a browser.
+  - **`dbs capture <source>`** runs the same capture on a machine with
+    a screen. It writes `<target>-cookies.txt`, or `-session.zip` for a
+    profile, which the server's Import… accepts. That is the route the
+    UI already pointed headless servers to.
+  - NotebookLM's research login is still a stub.
+- **Console windows flashed every minute.** On Windows, a console
+  program started by a process with no console of its own gets a new
+  console window. `dbs serve` running in the background has none, and
+  its scheduler rediscovers every connector once a minute, so about 14
+  windows flashed on screen each minute. Opening the Connectors or Add
+  source pages did the same, and so did yt-dlp started by a connector.
+  `dbs_core::process::no_console_window` sets `CREATE_NO_WINDOW` on
+  connector discovery and runs, the setup jobs' Python, the connector
+  support helpers' yt-dlp/Python launches, and research's yt-dlp.
+  Spawns whose output goes to your terminal (`dbs update-ytdlp`) are
+  left alone.
+- **Library tiles had no thumbnails.** The listing gives each tile a
+  `thumbnail` (the first image media row's URL, such as a Raindrop
+  cover), and the tile loads it through `/api/thumb/:id`. That route only
+  served image bytes stored with the backup, or a YouTube video's CDN
+  image. Raindrop stores covers as URLs without bytes, so every tile got
+  a 404. The route now downloads the remote image once into
+  `<config dir>/cache/thumbs/`, keyed by a hash of the URL, and serves it
+  from there (`dbs_web::thumbs`).
+  - Only `http`/`https`, at most 5 MB, 10-second timeout. The result
+    must be an image (a declared `image/*` type or PNG/JPEG/GIF/WebP
+    magic bytes). A failed download is remembered for a day, not retried
+    on every page view.
+  - Responses carry `Cache-Control: private, max-age=86400`.
+  - The route also rediscovered every connector on each request,
+    starting all 14 connector binaries per tile (hundreds of processes
+    per page). It now reads the item from storage directly.
+  - `dbs-web` now depends on `reqwest` directly. It uses the version and
+    features `dbs-core` already builds, so nothing new is compiled.
+
+- **Reddit backups failed with "Execution context was destroyed".**
+  The connector runs its JSON requests inside a reddit.com page. Reddit
+  now serves the home page behind a JavaScript bot check that redirects
+  to `/?js_challenge=1&solution=...` about 0.2s after load, and the
+  redirect killed the first request every time. A request interrupted
+  by a navigation is now retried, up to 3 times, after the page
+  settles. The page must stay the real home page, because passing the
+  check is what lets the requests through.
+  - A profile without Reddit's login cookie (`reddit_session`) now fails
+    with "the captured Reddit session isn't signed in", instead of a
+    403 that blamed either the cookies or bot protection.
+
+- **A Bluesky source without a handle failed as "rejected credentials".**
+  `identifier` (the account handle) had an empty default and wasn't
+  required, so the add-source form hid it among optional fields. The run
+  then signed in with an empty handle, and Bluesky's refusal was
+  reported as a bad app password. The schema now marks `identifier` as
+  required (the form asks for it), and `fetch` stops before signing in
+  if it's empty, saying which setting to add. Mastodon's `instance` and
+  Podcast's `feeds`, which a run can't do without either, are marked
+  required too. The integration test comment claiming a real server
+  ignores the identifier is corrected.
+
+- **Filter a source by list or category.** A source's page has a panel
+  beside its tiles listing every tag its items carry, with counts:
+  YouTube playlists, subreddits, Skool communities, Raindrop tags. Tags
+  written `<kind>:<name>` are grouped under that kind (`playlist:` →
+  Playlists) and listed first; plain tags go under Tags. Each group
+  shows 12 entries, then "Show all", and a search box finds any tag.
+  Clicking one filters the tiles, and clicking it again clears it.
+  - `GET /api/sources/:name/tags` returns `{tags: [{tag, count}]}`, most
+    used first (`Storage::tag_counts`, which by default returns none).
+  - `GET /api/items` takes `tag` (repeatable: items carrying any of
+    them), backed by a new `ExportQuery::tags`.
+  - `/api/items` now reads storage directly. It used to rediscover
+    every connector, starting all 14 binaries, for each page of tiles.
+
+### Added
+- A filter panel on each source's page: pick a playlist, subreddit,
+  community or tag to narrow the tiles.
+
+### Fixed
+- Bluesky failing as "rejected credentials" when no handle was set.
+- Reddit backups failing on Reddit's bot-check redirect.
+- Login capture for YouTube, Reddit and Skool, in the web UI and
+  `dbs capture`.
+- Console windows flashing on Windows while `dbs serve` runs.
+- Blank Library tiles for items whose thumbnail is a remote URL.
+
+### Security
+- Captured cookies and profiles are written only under the config
+  directory and registered in `.env`, as imports already were. Nothing
+  is logged except the cookie count.
+
+---
+
 ## Close the follow-ups found while streaming connectors
 **2026-11-27**
 
