@@ -206,12 +206,19 @@ Order assumes batch 1 (#1310) has proven the Raindrop path.
 | Y1 | YouTube transcript renderer (pure, json3 fixtures, rolling-dupe collapse) + Liked/Watch Later adapter with yt-dlp subtitles; no-caption → skip and record. | P1 |
 | R3 | Followed subreddits: top-N weekly + 90-day raw expiry. Per Nano's Q1. | R1 |
 | Y2 | Subscriptions: RSS poll + allowlist (or Nano's Q2 choice). | Y1 |
-| Y3 | Optional local STT for Liked/Watch Later. Only if Nano picks it in Q3. | Y1 |
+| ~~Y3~~ | ~~Optional local STT~~ (dropped: Nano chose skip and record, 2026-12-01). | — |
 
 Distillation is not repeated here: every raw file goes through #1311's
 ingest + distill like a Raindrop clip.
 
 ## 5. Questions for Nano
+
+**Answered by Nano on 2026-12-01: 1(a), 2(a), 3(a), 4 yes.** Followed
+subreddits are top 5 a week with a 90-day raw expiry; subscriptions use
+an allowlist for transcripts; caption-less videos are skipped and
+recorded, so Y3 (local speech-to-text) is dropped; Nano requests the
+Reddit data export. Saved in remind-me as decisions tagged `mill-1313`.
+
 
 1. **Followed subreddits:** (a) top 5 a week per subreddit, raw kept 90
    days *(recommended; this approves the 90-day automatic deletion of raw
