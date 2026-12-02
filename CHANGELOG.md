@@ -11,6 +11,10 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **Near-copy dedupe** (`dbs-pipeline`, #1661, D204): a page that copies
+  another under a different URL (MinHash over word 5-shingles, estimated
+  Jaccard >= 0.40) is skipped as `duplicate_of` the earlier note of the same source, like an
+  identical body.
 - **Source filter panel:** each source's page lists its playlists,
   subreddits, communities and tags with counts. Pick one to filter the
   tiles.

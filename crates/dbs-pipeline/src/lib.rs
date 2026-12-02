@@ -16,4 +16,5 @@ pub mod ledger;
 pub mod plan;
 pub mod reddit;
 pub mod runner;
+pub mod similar;
 pub mod source;
