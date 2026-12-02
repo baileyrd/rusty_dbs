@@ -731,6 +731,7 @@ dependencies = [
  "chrono",
  "ctrlc",
  "dbs-clip",
+ "dbs-connector-reddit",
  "dbs-core",
  "mockito",
  "reqwest",

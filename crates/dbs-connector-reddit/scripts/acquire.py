@@ -11,13 +11,24 @@ keeps the mapping logic in exactly one place instead of parallel-ported
 in Python and Rust.
 
 Invocation: `python3 acquire.py <session_dir> <headless: true|false>
-<max_pages> <delay_seconds>`. Always emits exactly one line of JSON to
+<max_pages> <delay_seconds> [<stop_at> [<threads>]]`. The two optional
+arguments serve the knowledge pipeline's incremental walk (Mill Board
+#1664); the backup connector passes neither (or "" and 0):
+
+  stop_at  comma-separated fullnames (`t3_…`, `t1_…`) already ingested;
+           the walk ends at the first of them and leaves it out.
+  threads  for the oldest N children walked, also fetch the thread
+           around each one and attach it as `thread` (the raw two-listing
+           JSON array) or, when Reddit has no such thread (404) or
+           answers malformed JSON, `thread_error`.
+
+Always emits exactly one line of JSON to
 stdout and nothing else there (diagnostics go to stderr, where Rust
 doesn't parse them) so the caller's line-oriented result parsing can't
 be confused by, say, Playwright's own startup chatter:
 
   success: {"ok": true, "account": "<name>", "children": [...],
-            "complete": true|false}
+            "complete": true|false, "stopped": true|false}
   failure: {"ok": false, "kind": "config"|"auth"|"transient"|
             "rate_limited", "message": "..."}
 
@@ -27,12 +38,14 @@ Exit code mirrors `ok`: 0 on success, 1 on failure.
 well-formed Listing page with an explicitly null `after`. A walk that
 stopped at `max_pages`, on a malformed page, or on a page with no
 children but a cursor, is incomplete, and Rust then withholds its
-reconcile marker so unseen saves are not soft-deleted.
+reconcile marker so unseen saves are not soft-deleted. `stopped` is true
+when the walk ended at a `stop_at` fullname.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -188,10 +201,16 @@ def _parse_listing(text: str) -> tuple[list[dict[str, Any]], str | None] | None:
 
 
 def _walk_saved_json(
-    page: Any, name: str, max_pages: int, delay: float
-) -> tuple[list[dict[str, Any]], bool]:
-    """Walk the saved listing; return its children and whether the walk
-    reached the listing's end.
+    page: Any,
+    name: str,
+    max_pages: int,
+    delay: float,
+    stop_at: frozenset[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Walk the saved listing; return its children, whether the walk
+    reached the listing's end, and whether it stopped at a `stop_at`
+    fullname (the saved feed is newest first, so everything after that
+    one was walked by an earlier run).
 
     Completion needs positive evidence: a well-formed page whose `after`
     is explicitly null. A malformed page, a page with a cursor but no
@@ -211,35 +230,112 @@ def _walk_saved_json(
         listing = _parse_listing(text)
         if listing is None:
             print(f"reddit: {url} returned a malformed listing", file=sys.stderr)
-            return children, False
+            return children, False, False
         page_children, after = listing
 
         for child in page_children:
             fullname = child["data"]["name"]
+            if fullname in stop_at:
+                return children, False, True
             if fullname not in seen_ids:  # listings can repeat across pages
                 seen_ids.add(fullname)
                 children.append(child)
 
         if after is None:
-            return children, True
+            return children, True, False
         if not page_children:
-            return children, False
+            return children, False, False
         if delay:
             time.sleep(delay)
 
-    return children, False
+    return children, False, False
+
+
+# Reddit ids are base-36; anything else is not put in a URL.
+_ID = re.compile(r"[a-z0-9]+")
+
+
+def _thread_url(child: dict[str, Any]) -> str | None:
+    """The JSON URL of the thread around a saved post or comment, or
+    None when the child lacks the ids to build it.
+
+    A post: its top 10 top-level comments with two levels of replies. A
+    comment: up to 8 ancestors (`context`), the comment and its replies.
+    The renderer applies the exact selection.
+    """
+    data = child.get("data") or {}
+    name = data.get("name") or ""
+    kind, _, own = name.partition("_")
+    if kind == "t3" and _ID.fullmatch(own):
+        return (
+            f"https://www.reddit.com/comments/{own}.json"
+            "?sort=top&limit=10&depth=2&raw_json=1"
+        )
+    link = (data.get("link_id") or "").removeprefix("t3_")
+    if kind == "t1" and _ID.fullmatch(own) and _ID.fullmatch(link):
+        return (
+            f"https://www.reddit.com/comments/{link}/_/{own}.json"
+            "?context=8&sort=top&raw_json=1"
+        )
+    return None
+
+
+def _attach_threads(
+    page: Any, children: list[dict[str, Any]], count: int, delay: float
+) -> None:
+    """Attach `thread` (or `thread_error`) to the oldest `count` children.
+
+    Per item: a thread Reddit will not serve (404, or 403 for a private or
+    banned subreddit; the saved feed itself was readable) or a child with
+    no ids, both marked `thread_gone`, and a malformed answer, which may be
+    passing and is not marked. Any other failure (401, 429, 5xx) fails the
+    run through _check_status, so nothing newer than it is ingested.
+    """
+    if count <= 0:
+        return
+    for child in children[len(children) - count :]:
+        url = _thread_url(child)
+        if url is None:
+            child["thread_error"] = "no post or comment id to fetch the thread by"
+            child["thread_gone"] = True
+            continue
+        status, text = _page_get(page, url)
+        if status in (403, 404):
+            child["thread_error"] = f"HTTP {status} from {url}"
+            child["thread_gone"] = True
+            continue
+        _check_status(status, url)
+        try:
+            thread = json.loads(text)
+        except ValueError:
+            thread = None
+        if isinstance(thread, list) and len(thread) == 2:
+            child["thread"] = thread
+        else:
+            child["thread_error"] = f"malformed thread JSON from {url}"
+        if delay:
+            time.sleep(delay)
 
 
 def main() -> None:
-    if len(sys.argv) != 5:
-        _fail("config", "usage: acquire.py <session_dir> <headless> <max_pages> <delay>")
+    if len(sys.argv) not in (5, 6, 7):
+        _fail(
+            "config",
+            "usage: acquire.py <session_dir> <headless> <max_pages> <delay> "
+            "[<stop_at> [<threads>]]",
+        )
 
     # Chromium given a Windows `\\?\` verbatim path silently fails to
     # save or load the profile's cookies; older captures stored one.
     session_dir = Path(sys.argv[1].removeprefix("\\\\?\\"))
     headless = sys.argv[2].strip().lower() == "true"
-    max_pages = int(sys.argv[3])
-    delay = float(sys.argv[4])
+    try:
+        max_pages = int(sys.argv[3])
+        delay = float(sys.argv[4])
+        threads = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+    except ValueError as exc:
+        _fail("config", f"acquire.py: bad numeric argument ({exc})")
+    stop_at = frozenset(n for n in (sys.argv[5] if len(sys.argv) > 5 else "").split(",") if n)
 
     try:
         from playwright.sync_api import sync_playwright
@@ -264,7 +360,10 @@ def main() -> None:
                 page.goto(_ANCHOR_URL, wait_until="load")
                 _require_login_cookie(context)
                 name = _verify_login(page)
-                children, complete = _walk_saved_json(page, name, max_pages, delay)
+                children, complete, stopped = _walk_saved_json(
+                    page, name, max_pages, delay, stop_at
+                )
+                _attach_threads(page, children, min(threads, len(children)), delay)
             finally:
                 context.close()
     except SystemExit:
@@ -274,7 +373,13 @@ def main() -> None:
 
     print(
         json.dumps(
-            {"ok": True, "account": name, "children": children, "complete": complete}
+            {
+                "ok": True,
+                "account": name,
+                "children": children,
+                "complete": complete,
+                "stopped": stopped,
+            }
         )
     )
     sys.exit(0)

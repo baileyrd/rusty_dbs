@@ -76,6 +76,16 @@ pub trait CopyStore {
     fn copy_location(&self, id: u64) -> Result<Option<Url>, String>;
 }
 
+/// No stored copies: for sources other than Raindrop, whose links have
+/// none.
+pub struct NoCopies;
+
+impl CopyStore for NoCopies {
+    fn copy_location(&self, _id: u64) -> Result<Option<Url>, String> {
+        Ok(None)
+    }
+}
+
 /// Shared between workers: Raindrop's rate limit is per user, so one
 /// limiter guards every worker's calls.
 impl CopyStore for Mutex<RaindropApi> {

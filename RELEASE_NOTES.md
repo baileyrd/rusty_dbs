@@ -8,6 +8,64 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: Reddit saved items (Mill Board #1664)
+**2026-12-02**
+
+R1 of the Reddit/YouTube design (§3.1 of
+`docs/design/knowledge-pipeline-reddit-youtube.md`), on the source port
+from #1663.
+
+**Renderer.** `dbs_clip::reddit::render` is pure, like `clip`: a saved
+post becomes its text plus the top 10 top-level comments by score with
+their best 2 replies each; a saved comment becomes the post as context,
+its ancestor chain, the comment and its top 5 replies. Deleted, removed
+and AutoModerator comments are left out of the selections. Frontmatter
+keeps the clip's keys and adds `subreddit`, `reddit_kind`, `score`,
+`flair` and `link`.
+
+**Incremental walk.** `acquire.py` takes two optional arguments: a
+`stop_at` list of fullnames already ingested (the walk ends at the first
+one) and a thread count (the thread around each of the oldest N saves
+walked is fetched in the same browser session). A thread Reddit will not serve (404, 403)
+is per item; a 401, 429 or 5xx fails the run. The backup connector
+passes neither and behaves as before.
+
+**Adapter.** `dbs_pipeline::reddit::RedditSaved` validates the JSON with
+the backup's own `record_from_child` and returns the saves just after
+the ledger's frontier, oldest first, so a run cut short only ever leaves
+newer saves behind for the next walk. The stop set is the 25 most
+recently settled thread keys, so unsaving one does not force a full walk.
+A walk that reached neither a known save nor the feed's end is refused
+whole. A save whose thread may come back (malformed answer) holds the
+frontier for the next run; one Reddit will not serve (404, or 403 for a
+private subreddit) is rendered from the saved listing alone and settles
+like any save. A malformed comment listing is refused, not read as no
+comments. A link post's target is queued before its thread, so it is
+always settled when the thread is; a target whose whole fetch chain
+fails is recorded failed and not retried once the frontier passes it
+(the thread note keeps its URL in `link:`).
+A link post's target is a second item (`t3_…-link`) fetched and clipped
+like a bookmark and deduped by URL against Raindrop; Reddit-hosted
+targets are not fetched. `by_ids` waits for R2 (the data export).
+
+**CLI.** `dbs-pipeline --source reddit --newest N --out RAW_ROOT` reads
+the session from `REDDIT_SESSION_DIR` (`--session-env`, `--headed`). The
+ledger stays `<out>/raindrop/ledger.jsonl` for every source, which is
+what dedupes across them.
+
+**Near copies (#304).** The near-copy check now applies only to fetched
+pages. A rendered document is keyed by its source's own id, and a saved
+Reddit comment repeats its saved post's text by design (J = 0.61 on a
+long self post), so both are written. Link targets, Reddit's included,
+are still checked within their source. The reloaded index follows the
+same rule: only notes with a `fetch_path` (clipped pages) are sketched,
+so the outcome does not depend on which run wrote a document.
+
+No new third-party dependency: `dbs-pipeline` now depends on the
+in-repo `dbs-connector-reddit`.
+
+---
+
 ## Skip pages that copy another site's article
 **2026-12-02**
 

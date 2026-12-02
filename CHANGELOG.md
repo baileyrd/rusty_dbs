@@ -18,6 +18,8 @@ yet, so everything so far is under Unreleased.
 - **Source filter panel:** each source's page lists its playlists,
   subreddits, communities and tags with counts. Pick one to filter the
   tiles.
+- **Reddit saved items in the knowledge pipeline** (#1664): thread
+  renderer in `dbs-clip`, incremental daily walk (`--source reddit`).
 - **Knowledge pipeline runner** (`dbs-pipeline`, #1308): Raindrop source,
   live/Raindrop-copy/Wayback fetch chain, resumable JSONL ledger.
 - **Clip core** (`dbs-clip`, #1306): pure HTML-to-markdown clipper with

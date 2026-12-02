@@ -235,9 +235,13 @@ fn settle(
 }
 
 /// Writes a clipped page or a rendered document unless another done
-/// item already has its content, or a note of the same source is a near
-/// copy of it (#1661, D204); `base` is the entry to complete. The caller
-/// holds the ledger lock.
+/// item already has its content, or, for a fetched page, a note of the
+/// same source is a near copy of it (#1661, D204); `base` is the entry to
+/// complete. The caller holds the ledger lock.
+///
+/// A rendered document is never a near copy: it is keyed by its source's
+/// own id, not a URL, and documents of one thread overlap by design (a
+/// saved Reddit comment repeats its saved post's text, #1664).
 fn settle_clipped(
     item: &Item,
     clipped: &Clipped,
@@ -250,7 +254,10 @@ fn settle_clipped(
     if let Some(owner) = ledger.hash_owner(&item.key, &hash) {
         return record(ledger, base.duplicate(owner, "same content").hash(hash));
     }
-    let sketch = Sketch::of(&clipped.body);
+    let sketch = match item.body {
+        Body::Link(_) => Sketch::of(&clipped.body),
+        Body::Document(_) => None,
+    };
     let mut sketches = lock(shared.sketches)?;
     if let Some(copy) = sketch
         .as_ref()

@@ -79,6 +79,9 @@ pub struct Rejected {
 pub struct Listing {
     pub items: Vec<Item>,
     pub rejected: Vec<Rejected>,
+    /// What the caller should know about the listing as a whole, such
+    /// as a walk that may have missed items.
+    pub warnings: Vec<String>,
 }
 
 /// Why a source call failed as a whole.

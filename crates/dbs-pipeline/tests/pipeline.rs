@@ -897,7 +897,7 @@ fn an_existing_raindrop_note_suppresses_a_near_copy_but_not_another_source() {
             )
         })
         .collect();
-    let note = format!("---\ntitle: \"Scheduler news\"\n---\n\n{earlier}");
+    let note = format!("---\ntitle: \"Scheduler news\"\nfetch_path: live\n---\n\n{earlier}");
     fs::write(raindrop_dir.join("1912172691.md"), &note).expect("note");
     let url = |p: &str| format!("{}/{p}", site.url());
     let summary = run_with(
