@@ -90,6 +90,11 @@ yet, so everything so far is under Unreleased.
   a saved walk withholds its reconcile marker unless it reached the end of
   the listing (not stopped by `max_pages`) and returned fewer than 990
   items, since Reddit's ~1,000-item listing cap may have hidden older saves.
+- **Clip quality from batch 1** (`dbs-clip`, #1660): in-article
+  boilerplate (home link, job banner, "preferred source" line, author
+  box) is dropped; highlights are capped with the cut marked `[…]`;
+  code inside list items stays fenced; short bodies get `quality: thin`;
+  a `published` date later than the bookmark is left empty.
 - Browser login capture works. The YouTube, Reddit and Skool login
   buttons open a browser, save the session when you close it, and set
   the connector's key. `dbs capture` does the same on a desktop for
