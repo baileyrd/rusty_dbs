@@ -205,9 +205,7 @@ fn settle_fetched(
         return record(&mut ledger, entry);
     }
     write_note(&batch.out_dir, bookmark.id, &clipped.markdown())?;
-    if let Some(sketch) = sketch {
-        sketches.insert(bookmark.id, sketch);
-    }
+    sketches.set(bookmark.id, sketch);
     let done = Entry {
         status: Status::Done,
         ..base

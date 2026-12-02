@@ -92,15 +92,20 @@ impl SketchIndex {
             };
             let markdown = fs::read_to_string(&path)?;
             if let Some(sketch) = Sketch::of(note_body(&markdown)) {
-                index.insert(id, sketch);
+                index.set(id, Some(sketch));
             }
         }
         Ok(index)
     }
 
-    /// Adds a written note's sketch.
-    pub fn insert(&mut self, id: u64, sketch: Sketch) {
-        self.entries.push((id, sketch));
+    /// Records the sketch of the note just written for `id`, replacing
+    /// any sketch of an earlier version of that note (a retry after a crash
+    /// rewrites it); `None` when the new note is too short for one.
+    pub fn set(&mut self, id: u64, sketch: Option<Sketch>) {
+        self.entries.retain(|(other, _)| *other != id);
+        if let Some(sketch) = sketch {
+            self.entries.push((id, sketch));
+        }
     }
 
     /// The most similar other note at or above [`THRESHOLD`]; on a tie,
@@ -152,32 +157,48 @@ fn words(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// Drops text between backticks and markdown link targets `](...)`.
+/// Drops code spans (a backtick run up to the next run of the same length)
+/// and markdown link targets `](...)` on one line. An unmatched delimiter
+/// is kept as text, so a stray backtick never hides the rest of a page.
 fn strip_code_and_targets(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
-    let mut in_code = false;
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '`' {
-            in_code = !in_code;
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = skip_code_span(rest).or_else(|| skip_link_target(rest)) {
             out.push(' ');
-            continue;
-        }
-        if in_code {
-            continue;
-        }
-        if c == ']' && chars.peek() == Some(&'(') {
-            for t in chars.by_ref() {
-                if t == ')' {
-                    break;
-                }
-            }
-            out.push(' ');
+            rest = after;
             continue;
         }
         out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
     out
+}
+
+/// After the code span `text` opens with, if it closes.
+fn skip_code_span(text: &str) -> Option<&str> {
+    let run = text.len() - text.trim_start_matches('`').len();
+    if run == 0 {
+        return None;
+    }
+    let mut at = run;
+    while let Some(found) = text[at..].find('`') {
+        let start = at + found;
+        let len = text[start..].len() - text[start..].trim_start_matches('`').len();
+        if len == run {
+            return Some(&text[start + len..]);
+        }
+        at = start + len;
+    }
+    None
+}
+
+/// After the link target `text` opens with (`](` to `)` on the same line).
+fn skip_link_target(text: &str) -> Option<&str> {
+    let target = text.strip_prefix("](")?;
+    let line = target.split('\n').next().unwrap_or_default();
+    let close = line.find(')')?;
+    Some(&target[close + 1..])
 }
 
 /// FNV-1a 64 over the words, separated so `["ab","c"]` and `["a","bc"]`
@@ -292,9 +313,9 @@ mod tests {
     fn index_finds_the_closest_other_note_and_breaks_ties_by_id() {
         let article = Sketch::of(&prose(0, 200)).unwrap();
         let mut index = SketchIndex::default();
-        index.insert(9, article.clone());
-        index.insert(3, article.clone());
-        index.insert(5, Sketch::of(&prose(1000, 200)).unwrap());
+        index.set(9, Some(article.clone()));
+        index.set(3, Some(article.clone()));
+        index.set(5, Sketch::of(&prose(1000, 200)));
         let hit = index.near_copy(7, &article).unwrap();
         assert_eq!((hit.id, hit.similarity), (3, 1.0));
         assert_eq!(
@@ -307,8 +328,41 @@ mod tests {
     fn index_never_matches_an_id_to_itself() {
         let article = Sketch::of(&prose(0, 200)).unwrap();
         let mut index = SketchIndex::default();
-        index.insert(4, article.clone());
+        index.set(4, Some(article.clone()));
         assert_eq!(index.near_copy(4, &article), None);
+    }
+
+    #[test]
+    fn an_unmatched_backtick_or_link_keeps_the_rest_of_the_page() {
+        let intro = prose(0, 60);
+        let a = format!("{intro} a stray ` then {}", prose(1000, 200));
+        let b = format!("{intro} a stray ` then {}", prose(2000, 200));
+        let s = Sketch::of(&a).unwrap().similarity(&Sketch::of(&b).unwrap());
+        assert!(s < THRESHOLD, "stray backtick scored {s}");
+        let c = format!("{intro} broken ](link {}", prose(1000, 200));
+        let d = format!("{intro} broken ](link {}", prose(2000, 200));
+        let s = Sketch::of(&c).unwrap().similarity(&Sketch::of(&d).unwrap());
+        assert!(s < THRESHOLD, "unclosed link target scored {s}");
+    }
+
+    #[test]
+    fn fenced_and_double_backtick_code_is_dropped() {
+        let base = prose(0, 120);
+        let fenced = base.replacen("word10", "word10\n```\nlet a = `b`;\n```\n", 1);
+        let double = base.replacen("word10", "word10 ``a ` b``", 1);
+        assert_eq!(Sketch::of(&base), Sketch::of(&fenced));
+        assert_eq!(Sketch::of(&base), Sketch::of(&double));
+    }
+
+    #[test]
+    fn a_rewritten_note_replaces_its_old_sketch() {
+        let old = Sketch::of(&prose(0, 200)).unwrap();
+        let mut index = SketchIndex::default();
+        index.set(8, Some(old.clone()));
+        index.set(8, Sketch::of(&prose(1000, 200)));
+        assert_eq!(index.near_copy(9, &old), None);
+        index.set(8, None);
+        assert!(index.entries.is_empty());
     }
 
     #[test]
