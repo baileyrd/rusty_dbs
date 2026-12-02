@@ -26,11 +26,13 @@ unchanged.
 ledger now has an optional `resolved_url`: where the live link landed,
 with `utm_*`, `shem` (Google's share marker), `srsltid` and similar
 trackers removed by the same list URL dedupe uses. It is recorded even
-when the live page clipped to nothing and a fallback supplied the text.
-The note's `source:` uses it. A done entry owns both its link and its
-resolved URL, so a second link that lands on the same page settles as
-`duplicate: same resolved URL`. Old ledger lines without the field load
-as before.
+when the live page clipped to nothing and a fallback supplied the text,
+but then it is only a note: a redirect to a login or consent page is not
+the article. When the live page itself was clipped, the note's `source:`
+cites it and the done entry owns it next to its link, so a second link
+that lands on the same page settles as `duplicate: same resolved URL`.
+Only a done owner counts; an in-flight claim whose fetch may still fail
+does not. Old ledger lines without the field load as before.
 
 Known case, out of scope here: 1911641090 (x.com) and 1912172691
 (hermes-ai.net) report the same news. Once the x.com post clips they

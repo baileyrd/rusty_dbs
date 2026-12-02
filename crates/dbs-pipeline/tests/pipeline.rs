@@ -302,8 +302,59 @@ fn live_page_with_no_article_falls_back_to_the_stored_copy() {
     );
     let resolved = format!("{}/status/1", site.url());
     assert_eq!(e.resolved_url.as_deref(), Some(resolved.as_str()));
+    // The live page was not the one clipped, so the note cites the bookmark.
     let note = fs::read_to_string(dir.0.join("notes/66.md")).expect("note");
-    assert!(note.contains(&format!("source: \"{resolved}\"")), "{note}");
+    let link = format!("{}/share/1", site.url());
+    assert!(note.contains(&format!("source: \"{link}\"")), "{note}");
+}
+
+/// A copy store with each id's copy at `<base>/copies/<id>`.
+struct CopyById(String);
+
+impl CopyStore for CopyById {
+    fn copy_location(&self, id: u64) -> Result<Option<Url>, String> {
+        Url::parse(&format!("{}/copies/{id}", self.0))
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn links_redirected_to_one_login_page_keep_their_own_fallback_copies() {
+    let mut site = Server::new();
+    for (path, copy) in [("/a", "/copies/1"), ("/b", "/copies/2")] {
+        site.mock("GET", path)
+            .with_status(302)
+            .with_header("location", "/login")
+            .create();
+        let body = ARTICLE.replace("Teams are", &format!("Copy {copy}: teams are"));
+        site.mock("GET", copy)
+            .with_header("content-type", "text/html")
+            .with_body(body)
+            .create();
+    }
+    site.mock("GET", "/login")
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .expect(2)
+        .create();
+    let dir = Dir::new("login-wall");
+    let summary = run_with(
+        &dir,
+        vec![
+            bookmark(1, &format!("{}/a", site.url())),
+            bookmark(2, &format!("{}/b", site.url())),
+        ],
+        &CopyById(site.url()),
+        "http://unused.invalid/",
+        &CancelToken::new(),
+    );
+    assert_eq!((summary.done, summary.skipped), (2, 0));
+    let login = format!("{}/login", site.url());
+    for e in entries(&dir.ledger_path()) {
+        assert_eq!(e.fetch_path.map(|p| p.as_str()), Some("raindrop_cache"));
+        assert_eq!(e.resolved_url.as_deref(), Some(login.as_str()));
+    }
 }
 
 #[test]

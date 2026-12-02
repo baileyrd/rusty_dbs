@@ -132,11 +132,17 @@ impl Ledger {
         if entry.status != Status::Done {
             return;
         }
-        let urls = std::iter::once(&entry.url).chain(&entry.resolved_url);
+        // A resolved URL identifies the page only when the live page itself
+        // was clipped; a fallback after a login or consent redirect says
+        // nothing about where that redirect landed.
+        let live = entry.fetch_path == Some(FetchPath::Live);
+        let resolved = entry.resolved_url.as_ref().filter(|_| live);
+        let urls = std::iter::once(&entry.url).chain(resolved);
         for url in urls.filter_map(|u| Url::parse(u).ok()) {
-            self.url_owner
-                .entry(normalize_url(&url))
-                .or_insert(entry.id);
+            let norm = normalize_url(&url);
+            if self.done_owner(entry.id, &norm).is_none() {
+                self.url_owner.insert(norm, entry.id);
+            }
         }
         if let Some(hash) = &entry.content_hash {
             self.hash_owner.entry(hash.clone()).or_insert(entry.id);
@@ -160,6 +166,19 @@ impl Ledger {
                 None
             }
         }
+    }
+
+    /// The other id that owns this URL and is done. An in-flight claim
+    /// does not count: its fetch may still fail.
+    pub fn done_url_owner(&self, id: u64, url: &Url) -> Option<u64> {
+        self.done_owner(id, &normalize_url(url))
+    }
+
+    fn done_owner(&self, id: u64, norm: &str) -> Option<u64> {
+        self.url_owner
+            .get(norm)
+            .copied()
+            .filter(|owner| *owner != id && self.settled.get(owner) == Some(&Status::Done))
     }
 
     /// The other done id with this body hash, if any.
@@ -304,17 +323,31 @@ mod tests {
 
     #[test]
     fn done_entry_owns_its_resolved_url() {
-        let line = r#"{"id":1,"status":"done","url":"https://share.google/aa","resolved_url":"https://x.com/p/1","at":"2026-11-24T08:00:00Z"}"#;
+        let line = r#"{"id":1,"status":"done","url":"https://share.google/aa","resolved_url":"https://x.com/p/1","fetch_path":"live","at":"2026-11-24T08:00:00Z"}"#;
         let (mut ledger, report) = Ledger::replay(line);
         assert_eq!(report.entries, 1);
         assert_eq!(
-            ledger.claim_url(2, &url("https://x.com/p/1?shem=z")),
+            ledger.done_url_owner(2, &url("https://x.com/p/1?shem=z")),
             Some(1)
         );
         assert_eq!(
             ledger.claim_url(2, &url("https://share.google/aa")),
             Some(1)
         );
+    }
+
+    #[test]
+    fn fallback_entry_does_not_own_the_rejected_live_destination() {
+        let line = r#"{"id":1,"status":"done","url":"https://e.com/a","resolved_url":"https://e.com/login","fetch_path":"raindrop_cache","at":"2026-11-24T08:00:00Z"}"#;
+        let (ledger, _) = Ledger::replay(line);
+        assert_eq!(ledger.done_url_owner(2, &url("https://e.com/login")), None);
+    }
+
+    #[test]
+    fn in_flight_claim_is_not_a_done_owner() {
+        let (mut ledger, _) = Ledger::replay("");
+        assert_eq!(ledger.claim_url(1, &url("https://e.com/post")), None);
+        assert_eq!(ledger.done_url_owner(2, &url("https://e.com/post")), None);
     }
 
     #[test]

@@ -193,7 +193,8 @@ fn settle(
         Page::Clipped(c) => c,
     };
     let mut ledger = lock(ledger)?;
-    if let Some(owner) = resolved.and_then(|url| ledger.claim_url(bookmark.id, url)) {
+    let landed = resolved.filter(|_| fetched.path == FetchPath::Live);
+    if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(bookmark.id, url)) {
         return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
     }
     if let Some(owner) = ledger.hash_owner(bookmark.id, &clipped.content_hash) {
@@ -211,9 +212,10 @@ fn settle(
     record(&mut ledger, done)
 }
 
-/// The note's `source:` is where the live link landed when it got a page
-/// (share.google resolves to the real post), else the bookmark; tracking
-/// parameters removed either way.
+/// The note's `source:` is where the live link landed when that page was
+/// clipped (share.google resolves to the real post), else the bookmark: a
+/// fallback after a login or consent redirect must not cite the redirect.
+/// Tracking parameters are removed either way.
 fn source_meta(
     bookmark: &Bookmark,
     resolved: Option<&Url>,
@@ -221,7 +223,10 @@ fn source_meta(
     clipped: NaiveDate,
 ) -> SourceMeta {
     SourceMeta {
-        source: clean_url(resolved.unwrap_or(&bookmark.link)),
+        source: clean_url(match (path, resolved) {
+            (FetchPath::Live, Some(url)) => url,
+            _ => &bookmark.link,
+        }),
         clipped,
         fetch_path: path,
         raindrop_id: Some(bookmark.id),
