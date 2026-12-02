@@ -29,7 +29,7 @@ fn main() -> ExitCode {
         source,
         clipped: chrono::Utc::now().date_naive(),
         fetch_path: FetchPath::Live,
-        raindrop_id: None,
+        key: None,
         saved: None,
         title: None,
         tags: Vec::new(),

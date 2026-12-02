@@ -7,11 +7,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use dbs_clip::Clipped;
 use dbs_core::{CancelToken, ManagedHttpClient};
 use dbs_pipeline::fetch::CopyStore;
 use dbs_pipeline::ledger::{Entry, Ledger, Status};
 use dbs_pipeline::runner::{run, Batch, Summary};
-use dbs_pipeline::source::{Bookmark, BookmarkSource, RaindropApi};
+use dbs_pipeline::source::{Body, Item, ItemKey, Link, RaindropApi, Source};
 use mockito::{Matcher, Server, ServerGuard};
 use url::Url;
 
@@ -70,15 +71,25 @@ fn raindrop(server: &ServerGuard) -> RaindropApi {
     )
 }
 
-fn bookmark(id: u64, link: &str) -> Bookmark {
-    Bookmark {
-        id,
-        link: Url::parse(link).expect("link"),
-        title: "Saved title".to_string(),
-        tags: vec!["ops".to_string()],
+fn bookmark(id: u64, link: &str) -> Item {
+    item(ItemKey::raindrop(id), link)
+}
+
+fn item(key: ItemKey, link: &str) -> Item {
+    Item {
+        key,
         saved: NaiveDate::from_ymd_opt(2026, 11, 1),
-        highlights: vec![],
+        tags: vec!["ops".to_string()],
+        body: Body::Link(Link {
+            url: Url::parse(link).expect("link"),
+            title: "Saved title".to_string(),
+            highlights: vec![],
+        }),
     }
+}
+
+fn key(text: &str) -> ItemKey {
+    text.parse().expect("key")
 }
 
 fn batch(dir: &Dir, wayback: &str, concurrency: usize) -> Batch {
@@ -92,14 +103,14 @@ fn batch(dir: &Dir, wayback: &str, concurrency: usize) -> Batch {
 
 fn run_with<C: CopyStore + Sync + ?Sized>(
     dir: &Dir,
-    bookmarks: Vec<Bookmark>,
+    items: Vec<Item>,
     copies: &C,
     wayback: &str,
     cancel: &CancelToken,
 ) -> Summary {
     let (ledger, _) = Ledger::open(&dir.ledger_path()).expect("ledger");
     run(
-        bookmarks,
+        items,
         &Mutex::new(ledger),
         copies,
         &pages,
@@ -135,14 +146,14 @@ fn live_page_is_clipped_and_recorded() {
     );
     page.assert();
     assert_eq!(summary.done, 1);
-    let note = fs::read_to_string(dir.0.join("notes/11.md")).expect("note");
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/11.md")).expect("note");
     assert!(note.contains("raindrop_id: 11\n"), "{note}");
     assert!(note.contains("fetch_path: live\n"));
     assert!(note.contains("cron line is easy to read"));
     let e = &entries(&dir.ledger_path())[0];
     assert_eq!(
-        (e.id, e.status, e.fetch_path.map(|p| p.as_str())),
-        (11, Status::Done, Some("live"))
+        (&e.key, e.status, e.fetch_path.map(|p| p.as_str())),
+        (&ItemKey::raindrop(11), Status::Done, Some("live"))
     );
     assert!(e.content_hash.as_deref().is_some_and(|h| note.contains(h)));
 }
@@ -179,7 +190,7 @@ fn dead_page_falls_back_to_raindrop_copy_without_leaking_the_token() {
     assert_eq!(summary.done, 1);
     let e = &entries(&dir.ledger_path())[0];
     assert_eq!(e.fetch_path.map(|p| p.as_str()), Some("raindrop_cache"));
-    let note = fs::read_to_string(dir.0.join("notes/22.md")).expect("note");
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/22.md")).expect("note");
     assert!(note.contains("Raindrop kept this text"));
     assert!(note.contains(&format!("source: \"{}/gone\"", site.url())));
 }
@@ -249,7 +260,10 @@ fn every_path_failing_records_the_whole_chain_and_is_retried_later() {
     );
     assert!(reason.contains("wayback: no Wayback snapshot"), "{reason}");
     let (ledger, _) = Ledger::read_only(&dir.ledger_path()).expect("ledger");
-    assert!(!ledger.is_settled(44), "failed ids are retried");
+    assert!(
+        !ledger.is_settled(&ItemKey::raindrop(44)),
+        "failed ids are retried"
+    );
 }
 
 /// What a JS-only page (x.com, an SPA) serves: a 200 with an empty shell.
@@ -303,7 +317,7 @@ fn live_page_with_no_article_falls_back_to_the_stored_copy() {
     let resolved = format!("{}/status/1", site.url());
     assert_eq!(e.resolved_url.as_deref(), Some(resolved.as_str()));
     // The live page was not the one clipped, so the note cites the bookmark.
-    let note = fs::read_to_string(dir.0.join("notes/66.md")).expect("note");
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/66.md")).expect("note");
     let link = format!("{}/share/1", site.url());
     assert!(note.contains(&format!("source: \"{link}\"")), "{note}");
 }
@@ -431,9 +445,9 @@ fn links_that_redirect_to_the_same_page_settle_as_a_duplicate() {
     let resolved = format!("{}/post?id=9", site.url());
     assert_eq!(e[0].resolved_url.as_deref(), Some(resolved.as_str()));
     assert_eq!(e[1].resolved_url.as_deref(), Some(resolved.as_str()));
-    assert_eq!(e[1].duplicate_of, Some(1));
+    assert_eq!(e[1].duplicate_of, Some(ItemKey::raindrop(1)));
     assert_eq!(e[1].reason.as_deref(), Some("duplicate: same resolved URL"));
-    let note = fs::read_to_string(dir.0.join("notes/1.md")).expect("note");
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/1.md")).expect("note");
     assert!(note.contains(&format!("source: \"{resolved}\"")), "{note}");
 }
 
@@ -458,7 +472,7 @@ fn pdf_is_recorded_as_skipped() {
         (e.status, e.reason.as_deref()),
         (Status::Skipped, Some("pdf"))
     );
-    assert!(!dir.0.join("notes/55.md").exists());
+    assert!(!dir.0.join("notes/raindrop/55.md").exists());
 }
 
 #[test]
@@ -490,9 +504,9 @@ fn same_article_saved_twice_is_deduped_by_url_and_by_content() {
     page.assert();
     assert_eq!((summary.done, summary.skipped), (1, 2));
     let e = entries(&dir.ledger_path());
-    assert_eq!(e[1].duplicate_of, Some(1902093857));
+    assert_eq!(e[1].duplicate_of, Some(ItemKey::raindrop(1902093857)));
     assert_eq!(e[1].reason.as_deref(), Some("duplicate: same URL"));
-    assert_eq!(e[2].duplicate_of, Some(1902093857));
+    assert_eq!(e[2].duplicate_of, Some(ItemKey::raindrop(1902093857)));
     assert_eq!(e[2].reason.as_deref(), Some("duplicate: same content"));
 }
 
@@ -533,7 +547,10 @@ fn resume_after_a_crash_skips_done_ids_and_survives_a_torn_line() {
     let (_, report) = Ledger::read_only(&dir.ledger_path()).expect("reload");
     assert_eq!((report.entries, report.unreadable), (2, 1));
     let last = entries(&dir.ledger_path()).pop().expect("entry");
-    assert_eq!((last.id, last.status), (2, Status::Done));
+    assert_eq!(
+        (last.key, last.status),
+        (ItemKey::raindrop(2), Status::Done)
+    );
 }
 
 #[test]
@@ -585,9 +602,14 @@ fn concurrent_workers_settle_every_item_once() {
     page.assert();
     other.assert();
     assert_eq!((summary.done, summary.failed), (1, 5));
-    let mut ids: Vec<u64> = entries(&dir.ledger_path()).iter().map(|e| e.id).collect();
+    let mut ids: Vec<ItemKey> = entries(&dir.ledger_path())
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
     ids.sort_unstable();
-    assert_eq!(ids, (100..=105).collect::<Vec<_>>());
+    let mut want: Vec<ItemKey> = (100..=105).map(ItemKey::raindrop).collect();
+    want.sort_unstable();
+    assert_eq!(ids, want);
 }
 
 #[test]
@@ -629,10 +651,10 @@ fn source_honours_retry_after_and_pages_newest_first() {
     limited.assert();
     page0.assert();
     page1.assert();
-    assert_eq!(listing.bookmarks.len(), 51);
-    assert_eq!(listing.bookmarks[0].id, 1000);
+    assert_eq!(listing.items.len(), 51);
+    assert_eq!(listing.items[0].key, ItemKey::raindrop(1000));
     assert_eq!(listing.rejected.len(), 1);
-    assert_eq!(listing.rejected[0].id, Some(899));
+    assert_eq!(listing.rejected[0].key, Some(ItemKey::raindrop(899)));
 }
 
 #[test]
@@ -646,19 +668,127 @@ fn by_ids_keeps_order_and_reports_auth_failures() {
         .mock("GET", "/rest/v1/raindrop/8")
         .with_status(404)
         .create();
-    let listing = raindrop(&api_server).by_ids(&[8, 7]).expect("listing");
-    assert_eq!(listing.bookmarks[0].highlights, ["hi"]);
-    assert_eq!(listing.rejected[0].id, Some(8));
+    let listing = raindrop(&api_server)
+        .by_ids(&ids(&["8", "7", "x"]))
+        .expect("listing");
+    assert_eq!(listing.items[0].link().expect("link").highlights, ["hi"]);
+    assert_eq!(listing.rejected[0].key, Some(ItemKey::raindrop(8)));
+    assert_eq!(listing.rejected[1].key, None);
+    assert_eq!(listing.rejected[1].reason, "invalid Raindrop id \"x\"");
 
     let mut denied = Server::new();
     denied
         .mock("GET", "/rest/v1/raindrop/7")
         .with_status(401)
         .create();
-    let err = raindrop(&denied).by_ids(&[7]).expect_err("auth");
+    let err = raindrop(&denied).by_ids(&ids(&["7"])).expect_err("auth");
     assert!(
         err.to_string().starts_with("authentication failed"),
         "{err}"
     );
     assert!(!err.to_string().contains("secret-token"));
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// A copy store that must not be asked: only Raindrop items have copies.
+struct NoStore;
+
+impl CopyStore for NoStore {
+    fn copy_location(&self, id: u64) -> Result<Option<Url>, String> {
+        panic!("asked for a stored copy of {id}")
+    }
+}
+
+fn document(body: &str) -> Body {
+    Body::Document(Clipped {
+        title: "A video".to_string(),
+        frontmatter: "---\nsource_kind: youtube\n---\n".to_string(),
+        body: body.to_string(),
+        content_hash: format!("hash-of-{body}"),
+        quality: dbs_clip::Quality::Ok,
+    })
+}
+
+#[test]
+fn documents_skip_fetch_and_clip_and_dedupe_by_content() {
+    let dir = Dir::new("documents");
+    let items = vec![
+        Item {
+            key: key("youtube/dQw4w9WgXcQ"),
+            saved: None,
+            tags: vec![],
+            body: document("transcript"),
+        },
+        Item {
+            key: key("youtube/again_1234"),
+            saved: None,
+            tags: vec![],
+            body: document("transcript"),
+        },
+    ];
+    // An unreachable Wayback and a panicking store: any fetch would show.
+    let summary = run_with(
+        &dir,
+        items,
+        &NoStore,
+        "http://127.0.0.1:9/",
+        &CancelToken::new(),
+    );
+    assert_eq!((summary.done, summary.skipped), (1, 1));
+    let note = fs::read_to_string(dir.0.join("notes/youtube/dQw4w9WgXcQ.md")).expect("note");
+    assert_eq!(note, "---\nsource_kind: youtube\n---\n\ntranscript");
+    assert!(!dir.0.join("notes/youtube/again_1234.md").exists());
+    let e = entries(&dir.ledger_path());
+    assert_eq!(
+        (&e[0].key, e[0].status),
+        (&key("youtube/dQw4w9WgXcQ"), Status::Done)
+    );
+    assert_eq!((e[0].url.as_deref(), e[0].fetch_path), (None, None));
+    assert_eq!(e[0].content_hash.as_deref(), Some("hash-of-transcript"));
+    assert_eq!(e[1].duplicate_of, Some(key("youtube/dQw4w9WgXcQ")));
+    assert_eq!(e[1].reason.as_deref(), Some("duplicate: same content"));
+}
+
+#[test]
+fn link_items_from_other_sources_go_to_their_folder_without_a_stored_copy() {
+    let mut site = Server::new();
+    site.mock("GET", "/gone").with_status(404).create();
+    let page = site
+        .mock("GET", "/post")
+        .with_header("content-type", "text/html")
+        .with_body(ARTICLE)
+        .create();
+    let dir = Dir::new("reddit-link");
+    let mut wayback = Server::new();
+    wayback
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .create();
+    let summary = run_with(
+        &dir,
+        vec![
+            item(key("reddit/t3_abc"), &format!("{}/post", site.url())),
+            item(key("reddit/t3_dead"), &format!("{}/gone", site.url())),
+        ],
+        &NoStore,
+        &format!("{}/", wayback.url()),
+        &CancelToken::new(),
+    );
+    page.assert();
+    assert_eq!((summary.done, summary.failed), (1, 1));
+    let note = fs::read_to_string(dir.0.join("notes/reddit/t3_abc.md")).expect("note");
+    assert!(
+        note.contains("source_kind: reddit\nsource_id: \"t3_abc\"\nraindrop_id:\n"),
+        "{note}"
+    );
+    let e = entries(&dir.ledger_path());
+    let reason = e[1].reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("raindrop_cache: not a Raindrop item"),
+        "{reason}"
+    );
 }

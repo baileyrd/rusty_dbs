@@ -68,6 +68,13 @@ yet, so everything so far is under Unreleased.
   a source required hand-editing `dbs.toml`.
 
 ### Changed
+- **Knowledge pipeline source port** (`dbs-pipeline`, `dbs-clip`, #1663):
+  items are keyed by source and id (`raindrop/<id>`, `reddit/t3_…`,
+  `youtube/…`) and carry either a link to fetch and clip or a document
+  already rendered. `--out` is now the raw root: notes go to
+  `<out>/raindrop/<id>.md` and the ledger to `<out>/raindrop/ledger.jsonl`,
+  where batch 1 left them. Old ledger lines still load. Notes gain
+  `source_kind` and `source_id` in their frontmatter.
 - The web UI's setup now happens on one guided **Add source** screen:
   pick a service, then install, paste its key, sign in and set the
   required options on a single form. Optional settings fold under

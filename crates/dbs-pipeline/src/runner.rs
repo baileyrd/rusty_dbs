@@ -1,5 +1,6 @@
-//! The batch runner: fetch, clip and write each bookmark, recording every
-//! outcome in the ledger.
+//! The batch runner: fetch, clip and write each item (or write an
+//! already rendered document as is), recording every outcome in the
+//! ledger.
 //!
 //! Workers share one ledger (behind a mutex, held only to claim or record,
 //! never during a fetch) and one Raindrop client (one rate limiter). A
@@ -19,16 +20,16 @@ use url::Url;
 
 use crate::fetch::{Content, CopyStore, Fetched, Fetcher};
 use crate::ledger::{clean_url, Entry, Ledger, Status};
-use crate::source::Bookmark;
+use crate::source::{Body, Item, ItemKey, Link};
 
 /// Settings for one batch.
 #[derive(Debug, Clone)]
 pub struct Batch {
-    /// Notes are written here as `<raindrop id>.md`.
+    /// The raw root: notes are written as `<out_dir>/<source>/<id>.md`.
     pub out_dir: PathBuf,
     /// The `clipped:` date for every note in the batch.
     pub clipped: NaiveDate,
-    /// Bookmarks fetched at once (at least one).
+    /// Items fetched at once (at least one).
     pub concurrency: usize,
     /// Where Wayback lives: `https://archive.org/` outside tests.
     pub wayback_base: Url,
@@ -64,7 +65,7 @@ enum Page {
 /// A ledger or note write failure stops the run: without the ledger the
 /// batch could not resume safely.
 pub fn run<C>(
-    bookmarks: Vec<Bookmark>,
+    items: Vec<Item>,
     ledger: &Mutex<Ledger>,
     copies: &C,
     pages: &(dyn Fn() -> Result<ManagedHttpClient, String> + Sync),
@@ -75,7 +76,7 @@ where
     C: CopyStore + Sync + ?Sized,
 {
     fs::create_dir_all(&batch.out_dir)?;
-    let queue = Mutex::new(VecDeque::from(bookmarks));
+    let queue = Mutex::new(VecDeque::from(items));
     let summary = Mutex::new(Summary::default());
     let workers = batch.concurrency.max(1);
     std::thread::scope(|scope| {
@@ -96,7 +97,7 @@ where
 }
 
 fn worker<C: CopyStore + Sync + ?Sized>(
-    queue: &Mutex<VecDeque<Bookmark>>,
+    queue: &Mutex<VecDeque<Item>>,
     ledger: &Mutex<Ledger>,
     copies: &C,
     pages: &(dyn Fn() -> Result<ManagedHttpClient, String> + Sync),
@@ -110,10 +111,10 @@ fn worker<C: CopyStore + Sync + ?Sized>(
         if cancel.cancelled() {
             return Ok(());
         }
-        let Some(bookmark) = lock(queue)?.pop_front() else {
+        let Some(item) = lock(queue)?.pop_front() else {
             return Ok(());
         };
-        let outcome = process(&bookmark, &mut fetcher, ledger, batch)?;
+        let outcome = process(&item, &mut fetcher, ledger, batch)?;
         count(&mut *lock(summary)?, outcome);
     }
 }
@@ -128,28 +129,44 @@ fn count(summary: &mut Summary, outcome: Outcome) {
 }
 
 fn process<C: CopyStore + ?Sized>(
-    bookmark: &Bookmark,
+    item: &Item,
+    fetcher: &mut Fetcher<'_, C>,
+    ledger: &Mutex<Ledger>,
+    batch: &Batch,
+) -> io::Result<Outcome> {
+    if lock(ledger)?.is_settled(&item.key) {
+        return Ok(Outcome::AlreadySettled);
+    }
+    match &item.body {
+        Body::Link(link) => process_link(item, link, fetcher, ledger, batch),
+        Body::Document(doc) => {
+            let base = entry(item, Status::Skipped);
+            settle_clipped(item, doc, base, &mut *lock(ledger)?, batch)
+        }
+    }
+}
+
+fn process_link<C: CopyStore + ?Sized>(
+    item: &Item,
+    link: &Link,
     fetcher: &mut Fetcher<'_, C>,
     ledger: &Mutex<Ledger>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
     {
         let mut ledger = lock(ledger)?;
-        if ledger.is_settled(bookmark.id) {
-            return Ok(Outcome::AlreadySettled);
-        }
-        if let Some(owner) = ledger.claim_url(bookmark.id, &bookmark.link) {
-            let entry = entry(bookmark, Status::Skipped).duplicate(owner, "same URL");
+        if let Some(owner) = ledger.claim_url(&item.key, &link.url) {
+            let entry = entry(item, Status::Skipped).duplicate(owner, "same URL");
             return record(&mut ledger, entry);
         }
     }
-    let fetched = fetcher.fetch(bookmark, |path, resolved, content| {
-        prepare(bookmark, path, resolved, content, batch.clipped)
+    let fetched = fetcher.fetch(&item.key, &link.url, |path, resolved, content| {
+        prepare(item, link, path, resolved, content, batch.clipped)
     });
     match fetched {
-        Ok(fetched) => settle(bookmark, fetched, ledger, batch),
+        Ok(fetched) => settle(item, fetched, ledger, batch),
         Err(failure) => {
-            let entry = entry(bookmark, Status::Failed)
+            let entry = entry(item, Status::Failed)
                 .resolved(failure.resolved.as_ref())
                 .reason(failure.to_string());
             record(&mut *lock(ledger)?, entry)
@@ -160,7 +177,8 @@ fn process<C: CopyStore + ?Sized>(
 /// Clips one path's content. A page with no article is refused, so the
 /// fetch chain tries the next path.
 fn prepare(
-    bookmark: &Bookmark,
+    item: &Item,
+    link: &Link,
     path: FetchPath,
     resolved: Option<&Url>,
     content: Content,
@@ -171,7 +189,7 @@ fn prepare(
         Content::Html(html) => html,
         Content::Text(text) => text_to_html(&text),
     };
-    let meta = source_meta(bookmark, resolved, path, clipped);
+    let meta = source_meta(item, link, resolved, path, clipped);
     match clip(&html, &meta) {
         Ok(c) => Ok(Page::Clipped(c)),
         Err(ClipError::NoContent) => Err("page had no article content".to_string()),
@@ -179,13 +197,13 @@ fn prepare(
 }
 
 fn settle(
-    bookmark: &Bookmark,
+    item: &Item,
     fetched: Fetched<Page>,
     ledger: &Mutex<Ledger>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
     let resolved = fetched.resolved.as_ref();
-    let base = entry(bookmark, Status::Skipped)
+    let base = entry(item, Status::Skipped)
         .path(fetched.path)
         .resolved(resolved);
     let clipped = match fetched.content {
@@ -194,30 +212,41 @@ fn settle(
     };
     let mut ledger = lock(ledger)?;
     let landed = resolved.filter(|_| fetched.path == FetchPath::Live);
-    if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(bookmark.id, url)) {
+    if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(&item.key, url)) {
         return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
     }
-    if let Some(owner) = ledger.hash_owner(bookmark.id, &clipped.content_hash) {
-        let entry = base
-            .duplicate(owner, "same content")
-            .hash(clipped.content_hash);
-        return record(&mut ledger, entry);
+    settle_clipped(item, &clipped, base, &mut ledger, batch)
+}
+
+/// Writes a clipped page or a rendered document unless another done
+/// item already has its content; `base` is the entry to complete.
+fn settle_clipped(
+    item: &Item,
+    clipped: &Clipped,
+    base: Entry,
+    ledger: &mut Ledger,
+    batch: &Batch,
+) -> io::Result<Outcome> {
+    let hash = clipped.content_hash.clone();
+    if let Some(owner) = ledger.hash_owner(&item.key, &hash) {
+        return record(ledger, base.duplicate(owner, "same content").hash(hash));
     }
-    write_note(&batch.out_dir, bookmark.id, &clipped.markdown())?;
+    write_note(&batch.out_dir, &item.key, &clipped.markdown())?;
     let done = Entry {
         status: Status::Done,
         ..base
     }
-    .hash(clipped.content_hash);
-    record(&mut ledger, done)
+    .hash(hash);
+    record(ledger, done)
 }
 
 /// The note's `source:` is where the live link landed when that page was
-/// clipped (share.google resolves to the real post), else the bookmark: a
+/// clipped (share.google resolves to the real post), else the saved link: a
 /// fallback after a login or consent redirect must not cite the redirect.
 /// Tracking parameters are removed either way.
 fn source_meta(
-    bookmark: &Bookmark,
+    item: &Item,
+    link: &Link,
     resolved: Option<&Url>,
     path: FetchPath,
     clipped: NaiveDate,
@@ -225,15 +254,15 @@ fn source_meta(
     SourceMeta {
         source: clean_url(match (path, resolved) {
             (FetchPath::Live, Some(url)) => url,
-            _ => &bookmark.link,
+            _ => &link.url,
         }),
         clipped,
         fetch_path: path,
-        raindrop_id: Some(bookmark.id),
-        saved: bookmark.saved,
-        title: Some(bookmark.title.clone()).filter(|t| !t.is_empty()),
-        tags: bookmark.tags.clone(),
-        highlights: bookmark.highlights.clone(),
+        key: Some(item.key.clone()),
+        saved: item.saved,
+        title: Some(link.title.clone()).filter(|t| !t.is_empty()),
+        tags: item.tags.clone(),
+        highlights: link.highlights.clone(),
     }
 }
 
@@ -243,11 +272,11 @@ fn record(ledger: &mut Ledger, entry: Entry) -> io::Result<Outcome> {
     Ok(Outcome::Recorded(status))
 }
 
-fn entry(bookmark: &Bookmark, status: Status) -> Entry {
+fn entry(item: &Item, status: Status) -> Entry {
     Entry {
-        id: bookmark.id,
+        key: item.key.clone(),
         status,
-        url: bookmark.link.to_string(),
+        url: item.link().map(|l| l.url.to_string()),
         resolved_url: None,
         fetch_path: None,
         content_hash: None,
@@ -286,7 +315,7 @@ impl Entry {
         }
     }
 
-    fn duplicate(self, owner: u64, why: &str) -> Self {
+    fn duplicate(self, owner: ItemKey, why: &str) -> Self {
         Entry {
             duplicate_of: Some(owner),
             reason: Some(format!("duplicate: {why}")),
@@ -295,9 +324,13 @@ impl Entry {
     }
 }
 
-/// Writes `<dir>/<id>.md` through a temporary file and a rename, so a
-/// crash never leaves a half-written note.
-pub fn write_note(dir: &Path, id: u64, markdown: &str) -> io::Result<()> {
+/// Writes `<root>/<source>/<id>.md` through a temporary file and a
+/// rename, so a crash never leaves a half-written note. The key's id is
+/// a safe file name by construction.
+pub fn write_note(root: &Path, key: &ItemKey, markdown: &str) -> io::Result<()> {
+    let dir = root.join(key.source().as_str());
+    fs::create_dir_all(&dir)?;
+    let id = key.id();
     let tmp = dir.join(format!("{id}.md.tmp"));
     fs::write(&tmp, markdown)?;
     fs::rename(&tmp, dir.join(format!("{id}.md")))
@@ -340,13 +373,22 @@ mod tests {
     }
 
     #[test]
-    fn write_note_replaces_atomically() {
+    fn write_note_replaces_atomically_under_the_source_folder() {
         let dir = std::env::temp_dir().join(format!("dbs-pipeline-note-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("dir");
-        write_note(&dir, 7, "one").expect("write");
-        write_note(&dir, 7, "two").expect("rewrite");
-        assert_eq!(fs::read_to_string(dir.join("7.md")).expect("read"), "two");
-        assert!(!dir.join("7.md.tmp").exists());
+        write_note(&dir, &ItemKey::raindrop(7), "one").expect("write");
+        write_note(&dir, &ItemKey::raindrop(7), "two").expect("rewrite");
+        let reddit = "reddit/t3_abc".parse().expect("key");
+        write_note(&dir, &reddit, "three").expect("write reddit");
+        assert_eq!(
+            fs::read_to_string(dir.join("raindrop/7.md")).expect("read"),
+            "two"
+        );
+        assert!(!dir.join("raindrop/7.md.tmp").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("reddit/t3_abc.md")).expect("read"),
+            "three"
+        );
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

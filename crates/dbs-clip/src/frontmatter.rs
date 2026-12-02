@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use crate::metadata::PageMeta;
-use crate::{Quality, SourceMeta};
+use crate::{ItemKey, Quality, SourceMeta};
 
 /// Words kept from one highlight.
 const MAX_HIGHLIGHT_WORDS: usize = 100;
@@ -45,11 +45,21 @@ pub(crate) fn render(
         &page.published.map(|d| d.to_string()).unwrap_or_default(),
     );
     list(&mut out, "tags", &merge_tags(&meta.tags, &page.keywords));
+    let key = meta.key.as_ref();
+    scalar(
+        &mut out,
+        "source_kind",
+        key.map(|k| k.source().as_str()).unwrap_or_default(),
+    );
+    scalar(
+        &mut out,
+        "source_id",
+        &quote(key.map(ItemKey::id).unwrap_or_default()),
+    );
     scalar(
         &mut out,
         "raindrop_id",
-        &meta
-            .raindrop_id
+        &key.and_then(ItemKey::raindrop_id)
             .map(|id| id.to_string())
             .unwrap_or_default(),
     );
