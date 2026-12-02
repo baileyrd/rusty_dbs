@@ -732,6 +732,7 @@ dependencies = [
  "chrono",
  "ctrlc",
  "dbs-clip",
+ "dbs-connector-reddit",
  "dbs-connector-support",
  "dbs-connector-youtube",
  "dbs-core",

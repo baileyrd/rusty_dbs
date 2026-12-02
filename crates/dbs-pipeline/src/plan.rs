@@ -110,6 +110,7 @@ mod tests {
                 key: Some(ItemKey::raindrop(3)),
                 reason: "missing or non-http(s) link".into(),
             }],
+            warnings: vec![],
         };
         let lines: Vec<String> = plan(&mut ledger, &listing)
             .iter()
@@ -144,6 +145,7 @@ mod tests {
                 body: Body::Document(doc),
             }],
             rejected: vec![],
+            warnings: vec![],
         };
         let lines: Vec<String> = plan(&mut ledger, &listing)
             .iter()

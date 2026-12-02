@@ -792,3 +792,145 @@ fn link_items_from_other_sources_go_to_their_folder_without_a_stored_copy() {
         "{reason}"
     );
 }
+
+/// A page of `paragraphs` paragraphs drawn from a fixed pool of sentences,
+/// starting at sentence `from`, with `extra` boilerplate paragraphs after.
+fn long_page(title: &str, from: usize, paragraphs: usize, extra: &str) -> String {
+    let body: String = (from..from + paragraphs)
+        .map(|i| {
+            format!(
+                "<p>Paragraph {i} explains how the scheduler {i} keeps queue {i} small, \
+                 retries job {i} with backoff, and reports failures from worker {i} to the board.</p>"
+            )
+        })
+        .collect();
+    format!("<html><head><title>{title}</title></head><body><article>{body}{extra}</article></body></html>")
+}
+
+const BOILERPLATE: &str = "<p>Reporting is indexed from another publisher. Rights remain with the \
+    original publisher and cited sources, and corrections stay with the source.</p>";
+
+#[test]
+fn near_copy_on_another_site_is_skipped_even_after_a_restart() {
+    let mut site = Server::new();
+    for (path, page) in [
+        ("/original", long_page("Scheduler news", 0, 12, "")),
+        (
+            "/copy",
+            long_page("Scheduler news | Copy Site", 0, 12, BOILERPLATE),
+        ),
+        ("/other", long_page("Other news", 100, 12, "")),
+        (
+            "/later-copy",
+            long_page("Scheduler news | Mirror", 0, 11, BOILERPLATE),
+        ),
+    ] {
+        site.mock("GET", path)
+            .with_header("content-type", "text/html")
+            .with_body(page)
+            .create();
+    }
+    let dir = Dir::new("near-copy");
+    let url = |p: &str| format!("{}/{p}", site.url());
+    let first = run_with(
+        &dir,
+        vec![
+            bookmark(1912172691, &url("original")),
+            bookmark(1911641090, &url("copy")),
+            bookmark(1900000002, &url("other")),
+        ],
+        &NoCopies,
+        "http://unused.invalid/",
+        &CancelToken::new(),
+    );
+    assert_eq!((first.done, first.skipped), (2, 1));
+    assert!(!dir.0.join("notes/raindrop/1911641090.md").exists());
+    // A new run rebuilds the sketches from the notes under the raw root.
+    let second = run_with(
+        &dir,
+        vec![bookmark(1900000003, &url("later-copy"))],
+        &NoCopies,
+        "http://unused.invalid/",
+        &CancelToken::new(),
+    );
+    assert_eq!(second.skipped, 1);
+    let e = entries(&dir.ledger_path());
+    for skipped in [&e[1], &e[3]] {
+        assert_eq!(skipped.status, Status::Skipped);
+        assert_eq!(skipped.duplicate_of, Some(ItemKey::raindrop(1912172691)));
+        let reason = skipped.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.starts_with("duplicate: similar content (J="),
+            "{reason}"
+        );
+        assert!(skipped.content_hash.is_some());
+    }
+}
+
+#[test]
+fn an_existing_raindrop_note_suppresses_a_near_copy_but_not_another_source() {
+    let mut site = Server::new();
+    for (path, page) in [
+        (
+            "/copy",
+            long_page("Scheduler news | Copy Site", 0, 12, BOILERPLATE),
+        ),
+        (
+            "/reddit-copy",
+            long_page("Scheduler news | Thread", 0, 11, BOILERPLATE),
+        ),
+    ] {
+        site.mock("GET", path)
+            .with_header("content-type", "text/html")
+            .with_body(page)
+            .create();
+    }
+    let dir = Dir::new("near-copy-sources");
+    // A note an earlier batch left under the raw root, with no ledger line.
+    let raindrop_dir = dir.0.join("notes/raindrop");
+    fs::create_dir_all(&raindrop_dir).expect("raw dir");
+    let earlier: String = (0..12)
+        .map(|i| {
+            format!(
+                "Paragraph {i} explains how the scheduler {i} keeps queue {i} small, \
+                 retries job {i} with backoff, and reports failures from worker {i} to the board.\n\n"
+            )
+        })
+        .collect();
+    let note = format!("---\ntitle: \"Scheduler news\"\nfetch_path: live\n---\n\n{earlier}");
+    fs::write(raindrop_dir.join("1912172691.md"), &note).expect("note");
+    let url = |p: &str| format!("{}/{p}", site.url());
+    let summary = run_with(
+        &dir,
+        vec![
+            bookmark(1911641090, &url("copy")),
+            // The same external id as the earlier note, in another source.
+            item(key("reddit/1912172691"), &url("reddit-copy")),
+        ],
+        &NoCopies,
+        "http://unused.invalid/",
+        &CancelToken::new(),
+    );
+    assert_eq!((summary.done, summary.skipped), (1, 1));
+    let e = entries(&dir.ledger_path());
+    let raindrop = e
+        .iter()
+        .find(|x| x.key == ItemKey::raindrop(1911641090))
+        .expect("raindrop");
+    assert_eq!(raindrop.status, Status::Skipped);
+    assert_eq!(raindrop.duplicate_of, Some(ItemKey::raindrop(1912172691)));
+    let reddit = e
+        .iter()
+        .find(|x| x.key == key("reddit/1912172691"))
+        .expect("reddit");
+    assert_eq!(
+        (reddit.status, reddit.duplicate_of.as_ref()),
+        (Status::Done, None)
+    );
+    assert!(dir.0.join("notes/reddit/1912172691.md").exists());
+    assert_eq!(
+        fs::read_to_string(raindrop_dir.join("1912172691.md")).expect("note"),
+        note,
+        "the raindrop note is untouched"
+    );
+}

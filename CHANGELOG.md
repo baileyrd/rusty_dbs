@@ -17,9 +17,15 @@ yet, so everything so far is under Unreleased.
   `--allowlist`, subscribed channels' uploads from their feeds:
   allowlisted channels get transcripts, the rest metadata-only notes.
   Videos without captions are recorded and retried.
+- **Near-copy dedupe** (`dbs-pipeline`, #1661, D204): a page that copies
+  another under a different URL (MinHash over word 5-shingles, estimated
+  Jaccard >= 0.40) is skipped as `duplicate_of` the earlier note of the same source, like an
+  identical body.
 - **Source filter panel:** each source's page lists its playlists,
   subreddits, communities and tags with counts. Pick one to filter the
   tiles.
+- **Reddit saved items in the knowledge pipeline** (#1664): thread
+  renderer in `dbs-clip`, incremental daily walk (`--source reddit`).
 - **Knowledge pipeline runner** (`dbs-pipeline`, #1308): Raindrop source,
   live/Raindrop-copy/Wayback fetch chain, resumable JSONL ledger.
 - **Clip core** (`dbs-clip`, #1306): pure HTML-to-markdown clipper with

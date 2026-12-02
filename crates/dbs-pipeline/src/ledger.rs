@@ -15,7 +15,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use dbs_clip::{FetchPath, ItemKey};
+use dbs_clip::{FetchPath, ItemKey, SourceKind};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -85,6 +85,9 @@ pub struct Ledger {
     settled: HashMap<ItemKey, Status>,
     /// Keys whose latest entry is [`Entry::incomplete`].
     incomplete: HashSet<ItemKey>,
+    /// Keys in the order their lines were written, for
+    /// [`Ledger::recent_settled`].
+    order: Vec<ItemKey>,
     /// Normalised URL to the key that owns it (done, or claimed this run).
     url_owner: HashMap<String, ItemKey>,
     /// Body hash to the done key that has it.
@@ -128,6 +131,7 @@ impl Ledger {
             file: None,
             settled: HashMap::new(),
             incomplete: HashSet::new(),
+            order: Vec::new(),
             url_owner: HashMap::new(),
             hash_owner: HashMap::new(),
         };
@@ -154,6 +158,7 @@ impl Ledger {
         } else {
             self.incomplete.remove(&entry.key);
         }
+        self.order.push(entry.key.clone());
         if entry.status == Status::Failed {
             self.url_owner.retain(|_, owner| *owner != entry.key);
         }
@@ -191,6 +196,20 @@ impl Ledger {
     /// therefore written once.
     pub fn is_known(&self, key: &ItemKey) -> bool {
         self.settled.contains_key(key)
+    }
+
+    /// Up to `n` settled keys of `source`, the most recently written
+    /// first: where an incremental walk of a newest-first feed can stop.
+    pub fn recent_settled(&self, source: SourceKind, n: usize) -> Vec<ItemKey> {
+        let mut seen = HashSet::new();
+        self.order
+            .iter()
+            .rev()
+            .filter(|key| key.source() == source && self.is_settled(key))
+            .filter(|key| seen.insert(*key))
+            .take(n)
+            .cloned()
+            .collect()
     }
 
     /// The key that already owns this URL (done earlier, or claimed this
@@ -519,6 +538,32 @@ mod tests {
         let (ledger, _) = Ledger::replay(&format!("{skipped}\n{done}"));
         assert!(ledger.is_settled(&video));
         assert!(!Ledger::replay("").0.is_known(&video));
+    }
+
+    #[test]
+    fn recent_settled_is_newest_first_per_source_and_skips_failed_keys() {
+        let line = |key: &str, status: &str| {
+            format!(r#"{{"key":"{key}","status":"{status}","at":"2026-12-02T08:00:00Z"}}"#)
+        };
+        let text = [
+            line("reddit/t3_a", "done"),
+            line("raindrop/1", "done"),
+            line("reddit/t3_b", "skipped"),
+            line("reddit/t1_c", "failed"),
+            line("reddit/t3_a", "done"),
+            line("reddit/t3_d", "done"),
+        ]
+        .join("\n");
+        let (ledger, _) = Ledger::replay(&text);
+        let ids = |n| -> Vec<String> {
+            ledger
+                .recent_settled(SourceKind::Reddit, n)
+                .iter()
+                .map(|k| k.id().to_string())
+                .collect()
+        };
+        assert_eq!(ids(10), ["t3_d", "t3_a", "t3_b"]);
+        assert_eq!(ids(2), ["t3_d", "t3_a"]);
     }
 
     #[test]

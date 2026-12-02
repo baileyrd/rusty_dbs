@@ -76,7 +76,8 @@ pub trait CopyStore {
     fn copy_location(&self, id: u64) -> Result<Option<Url>, String>;
 }
 
-/// For sources with no stored copies: every source but Raindrop.
+/// No stored copies: for sources other than Raindrop, whose links have
+/// none.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoCopies;
 

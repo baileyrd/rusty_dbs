@@ -1,25 +1,33 @@
 //! `dbs-pipeline`: run (or dry-run) one knowledge-pipeline batch.
 //!
 //! ```text
-//! dbs-pipeline --out DIR (--ids A,B,C | --newest N) [--dry-run]
-//!              [--source raindrop|youtube] [--ledger PATH] [--concurrency 4]
-//!              [--token-env RAINDROP_TOKEN]
-//!              [--cookies FILE | --cookies-from-browser NAME]
-//!              [--allowlist FILE] [--yt-dlp BIN]
+//! dbs-pipeline --out DIR (--ids 1,2,3 | --newest N) [--source raindrop|reddit|youtube]
+//!              [--dry-run] [--ledger PATH] [--concurrency 4]
+//!              [--token-env RAINDROP_TOKEN] [--session-env REDDIT_SESSION_DIR] [--headed]
+//!              [--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]
 //! ```
 //!
 //! `--out` is the raw root (such as `~/knowledge/raw`): notes go to
-//! `<out>/<source>/<id>.md` and the ledger defaults to
-//! `<out>/<source>/ledger.jsonl` (for Raindrop, where batch 1 left it).
-//! An `--out` that already names a source folder is refused, so notes
-//! never land in `raindrop/raindrop/`.
+//! `<out>/<source>/<id>.md`. The ledger defaults to
+//! `<out>/raindrop/ledger.jsonl`, where batch 1 left it, for every
+//! source: one ledger is what dedupes a Reddit link post's target
+//! against the same page saved in Raindrop. An `--out` that already
+//! names a source folder is refused, so notes never land in
+//! `raindrop/raindrop/`.
 //!
-//! The source defaults to Raindrop, whose token is read from the
-//! environment and never printed. YouTube (#1667) needs the account's
-//! cookies; `--newest N` reads the N newest of Liked and of Watch Later,
-//! `--ids` takes video ids. `--allowlist FILE` (one channel id a line)
-//! also reads subscribed channels' uploads (#1668): allowlisted channels
-//! get transcripts, the rest metadata-only notes.
+//! `--source reddit --newest N` ingests up to N saves made since the
+//! newest one in the ledger, oldest first, through the logged-in browser
+//! session the Reddit backup connector captured (`REDDIT_SESSION_DIR`).
+//! Run it daily: Reddit lists only the newest ~1,000 saves.
+//!
+//! `--source youtube` (#1667) needs the account's cookies; `--newest N`
+//! reads the N newest of Liked and of Watch Later, `--ids` takes video
+//! ids. `--allowlist FILE` (one channel id a line) also reads subscribed
+//! channels' uploads (#1668): allowlisted channels get transcripts, the
+//! rest metadata-only notes.
+//!
+//! The Raindrop token and the session path are read from the
+//! environment and never printed.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,13 +37,15 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use dbs_clip::youtube::VideoId;
+use dbs_connector_reddit::{acquire_saved, Walk};
 use dbs_connector_youtube::{YouTubeConfig, YouTubeConnector};
 use dbs_core::CancelToken;
 use dbs_pipeline::fetch::{page_http_client, CopyStore, NoCopies};
-use dbs_pipeline::ledger::{Ledger, LoadReport};
+use dbs_pipeline::ledger::Ledger;
 use dbs_pipeline::plan::plan;
+use dbs_pipeline::reddit::{self, RedditSaved};
 use dbs_pipeline::runner::{run, Batch};
-use dbs_pipeline::source::{api_http_client, Listing, RaindropApi, Source, SourceKind};
+use dbs_pipeline::source::{api_http_client, ItemKey, Listing, RaindropApi, Source, SourceKind};
 use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, YouTubeSource, YtDlp};
 use url::Url;
 
@@ -47,6 +57,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(600);
 /// Upload feeds fetched a minute.
 const FEEDS_PER_MIN: u32 = 60;
+/// The Reddit backup's defaults: pages of the saved feed walked at most,
+/// and seconds between Reddit requests.
+const REDDIT_MAX_PAGES: u32 = 100;
+const REDDIT_DELAY_SECS: f64 = 2.0;
+/// Where every source's ledger lives by default (see the module docs).
+const LEDGER_FOLDER: SourceKind = SourceKind::Raindrop;
 
 #[derive(Debug)]
 enum Selection {
@@ -56,19 +72,17 @@ enum Selection {
 
 #[derive(Debug)]
 struct Args {
+    source: SourceKind,
     out: PathBuf,
     ledger: PathBuf,
     selection: Selection,
     dry_run: bool,
     concurrency: usize,
-    source: SourceArgs,
-}
-
-/// What each source needs besides the common flags.
-#[derive(Debug)]
-enum SourceArgs {
-    Raindrop { token_env: String },
-    YouTube(YouTubeArgs),
+    token_env: String,
+    session_env: String,
+    headed: bool,
+    /// Set exactly when `source` is YouTube.
+    youtube: Option<YouTubeArgs>,
 }
 
 #[derive(Debug)]
@@ -78,8 +92,9 @@ struct YouTubeArgs {
     yt_dlp: String,
 }
 
-const USAGE: &str = "usage: dbs-pipeline --out RAW_ROOT (--ids A,B,C | --newest N) [--dry-run] \
-[--source raindrop|youtube] [--ledger PATH] [--concurrency N] [--token-env NAME] \
+const USAGE: &str = "usage: dbs-pipeline --out RAW_ROOT (--ids 1,2,3 | --newest N) \
+[--source raindrop|reddit|youtube] [--dry-run] [--ledger PATH] [--concurrency N] \
+[--token-env NAME] [--session-env NAME] [--headed] \
 [--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]";
 
 fn main() -> ExitCode {
@@ -100,25 +115,18 @@ fn main() -> ExitCode {
 }
 
 fn execute(args: &Args) -> Result<(), String> {
-    match &args.source {
-        SourceArgs::Raindrop { token_env } => execute_raindrop(args, token_env),
-        SourceArgs::YouTube(youtube) => execute_youtube(args, youtube),
+    match args.source {
+        SourceKind::Raindrop => execute_raindrop(args),
+        SourceKind::Reddit => execute_reddit(args),
+        SourceKind::YouTube => {
+            let youtube = args.youtube.as_ref().ok_or("youtube needs its arguments")?;
+            execute_youtube(args, youtube)
+        }
     }
 }
 
-fn select(source: &mut dyn Source, selection: &Selection) -> Result<Listing, String> {
-    match selection {
-        Selection::Ids(ids) => source.by_ids(ids),
-        Selection::Newest(n) => source.newest(*n),
-    }
-    .map_err(|e| e.to_string())
-}
-
-fn execute_raindrop(args: &Args, token_env: &str) -> Result<(), String> {
-    let token = std::env::var(token_env)
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .ok_or_else(|| format!("set {token_env} to a Raindrop API token"))?;
+fn execute_raindrop(args: &Args) -> Result<(), String> {
+    let token = env_value(&args.token_env, "a Raindrop API token")?;
     let base = Url::parse(RAINDROP_BASE).map_err(|e| e.to_string())?;
     let mut api = RaindropApi::new(
         api_http_client(HTTP_TIMEOUT).map_err(|e| e.to_string())?,
@@ -126,19 +134,53 @@ fn execute_raindrop(args: &Args, token_env: &str) -> Result<(), String> {
         token,
     );
     let listing = select(&mut api, &args.selection)?;
-    let ledger = load_ledger(args)?;
-    finish(args, ledger, listing, &Mutex::new(api))
+    if args.dry_run {
+        return dry_run(args, &listing);
+    }
+    run_batch(args, listing, &Mutex::new(api))
 }
 
-/// YouTube lists only the videos the ledger has not settled, so the
-/// ledger is loaded first.
+fn execute_reddit(args: &Args) -> Result<(), String> {
+    let session_dir = env_value(&args.session_env, "the Reddit session folder")?;
+    if !std::path::Path::new(&session_dir).is_dir() {
+        return Err(format!(
+            "{} does not name a folder; capture a Reddit login with the backup's \
+             'Reddit login' first",
+            args.session_env
+        ));
+    }
+    let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
+    let stop_at = reddit::stop_at(&ledger);
+    let headless = !args.headed;
+    let acquire = |walk: &Walk| {
+        acquire_saved(
+            &session_dir,
+            headless,
+            REDDIT_MAX_PAGES,
+            REDDIT_DELAY_SECS,
+            walk,
+        )
+    };
+    let mut source = RedditSaved::new(acquire, stop_at, today());
+    let listing = select(&mut source, &args.selection)?;
+    if args.dry_run {
+        return dry_run(args, &listing);
+    }
+    run_batch(args, listing, &NoCopies)
+}
+
+/// YouTube lists only the videos the ledger has not settled, so it reads
+/// the ledger before listing, as Reddit does for its stop point.
 fn execute_youtube(args: &Args, youtube: &YouTubeArgs) -> Result<(), String> {
-    let ledger = load_ledger(args)?;
+    let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
     let listing = {
         let mut source = youtube_source(youtube, &ledger, today())?;
         select(&mut source, &args.selection)?
     };
-    finish(args, ledger, listing, &NoCopies)
+    if args.dry_run {
+        return dry_run(args, &listing);
+    }
+    run_batch(args, listing, &NoCopies)
 }
 
 fn youtube_source<'a>(
@@ -176,57 +218,54 @@ fn youtube_source<'a>(
     Ok(source.with_subscriptions(subscriptions))
 }
 
+fn env_value(name: &str, what: &str) -> Result<String, String> {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("set {name} to {what}"))
+}
+
+fn select(source: &mut dyn Source, selection: &Selection) -> Result<Listing, String> {
+    let listing = match selection {
+        Selection::Ids(ids) => source.by_ids(ids),
+        Selection::Newest(n) => source.newest(*n),
+    }
+    .map_err(|e| e.to_string())?;
+    for warning in &listing.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(listing)
+}
+
 fn today() -> NaiveDate {
     chrono::Utc::now().date_naive()
 }
 
-/// Read-only for a dry run; otherwise opened for appending.
-fn load_ledger(args: &Args) -> Result<Ledger, String> {
-    let (ledger, report) = if args.dry_run {
-        Ledger::read_only(&args.ledger)
-    } else {
-        Ledger::open(&args.ledger)
+fn dry_run(args: &Args, listing: &Listing) -> Result<(), String> {
+    let (mut ledger, report) =
+        Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
+    eprintln!(
+        "ledger: {} entries, {} unreadable",
+        report.entries, report.unreadable
+    );
+    for line in plan(&mut ledger, listing) {
+        println!("{line}");
     }
-    .map_err(|e| format!("ledger: {e}"))?;
-    report_load(args, report);
-    Ok(ledger)
+    Ok(())
 }
 
-fn report_load(args: &Args, report: LoadReport) {
-    if args.dry_run {
-        eprintln!(
-            "ledger: {} entries, {} unreadable",
-            report.entries, report.unreadable
-        );
-        return;
-    }
+fn run_batch<C>(args: &Args, listing: Listing, copies: &C) -> Result<(), String>
+where
+    C: CopyStore + Sync + ?Sized,
+{
+    std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    let (ledger, report) = Ledger::open(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
     if report.unreadable > 0 {
         eprintln!(
             "ledger: skipped {} unreadable line(s), likely a torn write",
             report.unreadable
         );
     }
-}
-
-/// Prints the plan for a dry run, else runs the batch.
-fn finish<C>(args: &Args, mut ledger: Ledger, listing: Listing, copies: &C) -> Result<(), String>
-where
-    C: CopyStore + Sync + ?Sized,
-{
-    if args.dry_run {
-        for line in plan(&mut ledger, &listing) {
-            println!("{line}");
-        }
-        return Ok(());
-    }
-    run_batch(args, ledger, listing, copies)
-}
-
-fn run_batch<C>(args: &Args, ledger: Ledger, listing: Listing, copies: &C) -> Result<(), String>
-where
-    C: CopyStore + Sync + ?Sized,
-{
-    std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
     for rejected in &listing.rejected {
         let key = rejected.key.as_ref().map(ToString::to_string);
         eprintln!(
@@ -281,13 +320,15 @@ fn install_stop_handler() -> CancelToken {
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut source = SourceKind::Raindrop;
     let mut out = None;
     let mut ledger = None;
     let mut selection = None;
     let mut dry_run = false;
     let mut concurrency = 4;
     let mut token_env = "RAINDROP_TOKEN".to_string();
-    let mut source = SourceKind::Raindrop;
+    let mut session_env = "REDDIT_SESSION_DIR".to_string();
+    let mut headed = false;
     let mut ids = None;
     let mut cookies = None;
     let mut allowlist = None;
@@ -297,20 +338,23 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         match flag.as_str() {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--ledger" => ledger = Some(PathBuf::from(value()?)),
-            "--ids" => ids = Some(value()?),
-            "--source" => {
-                let name = value()?;
-                source = SourceKind::parse(&name).ok_or(format!("unknown source {name:?}"))?;
+            "--source" => source = parse_source(&value()?)?,
+            "--ids" => {
+                ids = Some(value()?);
+                selection = None;
             }
-            "--cookies" => cookies = Some(Cookies::File(PathBuf::from(value()?))),
-            "--cookies-from-browser" => cookies = Some(Cookies::Browser(value()?)),
-            "--allowlist" => allowlist = Some(PathBuf::from(value()?)),
-            "--yt-dlp" => yt_dlp = value()?,
             "--newest" => {
+                ids = None;
                 selection = Some(Selection::Newest(parse_positive(&value()?, "--newest")?))
             }
             "--concurrency" => concurrency = parse_positive(&value()?, "--concurrency")?.min(32),
             "--token-env" => token_env = value()?,
+            "--session-env" => session_env = value()?,
+            "--headed" => headed = true,
+            "--cookies" => cookies = Some(Cookies::File(PathBuf::from(value()?))),
+            "--cookies-from-browser" => cookies = Some(Cookies::Browser(value()?)),
+            "--allowlist" => allowlist = Some(PathBuf::from(value()?)),
+            "--yt-dlp" => yt_dlp = value()?,
             "--dry-run" => dry_run = true,
             other => return Err(format!("unknown argument {other}")),
         }
@@ -327,44 +371,62 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if let Some(text) = ids {
         selection = Some(Selection::Ids(parse_ids(&text, source)?));
     }
-    let source_args = match source {
-        SourceKind::Raindrop => SourceArgs::Raindrop { token_env },
-        SourceKind::YouTube => SourceArgs::YouTube(YouTubeArgs {
+    let youtube = match source {
+        SourceKind::YouTube => Some(YouTubeArgs {
             cookies: cookies.ok_or("youtube needs --cookies or --cookies-from-browser")?,
             allowlist,
             yt_dlp,
         }),
-        SourceKind::Reddit => {
-            return Err("the reddit source is not wired into the CLI yet".to_string())
-        }
+        _ => None,
     };
     Ok(Args {
-        ledger: ledger.unwrap_or_else(|| out.join(source.as_str()).join("ledger.jsonl")),
+        ledger: ledger.unwrap_or_else(|| out.join(LEDGER_FOLDER.as_str()).join("ledger.jsonl")),
+        source,
         out,
         selection: selection.ok_or("one of --ids or --newest is required")?,
         dry_run,
         concurrency,
-        source: source_args,
+        token_env,
+        session_env,
+        headed,
+        youtube,
     })
 }
 
-/// Ids in the source's own spelling: Raindrop numbers, YouTube video
-/// ids. Anything else is refused here.
+fn parse_source(text: &str) -> Result<SourceKind, String> {
+    SourceKind::parse(text)
+        .ok_or_else(|| format!("--source must be raindrop, reddit or youtube, got {text:?}"))
+}
+
+/// Each id must make a valid key for `source`; Raindrop ids are numbers.
 fn parse_ids(text: &str, source: SourceKind) -> Result<Vec<String>, String> {
-    let valid = |s: &str| match source {
-        SourceKind::Raindrop => s.parse::<u64>().ok().map(|id| id.to_string()),
-        _ => VideoId::parse(s).map(|id| id.to_string()),
-    };
     let ids: Vec<String> = text
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| valid(s).ok_or_else(|| format!("bad id {s:?}")))
+        .map(|s| parse_id(s, source))
         .collect::<Result<_, _>>()?;
     if ids.is_empty() {
         return Err("--ids needs at least one id".to_string());
     }
     Ok(ids)
+}
+
+fn parse_id(text: &str, source: SourceKind) -> Result<String, String> {
+    if source == SourceKind::Raindrop {
+        return text
+            .parse::<u64>()
+            .map(|id| id.to_string())
+            .map_err(|_| format!("bad id {text:?}"));
+    }
+    if source == SourceKind::YouTube {
+        return VideoId::parse(text)
+            .map(|id| id.to_string())
+            .ok_or_else(|| format!("bad video id {text:?}"));
+    }
+    ItemKey::new(source, text)
+        .map(|key| key.id().to_string())
+        .map_err(|e| e.to_string())
 }
 
 fn parse_positive(text: &str, flag: &str) -> Result<usize, String> {
@@ -401,6 +463,7 @@ mod tests {
         assert!(args(&["--out", "o", "--newest", "5", "--bogus"]).is_err());
         let nested = args(&["--out", "raw/raindrop", "--newest", "5"]).unwrap_err();
         assert!(nested.contains("did you mean raw?"), "{nested}");
+        assert!(args(&["--out", "o", "--newest", "5", "--source", "pocket"]).is_err());
     }
 
     #[test]
@@ -418,11 +481,9 @@ mod tests {
             "allow.txt",
         ])
         .expect("args");
-        assert_eq!(a.ledger, PathBuf::from("o/youtube/ledger.jsonl"));
+        assert_eq!(a.ledger, PathBuf::from("o/raindrop/ledger.jsonl"));
         assert!(matches!(a.selection, Selection::Ids(ref ids) if ids == &["dQw4w9WgXcQ"]));
-        let SourceArgs::YouTube(youtube) = &a.source else {
-            panic!("not youtube: {:?}", a.source);
-        };
+        let youtube = a.youtube.expect("youtube args");
         assert_eq!(youtube.cookies, Cookies::File(PathBuf::from("c.txt")));
         assert_eq!(youtube.allowlist, Some(PathBuf::from("allow.txt")));
         assert_eq!(youtube.yt_dlp, "yt-dlp");
@@ -440,7 +501,26 @@ mod tests {
             "123",
         ]);
         assert!(numeric.is_err());
-        assert!(args(&["--out", "o", "--source", "pocket", "--newest", "5"]).is_err());
-        assert!(args(&["--out", "o", "--source", "reddit", "--newest", "5"]).is_err());
+        assert!(args(&["--out", "o", "--newest", "5"])
+            .expect("raindrop")
+            .youtube
+            .is_none());
+    }
+
+    #[test]
+    fn reddit_uses_the_shared_ledger_and_its_own_ids() {
+        let a = args(&[
+            "--out", "o", "--ids", "t3_abc", "--source", "reddit", "--headed",
+        ])
+        .expect("args");
+        assert_eq!(a.source, SourceKind::Reddit);
+        assert!(matches!(a.selection, Selection::Ids(ref ids) if ids == &["t3_abc"]));
+        assert_eq!(a.ledger, PathBuf::from("o/raindrop/ledger.jsonl"));
+        assert_eq!(a.session_env, "REDDIT_SESSION_DIR");
+        assert!(a.headed);
+        assert!(args(&["--source", "reddit", "--out", "o", "--ids", "../x"]).is_err());
+        let nested =
+            args(&["--source", "reddit", "--out", "raw/reddit", "--newest", "5"]).unwrap_err();
+        assert!(nested.contains("<out>/reddit/"), "{nested}");
     }
 }

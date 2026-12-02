@@ -51,9 +51,9 @@ that later shows up in Liked or Watch Later gets its transcript then.
 
 **CLI.** `dbs-pipeline --source youtube --out RAW --newest N
 (--cookies FILE | --cookies-from-browser NAME) [--allowlist FILE]`
-writes `RAW/youtube/<id>.md` with its ledger at
-`RAW/youtube/ledger.jsonl`; `--ids` takes video ids (a research run's
-picks). Raindrop runs are unchanged.
+writes `RAW/youtube/<id>.md`, recorded in the shared ledger
+(`RAW/raindrop/ledger.jsonl`, as for Reddit); `--ids` takes video ids
+(a research run's picks). Raindrop and Reddit runs are unchanged.
 
 Known limits: a settled note's `lists:` is not updated when the video is
 later added to another list; a video without captions costs one yt-dlp
@@ -69,6 +69,98 @@ call a run until captions appear. No new third-party dependencies:
 ### Security
 - Cookies stay in the file or browser profile yt-dlp reads; nothing is
   logged or written to notes or the ledger.
+
+---
+
+## Knowledge pipeline: Reddit saved items (Mill Board #1664)
+**2026-12-02**
+
+R1 of the Reddit/YouTube design (§3.1 of
+`docs/design/knowledge-pipeline-reddit-youtube.md`), on the source port
+from #1663.
+
+**Renderer.** `dbs_clip::reddit::render` is pure, like `clip`: a saved
+post becomes its text plus the top 10 top-level comments by score with
+their best 2 replies each; a saved comment becomes the post as context,
+its ancestor chain, the comment and its top 5 replies. Deleted, removed
+and AutoModerator comments are left out of the selections. Frontmatter
+keeps the clip's keys and adds `subreddit`, `reddit_kind`, `score`,
+`flair` and `link`.
+
+**Incremental walk.** `acquire.py` takes two optional arguments: a
+`stop_at` list of fullnames already ingested (the walk ends at the first
+one) and a thread count (the thread around each of the oldest N saves
+walked is fetched in the same browser session). A thread Reddit will not serve (404, 403)
+is per item; a 401, 429 or 5xx fails the run. The backup connector
+passes neither and behaves as before.
+
+**Adapter.** `dbs_pipeline::reddit::RedditSaved` validates the JSON with
+the backup's own `record_from_child` and returns the saves just after
+the ledger's frontier, oldest first, so a run cut short only ever leaves
+newer saves behind for the next walk. The stop set is the 25 most
+recently settled thread keys, so unsaving one does not force a full walk.
+A walk that reached neither a known save nor the feed's end is refused
+whole. A save whose thread may come back (malformed answer) holds the
+frontier for the next run; one Reddit will not serve (404, or 403 for a
+private subreddit) is rendered from the saved listing alone and settles
+like any save. A malformed comment listing is refused, not read as no
+comments. A link post's target is queued before its thread, so it is
+always settled when the thread is; a target whose whole fetch chain
+fails is recorded failed and not retried once the frontier passes it
+(the thread note keeps its URL in `link:`).
+A link post's target is a second item (`t3_…-link`) fetched and clipped
+like a bookmark and deduped by URL against Raindrop; Reddit-hosted
+targets are not fetched. `by_ids` waits for R2 (the data export).
+
+**CLI.** `dbs-pipeline --source reddit --newest N --out RAW_ROOT` reads
+the session from `REDDIT_SESSION_DIR` (`--session-env`, `--headed`). The
+ledger stays `<out>/raindrop/ledger.jsonl` for every source, which is
+what dedupes across them.
+
+**Near copies (#304).** The near-copy check now applies only to fetched
+pages. A rendered document is keyed by its source's own id, and a saved
+Reddit comment repeats its saved post's text by design (J = 0.61 on a
+long self post), so both are written. Link targets, Reddit's included,
+are still checked within their source. The reloaded index follows the
+same rule: only notes with a `fetch_path` (clipped pages) are sketched,
+so the outcome does not depend on which run wrote a document.
+
+No new third-party dependency: `dbs-pipeline` now depends on the
+in-repo `dbs-connector-reddit`.
+
+---
+
+## Skip pages that copy another site's article
+**2026-12-02**
+
+Knowledge batch 1 found hermes-ai.net reprinting an alphasignal.ai article
+under its own URL, with its own boilerplate around it. The URL dedupe and
+the content-hash dedupe both miss that, so at batches of 500 such copies
+would land as separate notes (Mill Board #1661).
+
+- **How a copy is found.** Each clipped body becomes a 64-slot MinHash
+  sketch of its word 5-shingles (`dbs_pipeline::similar`). Link targets,
+  code spans and bare URLs are left out, because tracking parameters
+  differ between a page and its copy. The hash is a hand-written FNV-1a
+  with a splitmix64 mix per slot, not `DefaultHasher`, so sketches are
+  stable across Rust releases.
+- **Threshold 0.40.** On real pages the copy pair scored 0.53 to 0.58, and
+  every other pair, including two sites retelling the same Cursor launch,
+  scored 0.08 or less. Bodies under 50 words get no sketch.
+- **What a match does (Nano, D204).** The item settles as `Skipped` with
+  `duplicate_of` set to the closest earlier note and reason
+  `duplicate: similar content (J=0.53)`. No note is written. The exact
+  content-hash check still runs first.
+- **Within one source.** A note is only compared with notes of its own
+  source under the raw root (`raindrop/`, `reddit/`, `youtube/`), so an
+  equal id in another source can neither alias nor suppress it.
+- **Nothing new is stored.** A run sketches the notes already under the
+  raw root when it starts, so the ledger format is unchanged.
+  Comparing against every sketch is 64 integer compares per note.
+- **Out of scope:** retellings in different words (a tweet against an
+  article). Word overlap can't separate them from unrelated pages. That
+  check belongs after distill in remind-me, once batch 2's summaries
+  have been measured.
 
 ---
 
