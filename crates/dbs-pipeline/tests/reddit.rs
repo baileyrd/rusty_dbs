@@ -429,3 +429,76 @@ fn a_saved_post_and_a_saved_comment_in_its_thread_are_both_kept() {
     assert!(root.join("reddit/t1_c11.md").exists());
     fs::remove_dir_all(&root).expect("cleanup");
 }
+
+/// A thread written by an earlier run is not reloaded as a page either,
+/// so a link target with the same prose is written whichever run it
+/// comes in (Codex on #305).
+#[test]
+fn a_thread_from_an_earlier_run_does_not_make_a_page_a_near_copy() {
+    let prose: String = (0..12)
+        .map(|i| {
+            format!(
+                "Paragraph {i} explains how the scheduler {i} keeps queue {i} small, \
+                 retries job {i} with backoff, and reports failures from worker {i}.\n\n"
+            )
+        })
+        .collect();
+    let mut post = fixture("self_post");
+    post["thread"][0]["data"]["children"][0]["data"]["selftext"] = prose.clone().into();
+    post["thread"][1]["data"]["children"] = serde_json::json!([]);
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(vec![post], &walks), vec![], clipped());
+    let thread_items = source.newest(1).expect("listing").items;
+
+    let mut server = Server::new();
+    let html = format!(
+        "<html><head><title>Scheduler</title></head><body><article>{}</article></body></html>",
+        prose
+            .split("\n\n")
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("<p>{p}</p>"))
+            .collect::<String>()
+    );
+    let _page = server
+        .mock("GET", "/scheduler")
+        .with_header("content-type", "text/html")
+        .with_body(html)
+        .create();
+    let root =
+        std::env::temp_dir().join(format!("dbs-pipeline-reddit-runs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ledger_path = root.join("raindrop/ledger.jsonl");
+    let batch = Batch {
+        out_dir: root.clone(),
+        clipped: clipped(),
+        concurrency: 1,
+        wayback_base: Url::parse(&server.url()).expect("url"),
+    };
+    let run_once = |items: Vec<Item>| {
+        let (ledger, _) = Ledger::open(&ledger_path).expect("ledger");
+        run(
+            items,
+            &Mutex::new(ledger),
+            &NoCopies,
+            &pages,
+            &batch,
+            &CancelToken::new(),
+        )
+        .expect("run")
+    };
+    assert_eq!(run_once(thread_items).done, 1);
+    let target = Item {
+        key: "reddit/t3_other-link".parse().expect("key"),
+        saved: None,
+        tags: vec![],
+        body: Body::Link(dbs_pipeline::source::Link {
+            url: Url::parse(&format!("{}/scheduler", server.url())).expect("url"),
+            title: "Scheduler".to_string(),
+            highlights: vec![],
+        }),
+    };
+    let second = run_once(vec![target]);
+    assert_eq!((second.done, second.skipped), (1, 0), "{second:?}");
+    assert!(root.join("reddit/t3_other-link.md").exists());
+    fs::remove_dir_all(&root).expect("cleanup");
+}

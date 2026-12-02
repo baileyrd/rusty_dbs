@@ -57,7 +57,9 @@ what dedupes across them.
 pages. A rendered document is keyed by its source's own id, and a saved
 Reddit comment repeats its saved post's text by design (J = 0.61 on a
 long self post), so both are written. Link targets, Reddit's included,
-are still checked within their source.
+are still checked within their source. The reloaded index follows the
+same rule: only notes with a `fetch_path` (clipped pages) are sketched,
+so the outcome does not depend on which run wrote a document.
 
 No new third-party dependency: `dbs-pipeline` now depends on the
 in-repo `dbs-connector-reddit`.

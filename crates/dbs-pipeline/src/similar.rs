@@ -111,7 +111,9 @@ impl SketchIndex {
                 continue;
             };
             let markdown = fs::read_to_string(&path)?;
-            self.set(&key, Sketch::of(note_body(&markdown)));
+            if is_fetched_page(&markdown) {
+                self.set(&key, Sketch::of(note_body(&markdown)));
+            }
         }
         Ok(())
     }
@@ -155,6 +157,22 @@ fn note_key(path: &Path, kind: SourceKind) -> Option<ItemKey> {
         return None;
     }
     ItemKey::new(kind, path.file_stem()?.to_str()?).ok()
+}
+
+/// Whether a note is a clipped page: its frontmatter names the
+/// `fetch_path` it came by. A rendered document (a Reddit thread, #1664)
+/// has none and is never indexed, at load as in [`crate::runner`], so
+/// whether a page is a near copy does not depend on which run wrote the
+/// document.
+pub fn is_fetched_page(markdown: &str) -> bool {
+    let Some(rest) = markdown.strip_prefix("---\n") else {
+        return false;
+    };
+    let frontmatter = rest.find("\n---\n").map_or(rest, |end| &rest[..end]);
+    frontmatter.lines().any(|line| {
+        line.strip_prefix("fetch_path:")
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 /// The note's body: what follows the closing `---` of its frontmatter, or
@@ -411,7 +429,10 @@ mod tests {
     #[test]
     fn load_reads_the_raw_root_by_source_and_ignores_other_files() {
         let root = std::env::temp_dir().join(format!("similar-load-{}", std::process::id()));
-        let note = format!("---\nt: a\n---\n{}", prose(0, 200));
+        let note = format!("---\nt: a\nfetch_path: live\n---\n{}", prose(0, 200));
+        let document = format!("---\nt: a\nreddit_kind: post\n---\n{}", prose(0, 200));
+        fs::create_dir_all(root.join("raindrop")).unwrap();
+        fs::write(root.join("raindrop").join("15.md"), &document).unwrap();
         for (dir, file) in [
             ("raindrop", "11.md"),
             ("raindrop", "12.md.tmp"),
@@ -426,7 +447,19 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let article = Sketch::of(&prose(0, 200)).unwrap();
         assert_eq!(index.near_copy(&rd(99), &article).unwrap().key, rd(11));
-        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries.len(), 1, "the document (15) is not indexed");
         assert!(SketchIndex::load(&root).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn only_notes_with_a_fetch_path_are_pages() {
+        assert!(is_fetched_page(
+            "---\ntitle: x\nfetch_path: wayback\n---\nbody"
+        ));
+        assert!(!is_fetched_page("---\ntitle: x\nfetch_path:\n---\nbody"));
+        assert!(!is_fetched_page(
+            "---\nreddit_kind: post\n---\nfetch_path: live\n"
+        ));
+        assert!(!is_fetched_page("fetch_path: live\n"));
     }
 }
