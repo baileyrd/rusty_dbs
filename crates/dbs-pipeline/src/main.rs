@@ -1,9 +1,10 @@
 //! `dbs-pipeline`: run (or dry-run) one knowledge-pipeline batch.
 //!
 //! ```text
-//! dbs-pipeline --out DIR (--ids 1,2,3 | --newest N) [--source raindrop|reddit]
+//! dbs-pipeline --out DIR (--ids 1,2,3 | --newest N) [--source raindrop|reddit|youtube]
 //!              [--dry-run] [--ledger PATH] [--concurrency 4]
 //!              [--token-env RAINDROP_TOKEN] [--session-env REDDIT_SESSION_DIR] [--headed]
+//!              [--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]
 //! ```
 //!
 //! `--out` is the raw root (such as `~/knowledge/raw`): notes go to
@@ -19,6 +20,12 @@
 //! session the Reddit backup connector captured (`REDDIT_SESSION_DIR`).
 //! Run it daily: Reddit lists only the newest ~1,000 saves.
 //!
+//! `--source youtube` (#1667) needs the account's cookies; `--newest N`
+//! reads the N newest of Liked and of Watch Later, `--ids` takes video
+//! ids. `--allowlist FILE` (one channel id a line) also reads subscribed
+//! channels' uploads (#1668): allowlisted channels get transcripts, the
+//! rest metadata-only notes.
+//!
 //! The Raindrop token and the session path are read from the
 //! environment and never printed.
 
@@ -29,7 +36,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use dbs_clip::youtube::VideoId;
 use dbs_connector_reddit::{acquire_saved, Walk};
+use dbs_connector_youtube::{YouTubeConfig, YouTubeConnector};
 use dbs_core::CancelToken;
 use dbs_pipeline::fetch::{page_http_client, CopyStore, NoCopies};
 use dbs_pipeline::ledger::Ledger;
@@ -37,11 +46,17 @@ use dbs_pipeline::plan::plan;
 use dbs_pipeline::reddit::{self, RedditSaved};
 use dbs_pipeline::runner::{run, Batch};
 use dbs_pipeline::source::{api_http_client, ItemKey, Listing, RaindropApi, Source, SourceKind};
+use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, YouTubeSource, YtDlp};
 use url::Url;
 
 const RAINDROP_BASE: &str = "https://api.raindrop.io/";
 const WAYBACK_BASE: &str = "https://archive.org/";
+const YOUTUBE_BASE: &str = "https://www.youtube.com/";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// One yt-dlp call: a list's flat extraction, or one video.
+const YT_DLP_TIMEOUT: Duration = Duration::from_secs(600);
+/// Upload feeds fetched a minute.
+const FEEDS_PER_MIN: u32 = 60;
 /// The Reddit backup's defaults: pages of the saved feed walked at most,
 /// and seconds between Reddit requests.
 const REDDIT_MAX_PAGES: u32 = 100;
@@ -66,11 +81,21 @@ struct Args {
     token_env: String,
     session_env: String,
     headed: bool,
+    /// Set exactly when `source` is YouTube.
+    youtube: Option<YouTubeArgs>,
+}
+
+#[derive(Debug)]
+struct YouTubeArgs {
+    cookies: Cookies,
+    allowlist: Option<PathBuf>,
+    yt_dlp: String,
 }
 
 const USAGE: &str = "usage: dbs-pipeline --out RAW_ROOT (--ids 1,2,3 | --newest N) \
-[--source raindrop|reddit] [--dry-run] [--ledger PATH] [--concurrency N] [--token-env NAME] \
-[--session-env NAME] [--headed]";
+[--source raindrop|reddit|youtube] [--dry-run] [--ledger PATH] [--concurrency N] \
+[--token-env NAME] [--session-env NAME] [--headed] \
+[--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]";
 
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
@@ -93,7 +118,10 @@ fn execute(args: &Args) -> Result<(), String> {
     match args.source {
         SourceKind::Raindrop => execute_raindrop(args),
         SourceKind::Reddit => execute_reddit(args),
-        SourceKind::YouTube => Err("the YouTube source is not built yet".to_string()),
+        SourceKind::YouTube => {
+            let youtube = args.youtube.as_ref().ok_or("youtube needs its arguments")?;
+            execute_youtube(args, youtube)
+        }
     }
 }
 
@@ -139,6 +167,55 @@ fn execute_reddit(args: &Args) -> Result<(), String> {
         return dry_run(args, &listing);
     }
     run_batch(args, listing, &NoCopies)
+}
+
+/// YouTube lists only the videos the ledger has not settled, so it reads
+/// the ledger before listing, as Reddit does for its stop point.
+fn execute_youtube(args: &Args, youtube: &YouTubeArgs) -> Result<(), String> {
+    let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
+    let listing = {
+        let mut source = youtube_source(youtube, &ledger, today())?;
+        select(&mut source, &args.selection)?
+    };
+    if args.dry_run {
+        return dry_run(args, &listing);
+    }
+    run_batch(args, listing, &NoCopies)
+}
+
+fn youtube_source<'a>(
+    youtube: &YouTubeArgs,
+    ledger: &'a Ledger,
+    clipped: NaiveDate,
+) -> Result<YouTubeSource<'a>, String> {
+    let (cookie_file, browser) = match &youtube.cookies {
+        Cookies::File(path) => (Some(path.to_string_lossy().into_owned()), None),
+        Cookies::Browser(name) => (None, Some(name.clone())),
+    };
+    let lists = YouTubeConnector::new(YouTubeConfig {
+        extract_timeout: YT_DLP_TIMEOUT.as_secs(),
+        cookies_from_browser: browser,
+        ..YouTubeConfig::default()
+    })
+    .with_yt_dlp_bin(youtube.yt_dlp.clone());
+    let work_dir =
+        std::env::temp_dir().join(format!("dbs-pipeline-youtube-{}", std::process::id()));
+    let videos = YtDlp::new(
+        youtube.yt_dlp.clone(),
+        youtube.cookies.clone(),
+        YT_DLP_TIMEOUT,
+        work_dir,
+    );
+    let source = YouTubeSource::new(lists, cookie_file, videos, ledger, clipped);
+    let Some(path) = &youtube.allowlist else {
+        return Ok(source);
+    };
+    let subscriptions = Subscriptions {
+        allowlist: Allowlist::load(path)?,
+        feeds: page_http_client(HTTP_TIMEOUT)?.rate_limit_per_min(FEEDS_PER_MIN),
+        feed_base: Url::parse(YOUTUBE_BASE).map_err(|e| e.to_string())?,
+    };
+    Ok(source.with_subscriptions(subscriptions))
 }
 
 fn env_value(name: &str, what: &str) -> Result<String, String> {
@@ -253,6 +330,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut session_env = "REDDIT_SESSION_DIR".to_string();
     let mut headed = false;
     let mut ids = None;
+    let mut cookies = None;
+    let mut allowlist = None;
+    let mut yt_dlp = "yt-dlp".to_string();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -271,6 +351,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--token-env" => token_env = value()?,
             "--session-env" => session_env = value()?,
             "--headed" => headed = true,
+            "--cookies" => cookies = Some(Cookies::File(PathBuf::from(value()?))),
+            "--cookies-from-browser" => cookies = Some(Cookies::Browser(value()?)),
+            "--allowlist" => allowlist = Some(PathBuf::from(value()?)),
+            "--yt-dlp" => yt_dlp = value()?,
             "--dry-run" => dry_run = true,
             other => return Err(format!("unknown argument {other}")),
         }
@@ -287,6 +371,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if let Some(text) = ids {
         selection = Some(Selection::Ids(parse_ids(&text, source)?));
     }
+    let youtube = match source {
+        SourceKind::YouTube => Some(YouTubeArgs {
+            cookies: cookies.ok_or("youtube needs --cookies or --cookies-from-browser")?,
+            allowlist,
+            yt_dlp,
+        }),
+        _ => None,
+    };
     Ok(Args {
         ledger: ledger.unwrap_or_else(|| out.join(LEDGER_FOLDER.as_str()).join("ledger.jsonl")),
         source,
@@ -297,14 +389,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         token_env,
         session_env,
         headed,
+        youtube,
     })
 }
 
 fn parse_source(text: &str) -> Result<SourceKind, String> {
-    match SourceKind::parse(text) {
-        Some(kind @ (SourceKind::Raindrop | SourceKind::Reddit)) => Ok(kind),
-        _ => Err(format!("--source must be raindrop or reddit, got {text:?}")),
-    }
+    SourceKind::parse(text)
+        .ok_or_else(|| format!("--source must be raindrop, reddit or youtube, got {text:?}"))
 }
 
 /// Each id must make a valid key for `source`; Raindrop ids are numbers.
@@ -327,6 +418,11 @@ fn parse_id(text: &str, source: SourceKind) -> Result<String, String> {
             .parse::<u64>()
             .map(|id| id.to_string())
             .map_err(|_| format!("bad id {text:?}"));
+    }
+    if source == SourceKind::YouTube {
+        return VideoId::parse(text)
+            .map(|id| id.to_string())
+            .ok_or_else(|| format!("bad video id {text:?}"));
     }
     ItemKey::new(source, text)
         .map(|key| key.id().to_string())
@@ -367,7 +463,48 @@ mod tests {
         assert!(args(&["--out", "o", "--newest", "5", "--bogus"]).is_err());
         let nested = args(&["--out", "raw/raindrop", "--newest", "5"]).unwrap_err();
         assert!(nested.contains("did you mean raw?"), "{nested}");
-        assert!(args(&["--out", "o", "--newest", "5", "--source", "youtube"]).is_err());
+        assert!(args(&["--out", "o", "--newest", "5", "--source", "pocket"]).is_err());
+    }
+
+    #[test]
+    fn youtube_needs_cookies_and_takes_video_ids() {
+        let a = args(&[
+            "--out",
+            "o",
+            "--source",
+            "youtube",
+            "--cookies",
+            "c.txt",
+            "--ids",
+            "dQw4w9WgXcQ",
+            "--allowlist",
+            "allow.txt",
+        ])
+        .expect("args");
+        assert_eq!(a.ledger, PathBuf::from("o/raindrop/ledger.jsonl"));
+        assert!(matches!(a.selection, Selection::Ids(ref ids) if ids == &["dQw4w9WgXcQ"]));
+        let youtube = a.youtube.expect("youtube args");
+        assert_eq!(youtube.cookies, Cookies::File(PathBuf::from("c.txt")));
+        assert_eq!(youtube.allowlist, Some(PathBuf::from("allow.txt")));
+        assert_eq!(youtube.yt_dlp, "yt-dlp");
+
+        let no_cookies = args(&["--out", "o", "--source", "youtube", "--newest", "5"]);
+        assert!(no_cookies.unwrap_err().contains("--cookies"));
+        let numeric = args(&[
+            "--out",
+            "o",
+            "--source",
+            "youtube",
+            "--cookies-from-browser",
+            "firefox",
+            "--ids",
+            "123",
+        ]);
+        assert!(numeric.is_err());
+        assert!(args(&["--out", "o", "--newest", "5"])
+            .expect("raindrop")
+            .youtube
+            .is_none());
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub trait CopyStore {
 
 /// No stored copies: for sources other than Raindrop, whose links have
 /// none.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NoCopies;
 
 impl CopyStore for NoCopies {

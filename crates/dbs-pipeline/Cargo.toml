@@ -4,21 +4,27 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Knowledge pipeline batch runner: Raindrop bookmarks and Reddit saves -> fetch (live, Raindrop cache, Wayback) -> clip -> markdown files, with a resumable append-only ledger."
+description = "Knowledge pipeline batch runner: Raindrop bookmarks, Reddit saves and YouTube videos -> fetch (live, Raindrop cache, Wayback) -> clip -> markdown files, with a resumable append-only ledger."
 
 [[bin]]
 name = "dbs-pipeline"
 path = "src/main.rs"
 
-# All already in Cargo.lock (dbs-core, dbs-cli and dbs-connector-raindrop
-# use the same versions): no new third-party code.
+# All already in Cargo.lock (dbs-core, dbs-cli, dbs-connector-raindrop and
+# dbs-connector-podcast use the same versions): no new third-party code.
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 ctrlc = "3"
 dbs-clip = { path = "../dbs-clip" }
 dbs-connector-reddit = { path = "../dbs-connector-reddit" }
+dbs-connector-support = { path = "../dbs-connector-support" }
+dbs-connector-youtube = { path = "../dbs-connector-youtube" }
 dbs-core = { path = "../dbs-core" }
+dbs-research = { path = "../dbs-research" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+# roxmltree reads YouTube upload feeds; dbs-connector-podcast already
+# uses this version.
+roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"

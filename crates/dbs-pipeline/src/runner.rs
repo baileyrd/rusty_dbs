@@ -157,6 +157,17 @@ fn process<C: CopyStore + ?Sized>(
             let base = entry(item, Status::Skipped);
             settle_clipped(item, doc, base, &mut *lock(shared.ledger)?, shared, batch)
         }
+        Body::Incomplete { document, reason } => {
+            write_note(&batch.out_dir, &item.key, &document.markdown())?;
+            let skipped = Entry {
+                incomplete: true,
+                ..entry(item, Status::Skipped)
+            };
+            let skipped = skipped
+                .reason(reason.clone())
+                .hash(document.content_hash.clone());
+            record(&mut *lock(shared.ledger)?, skipped)
+        }
     }
 }
 
@@ -256,7 +267,7 @@ fn settle_clipped(
     }
     let sketch = match item.body {
         Body::Link(_) => Sketch::of(&clipped.body),
-        Body::Document(_) => None,
+        Body::Document(_) | Body::Incomplete { .. } => None,
     };
     let mut sketches = lock(shared.sketches)?;
     if let Some(copy) = sketch
@@ -319,6 +330,7 @@ fn entry(item: &Item, status: Status) -> Entry {
         at: Utc::now(),
         reason: None,
         duplicate_of: None,
+        incomplete: false,
     }
 }
 

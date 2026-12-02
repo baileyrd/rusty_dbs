@@ -7,7 +7,8 @@
 //! and skip fetch and clip (#1663).
 //!
 //! Ports and adapters: [`source::Source`] (adapters
-//! [`source::RaindropApi`] and [`reddit::RedditSaved`]), the fetch chain [`fetch::Fetcher`] over a
+//! [`source::RaindropApi`], [`reddit::RedditSaved`] and
+//! [`youtube::YouTubeSource`]), the fetch chain [`fetch::Fetcher`] over a
 //! [`fetch::CopyStore`], the [`ledger::Ledger`], and [`runner::run`]
 //! which composes them.
 
@@ -18,3 +19,4 @@ pub mod reddit;
 pub mod runner;
 pub mod similar;
 pub mod source;
+pub mod youtube;

@@ -113,7 +113,7 @@ fn search_videos_with_stats_using(
     for query in queries {
         raw.extend(search_one(yt_dlp, query, per_query));
     }
-    let videos: Vec<VideoMeta> = raw.iter().filter_map(entry_to_meta).collect();
+    let videos: Vec<VideoMeta> = raw.iter().filter_map(video_meta).collect();
     let raw_count = videos.len();
     (dedup_and_filter(videos, months), raw_count)
 }
@@ -155,7 +155,10 @@ fn search_one(yt_dlp: &str, query: &str, per_query: u32) -> Vec<serde_json::Valu
         .collect()
 }
 
-fn entry_to_meta(e: &serde_json::Value) -> Option<VideoMeta> {
+/// Maps one yt-dlp JSON entry (a full extraction) to a [`VideoMeta`];
+/// `None` when it has no id. Also used by the knowledge pipeline's
+/// YouTube source (`dbs-pipeline`, #1667).
+pub fn video_meta(e: &serde_json::Value) -> Option<VideoMeta> {
     let id = e.get("id")?.as_str()?.trim().to_string();
     if id.is_empty() {
         return None;

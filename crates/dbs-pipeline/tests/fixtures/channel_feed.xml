@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <link rel="self" href="http://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv"/>
+ <id>yt:channel:abcdefghijklmnopqrstuv</id>
+ <yt:channelId>abcdefghijklmnopqrstuv</yt:channelId>
+ <title>Ops Talks</title>
+ <author>
+  <name>Ops Talks</name>
+  <uri>https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv</uri>
+ </author>
+ <published>2019-03-01T10:00:00+00:00</published>
+ <entry>
+  <id>yt:video:sub0000new1</id>
+  <yt:videoId>sub0000new1</yt:videoId>
+  <yt:channelId>UCabcdefghijklmnopqrstuv</yt:channelId>
+  <title>Cron &amp; friends</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=sub0000new1"/>
+  <author>
+   <name>Ops Talks</name>
+   <uri>https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv</uri>
+  </author>
+  <published>2026-11-30T15:00:06+00:00</published>
+  <updated>2026-12-01T02:11:40+00:00</updated>
+  <media:group>
+   <media:title>Cron &amp; friends</media:title>
+   <media:content url="https://www.youtube.com/v/sub0000new1?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i2.ytimg.com/vi/sub0000new1/hqdefault.jpg" width="480" height="360"/>
+   <media:description>Scheduling, the boring way.
+Links below.</media:description>
+   <media:community>
+    <media:starRating count="12" average="5.00" min="1" max="5"/>
+    <media:statistics views="345"/>
+   </media:community>
+  </media:group>
+ </entry>
+ <entry>
+  <id>yt:video:broken</id>
+  <yt:videoId>broken</yt:videoId>
+  <yt:channelId>UCabcdefghijklmnopqrstuv</yt:channelId>
+  <title>Not a video id</title>
+  <published>2026-11-29T15:00:06+00:00</published>
+ </entry>
+ <entry>
+  <id>yt:video:liked000001</id>
+  <yt:videoId>liked000001</yt:videoId>
+  <yt:channelId>UCabcdefghijklmnopqrstuv</yt:channelId>
+  <title>Already liked</title>
+  <author><name>Ops Talks</name></author>
+  <published>2026-11-28T15:00:06+00:00</published>
+  <media:group><media:description></media:description></media:group>
+ </entry>
+</feed>

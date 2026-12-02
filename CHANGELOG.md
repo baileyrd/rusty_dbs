@@ -11,6 +11,12 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **YouTube knowledge source** (`dbs-pipeline --source youtube`, #1667,
+  #1668): Liked and Watch Later as one note per video with its caption
+  transcript (manual, else original-language auto), and, with
+  `--allowlist`, subscribed channels' uploads from their feeds:
+  allowlisted channels get transcripts, the rest metadata-only notes.
+  Videos without captions are recorded and retried.
 - **Near-copy dedupe** (`dbs-pipeline`, #1661, D204): a page that copies
   another under a different URL (MinHash over word 5-shingles, estimated
   Jaccard >= 0.40) is skipped as `duplicate_of` the earlier note of the same source, like an

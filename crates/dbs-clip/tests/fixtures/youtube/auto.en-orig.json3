@@ -1,0 +1,10 @@
+{"wireMagic":"pb3","pens":[{}],"wsWinStyles":[{},{"mhModeHint":2,"juJustifCode":0,"sdScrollDir":3}],"wpWinPositions":[{},{"apPoint":6,"ahHorPos":20,"avVerPos":100,"rcRows":2,"ccCols":40}],"events":[
+{"tStartMs":0,"dDurationMs":12000,"id":1,"wpWinPosId":1,"wsWinStyleId":1},
+{"tStartMs":200,"dDurationMs":4000,"wWinId":1,"segs":[{"utf8":"so","acAsrConf":0},{"utf8":" today","tOffsetMs":400,"acAsrConf":0},{"utf8":" we","tOffsetMs":800,"acAsrConf":0},{"utf8":" are","tOffsetMs":1000,"acAsrConf":0}]},
+{"tStartMs":2100,"dDurationMs":2100,"wWinId":1,"aAppend":1,"segs":[{"utf8":"\n"}]},
+{"tStartMs":2110,"dDurationMs":4000,"wWinId":1,"segs":[{"utf8":"today we are"},{"utf8":" going","tOffsetMs":300},{"utf8":" to","tOffsetMs":500},{"utf8":" talk","tOffsetMs":700}]},
+{"tStartMs":4200,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"going to talk about"},{"utf8":" cron","tOffsetMs":600}]},
+{"tStartMs":30000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"the"},{"utf8":" first","tOffsetMs":200},{"utf8":" job","tOffsetMs":400}]},
+{"tStartMs":32000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"first job runs"},{"utf8":" nightly","tOffsetMs":400}]},
+{"tStartMs":125000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"[Music]"}]}
+]}
