@@ -162,8 +162,9 @@ fn abs_permalink(permalink: &str) -> String {
 /// Maps one saved-listing child (`t3` post / `t1` comment) to the raw
 /// record shape the rest of this connector consumes. `None` for any
 /// other listing kind, or a child with no `name` (fullname) to key
-/// off of.
-fn record_from_child(child: &Value, extracted_at: &str) -> Option<Value> {
+/// off of. Public so the knowledge pipeline maps a thread's post and
+/// comments the same way (Mill Board #1664).
+pub fn record_from_child(child: &Value, extracted_at: &str) -> Option<Value> {
     let kind = child.get("kind").and_then(|v| v.as_str());
     if kind != Some("t3") && kind != Some("t1") {
         return None;
@@ -402,16 +403,35 @@ const ACQUIRE_SCRIPT: &str = include_str!("../scripts/acquire.py");
 /// hung browser, not a tight budget.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// Extra time allowed per thread fetched, on top of the delay between
+/// requests.
+const THREAD_FETCH_ALLOWANCE: Duration = Duration::from_secs(10);
+
+/// What the knowledge pipeline asks of a walk besides the backup's
+/// (Mill Board #1664). The default is the backup's walk: the whole
+/// feed, no threads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Walk {
+    /// Fullnames already ingested: the walk ends at the first of them.
+    pub stop_at: Vec<String>,
+    /// Fetch the thread around each of the oldest `threads` children
+    /// walked (each child then holds `thread` or `thread_error`).
+    pub threads: usize,
+}
+
 /// The logged-in account name and every raw saved-listing `children`
 /// entry the script paged through, undecoded — [`record_from_child`]
 /// does the actual mapping.
 #[derive(Debug)]
-struct AcquireOutput {
-    account: String,
-    children: Vec<Value>,
+pub struct AcquireOutput {
+    pub account: String,
+    /// Newest first, as the saved listing orders them.
+    pub children: Vec<Value>,
     /// The walk reached the listing's end. False when it stopped at
     /// `max_pages`, or when the script did not say (fail safe).
-    complete: bool,
+    pub complete: bool,
+    /// The walk ended at one of [`Walk::stop_at`].
+    pub stopped: bool,
 }
 
 fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorError {
@@ -432,19 +452,10 @@ fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorErro
 fn acquire_using(
     interpreter: &str,
     script: &Path,
-    session_dir: &str,
-    headless: bool,
-    max_pages: u32,
-    delay: f64,
+    args: &[String],
     timeout: Duration,
 ) -> Result<AcquireOutput, ConnectorError> {
-    let args = vec![
-        session_dir.to_string(),
-        headless.to_string(),
-        max_pages.to_string(),
-        delay.to_string(),
-    ];
-    let output = run_python_script_using(interpreter, script, &args, timeout).map_err(|e| {
+    let output = run_python_script_using(interpreter, script, args, timeout).map_err(|e| {
         ConnectorError::Transient(format!(
             "reddit: failed to run the saved-feed acquisition script: {e}"
         ))
@@ -498,16 +509,44 @@ fn acquire_using(
             .get("complete")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        stopped: parsed
+            .get("stopped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
-/// Stages [`ACQUIRE_SCRIPT`] to a temp file and runs it through
-/// whichever interpreter [`find_python`] resolves.
-fn acquire(
+/// The script's positional arguments, in its documented order.
+fn script_args(
     session_dir: &str,
     headless: bool,
     max_pages: u32,
     delay: f64,
+    walk: &Walk,
+) -> Vec<String> {
+    vec![
+        session_dir.to_string(),
+        headless.to_string(),
+        max_pages.to_string(),
+        delay.to_string(),
+        walk.stop_at.join(","),
+        walk.threads.to_string(),
+    ]
+}
+
+/// Walks the saved feed of the session in `session_dir`: stages
+/// [`ACQUIRE_SCRIPT`] to a temp file and runs it through whichever
+/// interpreter [`find_python`] resolves.
+///
+/// # Errors
+/// The script's own failure kinds (auth, rate limit, config), or a
+/// transient error when it cannot run or answers garbage.
+pub fn acquire_saved(
+    session_dir: &str,
+    headless: bool,
+    max_pages: u32,
+    delay: f64,
+    walk: &Walk,
 ) -> Result<AcquireOutput, ConnectorError> {
     let interpreter = find_python().ok_or_else(|| {
         ConnectorError::Config(
@@ -530,14 +569,21 @@ fn acquire(
     let result = acquire_using(
         interpreter,
         &script_path,
-        session_dir,
-        headless,
-        max_pages,
-        delay,
-        ACQUIRE_TIMEOUT,
+        &script_args(session_dir, headless, max_pages, delay, walk),
+        acquire_timeout(walk, delay),
     );
     let _ = std::fs::remove_file(&script_path);
     result
+}
+
+/// [`ACQUIRE_TIMEOUT`] plus time for each thread fetched.
+fn acquire_timeout(walk: &Walk, delay: f64) -> Duration {
+    let per_thread = Duration::from_secs_f64(delay.max(0.0)) + THREAD_FETCH_ALLOWANCE;
+    let threads = u32::try_from(walk.threads).unwrap_or(u32::MAX);
+    per_thread
+        .checked_mul(threads)
+        .and_then(|t| ACQUIRE_TIMEOUT.checked_add(t))
+        .unwrap_or(Duration::MAX)
 }
 
 fn bool_option(
@@ -822,7 +868,9 @@ impl Connector for RedditConnector {
             return Box::new(out.into_iter());
         }
 
-        self.fetch_with_acquire(ctx, session_dir, acquire)
+        self.fetch_with_acquire(ctx, session_dir, |dir, headless, pages, delay| {
+            acquire_saved(dir, headless, pages, delay, &Walk::default())
+        })
     }
 }
 
@@ -1203,6 +1251,7 @@ mod tests {
                 account: "me".to_string(),
                 children: children.clone(),
                 complete,
+                stopped: false,
             })
         }
     }
@@ -1480,10 +1529,7 @@ mod tests {
         let result = acquire_using(
             "/bin/sh",
             &script,
-            "/some/dir",
-            true,
-            10,
-            0.0,
+            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1505,10 +1551,7 @@ mod tests {
         acquire_using(
             "/bin/sh",
             &script,
-            "/some/dir",
-            true,
-            10,
-            0.0,
+            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
             Duration::from_secs(5),
         )
         .unwrap()
@@ -1527,10 +1570,7 @@ mod tests {
             let result = acquire_using(
                 "/bin/sh",
                 &script,
-                "/some/dir",
-                true,
-                10,
-                0.0,
+                &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
                 Duration::from_secs(5),
             );
             assert!(
@@ -1551,8 +1591,28 @@ acq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acq)
 pages = iter(json.loads(sys.argv[3]))
 acq._page_get = lambda page, url: (200, next(pages))
-children, complete = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0)
-print(json.dumps([len(children), complete]))
+stop_at = frozenset(n for n in sys.argv[4].split(",") if n)
+children, complete, stopped = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0, stop_at)
+print(json.dumps([[c["data"]["name"] for c in children], complete, stopped]))
+"#;
+
+    // -- The real `_attach_threads`, answering each thread URL from a
+    // map (URL -> [status, body]; any other URL is a 404). Prints the
+    // children, or the script's own failure line when it exits. ---------
+
+    const THREADS_DRIVER: &str = r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("acquire", sys.argv[1])
+acq = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acq)
+children = json.loads(sys.argv[2])
+answers = json.loads(sys.argv[4])
+acq._page_get = lambda page, url: tuple(answers.get(url, [404, ""]))
+try:
+    acq._attach_threads(None, children, int(sys.argv[3]), 0)
+except SystemExit:
+    sys.exit(0)
+print(json.dumps(children))
 "#;
 
     /// The interpreter for the walk tests, or `None` to skip them on a
@@ -1568,6 +1628,18 @@ print(json.dumps([len(children), complete]))
 
     /// Runs the walk over `pages` (raw response bodies) with `max_pages`.
     fn walk_fixture(python: &str, pages: &[&str], max_pages: u32) -> (usize, bool) {
+        let (names, complete, stopped) = walk_until(python, pages, max_pages, &[]);
+        assert!(!stopped, "no stop_at, so never stopped");
+        (names.len(), complete)
+    }
+
+    /// Runs the walk with a `stop_at` set: (names kept, complete, stopped).
+    fn walk_until(
+        python: &str,
+        pages: &[&str],
+        max_pages: u32,
+        stop_at: &[&str],
+    ) -> (Vec<String>, bool, bool) {
         let dir = temp_dir("walk");
         let script = dir.join("acquire.py");
         let driver = dir.join("driver.py");
@@ -1579,10 +1651,123 @@ print(json.dumps([len(children), complete]))
             .arg(&script)
             .arg(max_pages.to_string())
             .arg(serde_json::to_string(pages).unwrap())
+            .arg(stop_at.join(","))
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Runs `_attach_threads` over `children` for the oldest `count`,
+    /// answering from `answers`; returns what the script printed.
+    fn attach_threads(python: &str, children: &Value, count: usize, answers: &Value) -> Value {
+        let dir = temp_dir("threads");
+        let script = dir.join("acquire.py");
+        let driver = dir.join("driver.py");
+        std::fs::write(&script, ACQUIRE_SCRIPT).unwrap();
+        std::fs::write(&driver, THREADS_DRIVER).unwrap();
+        let out = std::process::Command::new(python)
+            .arg("-I")
+            .arg(&driver)
+            .arg(&script)
+            .arg(children.to_string())
+            .arg(count.to_string())
+            .arg(answers.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(stdout.lines().last().unwrap_or("null")).unwrap()
+    }
+
+    #[test]
+    fn walk_ends_at_the_first_already_ingested_fullname() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_new", "t1_newer"], Some("t1_newer"));
+        let second = listing_page(&["t3_more", "t3_seen", "t3_old"], Some("t3_old"));
+        let (names, complete, stopped) =
+            walk_until(py, &[&first, &second], 5, &["t3_seen", "t3_gone"]);
+        assert_eq!(names, ["t3_new", "t1_newer", "t3_more"]);
+        assert!(stopped && !complete);
+    }
+
+    #[test]
+    fn walk_with_no_ingested_fullname_in_the_feed_runs_to_the_end() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let only = listing_page(&["t3_a", "t3_b"], None);
+        let (names, complete, stopped) = walk_until(py, &[&only], 5, &["t3_unsaved"]);
+        assert_eq!(names.len(), 2);
+        assert!(complete && !stopped);
+    }
+
+    const POST_THREAD: &str =
+        "https://www.reddit.com/comments/a1.json?sort=top&limit=10&depth=2&raw_json=1";
+    const COMMENT_THREAD: &str =
+        "https://www.reddit.com/comments/p9/_/c2.json?context=8&sort=top&raw_json=1";
+
+    fn saved_children() -> Value {
+        serde_json::json!([
+            {"kind": "t3", "data": {"name": "t3_newest"}},
+            {"kind": "t1", "data": {"name": "t1_c2", "link_id": "t3_p9"}},
+            {"kind": "t3", "data": {"name": "t3_a1"}},
+            {"kind": "t3", "data": {"name": "t3_gone"}},
+            {"kind": "t1", "data": {"name": "t1_x", "link_id": "t3_../evil"}}
+        ])
+    }
+
+    #[test]
+    fn threads_attach_to_the_oldest_children_and_a_missing_one_is_per_item() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let answers = serde_json::json!({
+            POST_THREAD: [200, "[{\"kind\": \"Listing\"}, {\"kind\": \"Listing\"}]"],
+            COMMENT_THREAD: [200, "[{}, {}]"],
+        });
+        let out = attach_threads(py, &saved_children(), 4, &answers);
+        let field = |i: usize, key: &str| out[i].get(key).cloned();
+        assert_eq!(
+            field(0, "thread"),
+            None,
+            "newest child is not in the oldest 4"
+        );
+        assert_eq!(field(0, "thread_error"), None);
+        assert!(field(1, "thread").is_some());
+        assert!(field(2, "thread").is_some());
+        assert!(field(3, "thread_error")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("404"));
+        assert!(field(4, "thread_error")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("no post or comment id"));
+    }
+
+    #[test]
+    fn a_rate_limited_thread_fetch_fails_the_whole_run() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let answers = serde_json::json!({ POST_THREAD: [429, ""] });
+        let out = attach_threads(py, &saved_children(), 3, &answers);
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["kind"], "rate_limited");
+    }
+
+    #[test]
+    fn no_threads_are_fetched_when_none_are_asked_for() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let out = attach_threads(py, &saved_children(), 0, &serde_json::json!({}));
+        assert_eq!(out, saved_children());
     }
 
     fn listing_page(names: &[&str], after: Option<&str>) -> String {
@@ -1687,10 +1872,7 @@ print(json.dumps([len(children), complete]))
         acquire_using(
             "/bin/sh",
             &script,
-            "/some/dir",
-            true,
-            10,
-            0.0,
+            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
             Duration::from_secs(5),
         )
     }
@@ -1725,10 +1907,7 @@ print(json.dumps([len(children), complete]))
         let result = acquire_using(
             "/bin/sh",
             &script,
-            "/some/dir",
-            true,
-            10,
-            0.0,
+            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
             Duration::from_secs(5),
         );
         match result {
@@ -1751,10 +1930,7 @@ print(json.dumps([len(children), complete]))
         let result = acquire_using(
             "/bin/sh",
             &script,
-            "/some/dir",
-            true,
-            10,
-            0.0,
+            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
             Duration::from_secs(5),
         );
         match result {
@@ -1769,11 +1945,12 @@ print(json.dumps([len(children), complete]))
         let dir = temp_dir("acquire-args");
         // Echo the argv it was given back as the "account" field, so
         // the assertion proves session_dir/headless/max_pages/delay
-        // all reach the script positionally in that order.
+        // all reach the script positionally in that order, then the walk's
+        // stop_at list and thread count.
         let path = dir.join("echo_args.sh");
         std::fs::write(
             &path,
-            "#!/bin/sh\necho \"{\\\"ok\\\": true, \\\"account\\\": \\\"$1|$2|$3|$4\\\", \
+            "#!/bin/sh\necho \"{\\\"ok\\\": true, \\\"account\\\": \\\"$1|$2|$3|$4|$5|$6\\\", \
              \\\"children\\\": []}\"\n",
         )
         .unwrap();
@@ -1785,14 +1962,20 @@ print(json.dumps([len(children), complete]))
         let result = acquire_using(
             "/bin/sh",
             &path,
-            "/my/session/dir",
-            false,
-            42,
-            1.5,
+            &script_args(
+                "/my/session/dir",
+                false,
+                42,
+                1.5,
+                &Walk {
+                    stop_at: vec!["t3_a".to_string(), "t1_b".to_string()],
+                    threads: 7,
+                },
+            ),
             Duration::from_secs(5),
         )
         .unwrap();
-        assert_eq!(result.account, "/my/session/dir|false|42|1.5");
+        assert_eq!(result.account, "/my/session/dir|false|42|1.5|t3_a,t1_b|7");
     }
 
     #[test]

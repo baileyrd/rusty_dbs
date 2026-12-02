@@ -8,6 +8,47 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: Reddit saved items (Mill Board #1664)
+**2026-12-02**
+
+R1 of the Reddit/YouTube design (§3.1 of
+`docs/design/knowledge-pipeline-reddit-youtube.md`), on the source port
+from #1663.
+
+**Renderer.** `dbs_clip::reddit::render` is pure, like `clip`: a saved
+post becomes its text plus the top 10 top-level comments by score with
+their best 2 replies each; a saved comment becomes the post as context,
+its ancestor chain, the comment and its top 5 replies. Deleted, removed
+and AutoModerator comments are left out of the selections. Frontmatter
+keeps the clip's keys and adds `subreddit`, `reddit_kind`, `score`,
+`flair` and `link`.
+
+**Incremental walk.** `acquire.py` takes two optional arguments: a
+`stop_at` list of fullnames already ingested (the walk ends at the first
+one) and a thread count (the thread around each of the oldest N saves
+walked is fetched in the same browser session). A missing thread (404)
+is per item; a 429, 401/403 or 5xx fails the run. The backup connector
+passes neither and behaves as before.
+
+**Adapter.** `dbs_pipeline::reddit::RedditSaved` validates the JSON with
+the backup's own `record_from_child` and returns the saves just after
+the ledger's frontier, oldest first, so a run cut short only ever leaves
+newer saves behind for the next walk. The stop set is the 25 most
+recently settled thread keys, so unsaving one does not force a full walk.
+A link post's target is a second item (`t3_…-link`) fetched and clipped
+like a bookmark and deduped by URL against Raindrop; Reddit-hosted
+targets are not fetched. `by_ids` waits for R2 (the data export).
+
+**CLI.** `dbs-pipeline --source reddit --newest N --out RAW_ROOT` reads
+the session from `REDDIT_SESSION_DIR` (`--session-env`, `--headed`). The
+ledger stays `<out>/raindrop/ledger.jsonl` for every source, which is
+what dedupes across them.
+
+No new third-party dependency: `dbs-pipeline` now depends on the
+in-repo `dbs-connector-reddit`.
+
+---
+
 ## Knowledge pipeline: fall back on empty pages, record resolved URLs (Mill Board #1658, #1659)
 **2026-12-01**
 

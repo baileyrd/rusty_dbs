@@ -1,0 +1,220 @@
+{
+ "child": {
+  "kind": "t1",
+  "data": {
+   "name": "t1_saved1",
+   "id": "saved1",
+   "author": "alice",
+   "score": 57,
+   "body": "Tokio for servers, smol for small tools: **pick by ecosystem**.",
+   "created_utc": 1764500000,
+   "link_id": "t3_9qctx",
+   "parent_id": "t1_mid1",
+   "subreddit_name_prefixed": "r/rust",
+   "permalink": "/r/rust/comments/9qctx/t/saved1/",
+   "replies": ""
+  }
+ },
+ "thread": [
+  {
+   "kind": "Listing",
+   "data": {
+    "after": null,
+    "children": [
+     {
+      "kind": "t3",
+      "data": {
+       "name": "t3_9qctx",
+       "id": "9qctx",
+       "title": "Async runtimes compared",
+       "selftext": "Which runtime do you use and why?",
+       "author": "ferris",
+       "subreddit_name_prefixed": "r/rust",
+       "score": 88,
+       "num_comments": 42,
+       "link_flair_text": "",
+       "created_utc": 1764460800,
+       "permalink": "/r/rust/comments/9qctx/slug/",
+       "url": "https://www.reddit.com/r/rust/comments/9qctx/slug/",
+       "is_self": true,
+       "thumbnail": "self"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "kind": "Listing",
+   "data": {
+    "after": null,
+    "children": [
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_top1",
+       "id": "top1",
+       "author": "carol",
+       "score": 30,
+       "body": "We moved everything to tokio last year.",
+       "created_utc": 1764500000,
+       "link_id": "t3_9qctx",
+       "parent_id": "t3_9qctx",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/9qctx/t/top1/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_mid1",
+            "id": "mid1",
+            "author": "bob",
+            "score": 12,
+            "body": "What about embedded?",
+            "created_utc": 1764500000,
+            "link_id": "t3_9qctx",
+            "parent_id": "t1_top1",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/9qctx/t/mid1/",
+            "replies": {
+             "kind": "Listing",
+             "data": {
+              "after": null,
+              "children": [
+               {
+                "kind": "t1",
+                "data": {
+                 "name": "t1_saved1",
+                 "id": "saved1",
+                 "author": "alice",
+                 "score": 57,
+                 "body": "Tokio for servers, smol for small tools: **pick by ecosystem**.",
+                 "created_utc": 1764500000,
+                 "link_id": "t3_9qctx",
+                 "parent_id": "t1_mid1",
+                 "subreddit_name_prefixed": "r/rust",
+                 "permalink": "/r/rust/comments/9qctx/t/saved1/",
+                 "replies": {
+                  "kind": "Listing",
+                  "data": {
+                   "after": null,
+                   "children": [
+                    {
+                     "kind": "t1",
+                     "data": {
+                      "name": "t1_rep0",
+                      "id": "rep0",
+                      "author": "rep_author0",
+                      "score": 0,
+                      "body": "Reply number 0.",
+                      "created_utc": 1764500000,
+                      "link_id": "t3_9qctx",
+                      "parent_id": "t3_9qctx",
+                      "subreddit_name_prefixed": "r/rust",
+                      "permalink": "/r/rust/comments/9qctx/t/rep0/",
+                      "replies": ""
+                     }
+                    },
+                    {
+                     "kind": "t1",
+                     "data": {
+                      "name": "t1_rep1",
+                      "id": "rep1",
+                      "author": "rep_author1",
+                      "score": 1,
+                      "body": "Reply number 1.",
+                      "created_utc": 1764500000,
+                      "link_id": "t3_9qctx",
+                      "parent_id": "t3_9qctx",
+                      "subreddit_name_prefixed": "r/rust",
+                      "permalink": "/r/rust/comments/9qctx/t/rep1/",
+                      "replies": ""
+                     }
+                    },
+                    {
+                     "kind": "t1",
+                     "data": {
+                      "name": "t1_rep2",
+                      "id": "rep2",
+                      "author": "rep_author2",
+                      "score": 2,
+                      "body": "Reply number 2.",
+                      "created_utc": 1764500000,
+                      "link_id": "t3_9qctx",
+                      "parent_id": "t3_9qctx",
+                      "subreddit_name_prefixed": "r/rust",
+                      "permalink": "/r/rust/comments/9qctx/t/rep2/",
+                      "replies": ""
+                     }
+                    },
+                    {
+                     "kind": "t1",
+                     "data": {
+                      "name": "t1_rep3",
+                      "id": "rep3",
+                      "author": "rep_author3",
+                      "score": 3,
+                      "body": "Reply number 3.",
+                      "created_utc": 1764500000,
+                      "link_id": "t3_9qctx",
+                      "parent_id": "t3_9qctx",
+                      "subreddit_name_prefixed": "r/rust",
+                      "permalink": "/r/rust/comments/9qctx/t/rep3/",
+                      "replies": ""
+                     }
+                    },
+                    {
+                     "kind": "t1",
+                     "data": {
+                      "name": "t1_rep4",
+                      "id": "rep4",
+                      "author": "rep_author4",
+                      "score": 4,
+                      "body": "Reply number 4.",
+                      "created_utc": 1764500000,
+                      "link_id": "t3_9qctx",
+                      "parent_id": "t3_9qctx",
+                      "subreddit_name_prefixed": "r/rust",
+                      "permalink": "/r/rust/comments/9qctx/t/rep4/",
+                      "replies": ""
+                     }
+                    },
+                    {
+                     "kind": "t1",
+                     "data": {
+                      "name": "t1_rep5",
+                      "id": "rep5",
+                      "author": "rep_author5",
+                      "score": 5,
+                      "body": "Reply number 5.",
+                      "created_utc": 1764500000,
+                      "link_id": "t3_9qctx",
+                      "parent_id": "t3_9qctx",
+                      "subreddit_name_prefixed": "r/rust",
+                      "permalink": "/r/rust/comments/9qctx/t/rep5/",
+                      "replies": ""
+                     }
+                    }
+                   ]
+                  }
+                 }
+                }
+               }
+              ]
+             }
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

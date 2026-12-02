@@ -1,0 +1,271 @@
+//! The Reddit saved-items source (Mill Board #1664): thread fixtures for
+//! a saved post, a saved comment and a link post, rendered and compared
+//! with their expected notes, and the incremental daily walk run end to
+//! end over a fake acquisition stub.
+//!
+//! Each fixture is `{"child": <saved-listing child>, "thread": <the
+//! thread JSON acquire.py fetches>}`, hand-made in Reddit's shape. The
+//! expected notes are `<name>.md` beside them.
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use dbs_connector_reddit::{AcquireOutput, Walk};
+use dbs_core::{CancelToken, ConnectorError, ManagedHttpClient};
+use dbs_pipeline::fetch::NoCopies;
+use dbs_pipeline::ledger::Ledger;
+use dbs_pipeline::reddit::{self, parse_thread, RedditSaved};
+use dbs_pipeline::runner::{run, Batch};
+use dbs_pipeline::source::{Body, Item, Source};
+use mockito::Server;
+use serde_json::Value;
+use url::Url;
+
+const ARTICLE: &str = "<html><head><title>Ownership, deeply</title></head><body><article>\
+<p>Ownership is the rule that every value has exactly one owner, and the value is dropped when the owner goes away.</p>\
+<p>Borrowing lends access without moving the value, and the borrow checker proves no borrow outlives its owner.</p></article></body></html>";
+
+fn clipped() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 2).expect("date")
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/reddit/{name}"))
+}
+
+/// A saved child with its thread attached, as acquire.py returns it.
+fn fixture(name: &str) -> Value {
+    let text = fs::read_to_string(fixture_path(&format!("{name}.json"))).expect("fixture");
+    let raw: Value = serde_json::from_str(&text).expect("fixture json");
+    let mut child = raw["child"].clone();
+    child["thread"] = raw["thread"].clone();
+    child
+}
+
+fn expected(name: &str) -> String {
+    fs::read_to_string(fixture_path(&format!("{name}.md"))).expect("expected note")
+}
+
+fn render(name: &str) -> String {
+    let child = fixture(name);
+    let thread = parse_thread(&child, &child["thread"]).expect("valid thread");
+    dbs_clip::reddit::render(&thread, clipped()).markdown()
+}
+
+#[test]
+fn a_saved_post_renders_its_top_comments() {
+    let note = render("self_post");
+    assert_eq!(note, expected("self_post"));
+    assert!(!note.contains("[deleted]"));
+    assert!(!note.contains("AutoModerator"));
+}
+
+#[test]
+fn a_saved_comment_renders_its_ancestors_and_replies() {
+    assert_eq!(render("comment"), expected("comment"));
+}
+
+#[test]
+fn a_link_post_renders_the_thread_and_links_the_target() {
+    assert_eq!(render("link_post"), expected("link_post"));
+}
+
+/// A fake acquisition: records each walk asked for and answers with
+/// `children` (newest first), stopped at a known save.
+fn stub(
+    children: Vec<Value>,
+    walks: &RefCell<Vec<Walk>>,
+) -> impl FnMut(&Walk) -> Result<AcquireOutput, ConnectorError> + '_ {
+    move |walk| {
+        walks.borrow_mut().push(walk.clone());
+        Ok(AcquireOutput {
+            account: "me".to_string(),
+            children: children.clone(),
+            complete: false,
+            stopped: true,
+        })
+    }
+}
+
+fn keys(items: &[Item]) -> Vec<String> {
+    items.iter().map(|i| i.key.to_string()).collect()
+}
+
+#[test]
+fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
+    let mut broken = fixture("self_post");
+    broken["data"]["name"] = "t3_newest".into();
+    broken["thread_error"] = "HTTP 404".into();
+    let children = vec![
+        broken,
+        fixture("comment"),
+        fixture("link_post"),
+        fixture("self_post"),
+    ];
+    let walks = RefCell::new(Vec::new());
+    let known = vec!["t3_known".to_string()];
+    let mut source = RedditSaved::new(stub(children, &walks), known.clone(), clipped());
+
+    let listing = source.newest(3).expect("listing");
+
+    assert_eq!(
+        walks.borrow().as_slice(),
+        [Walk {
+            stop_at: known,
+            threads: 3
+        }]
+    );
+    assert_eq!(
+        keys(&listing.items),
+        [
+            "reddit/t3_1h2self",
+            "reddit/t3_5link",
+            "reddit/t3_5link-link",
+            "reddit/t1_saved1",
+        ]
+    );
+    assert!(matches!(listing.items[0].body, Body::Document(_)));
+    let link = listing.items[2].link().expect("the target is a link item");
+    assert_eq!(
+        link.url.as_str(),
+        "https://example.com/rust-ownership?utm_source=reddit"
+    );
+    assert!(listing.rejected.is_empty(), "the broken save was not taken");
+    assert_eq!(
+        listing.warnings,
+        ["1 newer saves are left for the next run"]
+    );
+
+    let listing = source.newest(10).expect("listing");
+    assert_eq!(listing.rejected.len(), 1);
+    assert_eq!(
+        listing.rejected[0].key,
+        Some("reddit/t3_newest".parse().expect("key"))
+    );
+    assert!(listing.rejected[0].reason.contains("HTTP 404"));
+}
+
+#[test]
+fn reddit_hosted_link_posts_yield_only_the_thread() {
+    let mut image = fixture("link_post");
+    let url = "https://i.redd.it/abc123.png";
+    image["data"]["url"] = url.into();
+    image["thread"][0]["data"]["children"][0]["data"]["url"] = url.into();
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(vec![image], &walks), vec![], clipped());
+    assert_eq!(
+        keys(&source.newest(5).expect("listing").items),
+        ["reddit/t3_5link"]
+    );
+}
+
+#[test]
+fn a_thread_for_another_post_is_rejected() {
+    let mut child = fixture("self_post");
+    child["data"]["name"] = "t3_other".into();
+    let thread = child["thread"].clone();
+    let err = parse_thread(&child, &thread).expect_err("mismatch");
+    assert!(err.contains("not t3_other"), "{err}");
+    let mut comment = fixture("comment");
+    comment["data"]["name"] = "t1_elsewhere".into();
+    let thread = comment["thread"].clone();
+    assert!(parse_thread(&comment, &thread).is_err());
+}
+
+#[test]
+fn by_ids_waits_for_the_backlog_import() {
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(vec![], &walks), vec![], clipped());
+    let listing = source.by_ids(&["t3_a".to_string()]).expect("listing");
+    assert!(listing.items.is_empty());
+    assert!(listing.rejected[0].reason.contains("R2"));
+    assert!(walks.borrow().is_empty(), "nothing is acquired");
+}
+
+fn pages() -> Result<ManagedHttpClient, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(ManagedHttpClient::with_sleep(client, |_| {}).max_attempts(2))
+}
+
+/// The daily walk end to end: one file per t3_/t1_ id under
+/// `raw/reddit/`, the link post's target clipped beside them, and the
+/// next walk asked to stop at what this one settled.
+#[test]
+fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_stops_there() {
+    let mut server = Server::new();
+    let _page = server
+        .mock("GET", "/rust-ownership")
+        .with_header("content-type", "text/html")
+        .with_body(ARTICLE)
+        .create();
+    let mut link_post = fixture("link_post");
+    let target = format!("{}/rust-ownership", server.url());
+    link_post["thread"][0]["data"]["children"][0]["data"]["url"] = target.clone().into();
+    let children = vec![fixture("comment"), link_post, fixture("self_post")];
+
+    let root = std::env::temp_dir().join(format!("dbs-pipeline-reddit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ledger_path = root.join("raindrop/ledger.jsonl");
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(children, &walks), vec![], clipped());
+    let listing = source.newest(10).expect("listing");
+
+    let (ledger, _) = Ledger::open(&ledger_path).expect("ledger");
+    let batch = Batch {
+        out_dir: root.clone(),
+        clipped: clipped(),
+        concurrency: 2,
+        wayback_base: Url::parse(&server.url()).expect("url"),
+    };
+    let summary = run(
+        listing.items,
+        &Mutex::new(ledger),
+        &NoCopies,
+        &pages,
+        &batch,
+        &CancelToken::new(),
+    )
+    .expect("run");
+    assert_eq!(summary.done, 4, "{summary:?}");
+
+    let mut files: Vec<String> = fs::read_dir(root.join("reddit"))
+        .expect("reddit folder")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "t1_saved1.md",
+            "t3_1h2self.md",
+            "t3_5link-link.md",
+            "t3_5link.md"
+        ]
+    );
+    let thread = fs::read_to_string(root.join("reddit/t3_1h2self.md")).expect("note");
+    assert_eq!(thread, expected("self_post"));
+    let target_note = fs::read_to_string(root.join("reddit/t3_5link-link.md")).expect("note");
+    assert!(target_note.contains("source_id: \"t3_5link-link\""));
+    assert!(target_note.contains("Ownership is the rule"));
+
+    let (ledger, _) = Ledger::read_only(&ledger_path).expect("ledger");
+    let mut next = reddit::stop_at(&ledger);
+    next.sort();
+    assert_eq!(
+        next,
+        ["t1_saved1", "t3_1h2self", "t3_5link"],
+        "never the -link page"
+    );
+    let lines = fs::read_to_string(&ledger_path).expect("ledger text");
+    assert!(lines
+        .lines()
+        .all(|l| serde_json::from_str::<Value>(l).expect("line")["status"] == "done"));
+    fs::remove_dir_all(&root).expect("cleanup");
+}

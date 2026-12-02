@@ -35,6 +35,11 @@
 //! * A body under [`THIN_WORD_FLOOR`] words is flagged [`Quality::Thin`].
 //! * A `published` date later than the bookmark (or the clip) is dropped:
 //!   it is a feed or "today" date, not when the page was published.
+//!
+//! # Other renderers
+//!
+//! Sources that already hold their content skip the HTML path and use a
+//! pure renderer of their own: [`reddit::render`] (Mill Board #1664).
 
 mod article;
 mod boilerplate;
@@ -44,6 +49,7 @@ mod key;
 mod markdown;
 mod metadata;
 mod patterns;
+pub mod reddit;
 mod score;
 
 use std::fmt;

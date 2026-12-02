@@ -127,7 +127,7 @@ fn merge_tags(bookmark: &[String], keywords: &[String]) -> Vec<String> {
 }
 
 /// `key: value`, or a bare `key:` (YAML null) when the value is empty.
-fn scalar(out: &mut String, key: &str, value: &str) {
+pub(crate) fn scalar(out: &mut String, key: &str, value: &str) {
     if value.is_empty() {
         let _ = writeln!(out, "{key}:");
         return;
@@ -135,7 +135,7 @@ fn scalar(out: &mut String, key: &str, value: &str) {
     let _ = writeln!(out, "{key}: {value}");
 }
 
-fn list(out: &mut String, key: &str, items: &[String]) {
+pub(crate) fn list(out: &mut String, key: &str, items: &[String]) {
     if items.is_empty() {
         let _ = writeln!(out, "{key}: []");
         return;
@@ -147,7 +147,7 @@ fn list(out: &mut String, key: &str, items: &[String]) {
 }
 
 /// A YAML double-quoted scalar; empty input stays empty (null).
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }

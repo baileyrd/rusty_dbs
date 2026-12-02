@@ -1,0 +1,74 @@
+{
+ "child": {
+  "kind": "t3",
+  "data": {
+   "name": "t3_5link",
+   "id": "5link",
+   "title": "A deep dive into Rust's ownership",
+   "selftext": "",
+   "author": "ferris",
+   "subreddit_name_prefixed": "r/rust",
+   "score": 310,
+   "num_comments": 42,
+   "link_flair_text": "",
+   "created_utc": 1764460800,
+   "permalink": "/r/rust/comments/5link/slug/",
+   "url": "https://example.com/rust-ownership?utm_source=reddit",
+   "is_self": false,
+   "thumbnail": "self"
+  }
+ },
+ "thread": [
+  {
+   "kind": "Listing",
+   "data": {
+    "after": null,
+    "children": [
+     {
+      "kind": "t3",
+      "data": {
+       "name": "t3_5link",
+       "id": "5link",
+       "title": "A deep dive into Rust's ownership",
+       "selftext": "",
+       "author": "ferris",
+       "subreddit_name_prefixed": "r/rust",
+       "score": 310,
+       "num_comments": 42,
+       "link_flair_text": "",
+       "created_utc": 1764460800,
+       "permalink": "/r/rust/comments/5link/slug/",
+       "url": "https://example.com/rust-ownership?utm_source=reddit",
+       "is_self": false,
+       "thumbnail": "self"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "kind": "Listing",
+   "data": {
+    "after": null,
+    "children": [
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_lc1",
+       "id": "lc1",
+       "author": "dana",
+       "score": 40,
+       "body": "Great read, especially the part on drop order.",
+       "created_utc": 1764500000,
+       "link_id": "t3_5link",
+       "parent_id": "t3_5link",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/5link/t/lc1/",
+       "replies": ""
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

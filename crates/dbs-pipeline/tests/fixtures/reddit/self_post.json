@@ -1,0 +1,952 @@
+{
+ "child": {
+  "kind": "t3",
+  "data": {
+   "name": "t3_1h2self",
+   "id": "1h2self",
+   "title": "Why does the borrow checker reject this?",
+   "selftext": "I have a `Vec<String>` and want to push while iterating.\n\n```rust\nfor s in &v { v.push(s.clone()); }\n```",
+   "author": "ferris",
+   "subreddit_name_prefixed": "r/rust",
+   "score": 1234,
+   "num_comments": 42,
+   "link_flair_text": "Discussion",
+   "created_utc": 1764460800,
+   "permalink": "/r/rust/comments/1h2self/slug/",
+   "url": "https://www.reddit.com/r/rust/comments/1h2self/slug/",
+   "is_self": true,
+   "thumbnail": "self"
+  }
+ },
+ "thread": [
+  {
+   "kind": "Listing",
+   "data": {
+    "after": null,
+    "children": [
+     {
+      "kind": "t3",
+      "data": {
+       "name": "t3_1h2self",
+       "id": "1h2self",
+       "title": "Why does the borrow checker reject this?",
+       "selftext": "I have a `Vec<String>` and want to push while iterating.\n\n```rust\nfor s in &v { v.push(s.clone()); }\n```",
+       "author": "ferris",
+       "subreddit_name_prefixed": "r/rust",
+       "score": 1234,
+       "num_comments": 42,
+       "link_flair_text": "Discussion",
+       "created_utc": 1764460800,
+       "permalink": "/r/rust/comments/1h2self/slug/",
+       "url": "https://www.reddit.com/r/rust/comments/1h2self/slug/",
+       "is_self": true,
+       "thumbnail": "self"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "kind": "Listing",
+   "data": {
+    "after": null,
+    "children": [
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c00",
+       "id": "c00",
+       "author": "user00",
+       "score": 100,
+       "body": "Comment 0: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c00/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r0x0",
+            "id": "r0x0",
+            "author": "replier00",
+            "score": 0,
+            "body": "Reply 0 to comment 0.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r0x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r0x1",
+            "id": "r0x1",
+            "author": "replier01",
+            "score": 3,
+            "body": "Reply 1 to comment 0.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r0x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r0x2",
+            "id": "r0x2",
+            "author": "replier02",
+            "score": 6,
+            "body": "Reply 2 to comment 0.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r0x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c01",
+       "id": "c01",
+       "author": "user01",
+       "score": 95,
+       "body": "Comment 1: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c01/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r1x0",
+            "id": "r1x0",
+            "author": "replier10",
+            "score": 0,
+            "body": "Reply 0 to comment 1.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r1x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r1x1",
+            "id": "r1x1",
+            "author": "replier11",
+            "score": 3,
+            "body": "Reply 1 to comment 1.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r1x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r1x2",
+            "id": "r1x2",
+            "author": "replier12",
+            "score": 6,
+            "body": "Reply 2 to comment 1.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r1x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c02",
+       "id": "c02",
+       "author": "user02",
+       "score": 90,
+       "body": "Comment 2: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c02/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r2x0",
+            "id": "r2x0",
+            "author": "replier20",
+            "score": 0,
+            "body": "Reply 0 to comment 2.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r2x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r2x1",
+            "id": "r2x1",
+            "author": "replier21",
+            "score": 3,
+            "body": "Reply 1 to comment 2.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r2x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r2x2",
+            "id": "r2x2",
+            "author": "replier22",
+            "score": 6,
+            "body": "Reply 2 to comment 2.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r2x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c03",
+       "id": "c03",
+       "author": "user03",
+       "score": 85,
+       "body": "Comment 3: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c03/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r3x0",
+            "id": "r3x0",
+            "author": "replier30",
+            "score": 0,
+            "body": "Reply 0 to comment 3.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r3x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r3x1",
+            "id": "r3x1",
+            "author": "replier31",
+            "score": 3,
+            "body": "Reply 1 to comment 3.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r3x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r3x2",
+            "id": "r3x2",
+            "author": "replier32",
+            "score": 6,
+            "body": "Reply 2 to comment 3.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r3x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c04",
+       "id": "c04",
+       "author": "user04",
+       "score": 80,
+       "body": "Comment 4: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c04/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r4x0",
+            "id": "r4x0",
+            "author": "replier40",
+            "score": 0,
+            "body": "Reply 0 to comment 4.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r4x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r4x1",
+            "id": "r4x1",
+            "author": "replier41",
+            "score": 3,
+            "body": "Reply 1 to comment 4.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r4x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r4x2",
+            "id": "r4x2",
+            "author": "replier42",
+            "score": 6,
+            "body": "Reply 2 to comment 4.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r4x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c05",
+       "id": "c05",
+       "author": "user05",
+       "score": 75,
+       "body": "Comment 5: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c05/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r5x0",
+            "id": "r5x0",
+            "author": "replier50",
+            "score": 0,
+            "body": "Reply 0 to comment 5.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r5x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r5x1",
+            "id": "r5x1",
+            "author": "replier51",
+            "score": 3,
+            "body": "Reply 1 to comment 5.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r5x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r5x2",
+            "id": "r5x2",
+            "author": "replier52",
+            "score": 6,
+            "body": "Reply 2 to comment 5.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r5x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c06",
+       "id": "c06",
+       "author": "user06",
+       "score": 70,
+       "body": "Comment 6: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c06/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r6x0",
+            "id": "r6x0",
+            "author": "replier60",
+            "score": 0,
+            "body": "Reply 0 to comment 6.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r6x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r6x1",
+            "id": "r6x1",
+            "author": "replier61",
+            "score": 3,
+            "body": "Reply 1 to comment 6.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r6x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r6x2",
+            "id": "r6x2",
+            "author": "replier62",
+            "score": 6,
+            "body": "Reply 2 to comment 6.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r6x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c07",
+       "id": "c07",
+       "author": "user07",
+       "score": 65,
+       "body": "Comment 7: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c07/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r7x0",
+            "id": "r7x0",
+            "author": "replier70",
+            "score": 0,
+            "body": "Reply 0 to comment 7.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r7x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r7x1",
+            "id": "r7x1",
+            "author": "replier71",
+            "score": 3,
+            "body": "Reply 1 to comment 7.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r7x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r7x2",
+            "id": "r7x2",
+            "author": "replier72",
+            "score": 6,
+            "body": "Reply 2 to comment 7.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r7x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c08",
+       "id": "c08",
+       "author": "user08",
+       "score": 60,
+       "body": "Comment 8: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c08/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r8x0",
+            "id": "r8x0",
+            "author": "replier80",
+            "score": 0,
+            "body": "Reply 0 to comment 8.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r8x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r8x1",
+            "id": "r8x1",
+            "author": "replier81",
+            "score": 3,
+            "body": "Reply 1 to comment 8.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r8x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r8x2",
+            "id": "r8x2",
+            "author": "replier82",
+            "score": 6,
+            "body": "Reply 2 to comment 8.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r8x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c09",
+       "id": "c09",
+       "author": "user09",
+       "score": 55,
+       "body": "Comment 9: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c09/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r9x0",
+            "id": "r9x0",
+            "author": "replier90",
+            "score": 0,
+            "body": "Reply 0 to comment 9.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r9x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r9x1",
+            "id": "r9x1",
+            "author": "replier91",
+            "score": 3,
+            "body": "Reply 1 to comment 9.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r9x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r9x2",
+            "id": "r9x2",
+            "author": "replier92",
+            "score": 6,
+            "body": "Reply 2 to comment 9.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r9x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c10",
+       "id": "c10",
+       "author": "user10",
+       "score": 50,
+       "body": "Comment 10: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c10/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r10x0",
+            "id": "r10x0",
+            "author": "replier100",
+            "score": 0,
+            "body": "Reply 0 to comment 10.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r10x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r10x1",
+            "id": "r10x1",
+            "author": "replier101",
+            "score": 3,
+            "body": "Reply 1 to comment 10.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r10x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r10x2",
+            "id": "r10x2",
+            "author": "replier102",
+            "score": 6,
+            "body": "Reply 2 to comment 10.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r10x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_c11",
+       "id": "c11",
+       "author": "user11",
+       "score": 500,
+       "body": "Comment 11: iterate over indices or collect first.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/c11/",
+       "replies": {
+        "kind": "Listing",
+        "data": {
+         "after": null,
+         "children": [
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r11x0",
+            "id": "r11x0",
+            "author": "replier110",
+            "score": 0,
+            "body": "Reply 0 to comment 11.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r11x0/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r11x1",
+            "id": "r11x1",
+            "author": "replier111",
+            "score": 3,
+            "body": "Reply 1 to comment 11.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r11x1/",
+            "replies": ""
+           }
+          },
+          {
+           "kind": "t1",
+           "data": {
+            "name": "t1_r11x2",
+            "id": "r11x2",
+            "author": "replier112",
+            "score": 6,
+            "body": "Reply 2 to comment 11.",
+            "created_utc": 1764500000,
+            "link_id": "t3_1h2self",
+            "parent_id": "t3_1h2self",
+            "subreddit_name_prefixed": "r/rust",
+            "permalink": "/r/rust/comments/1h2self/t/r11x2/",
+            "replies": ""
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_del",
+       "id": "del",
+       "author": "[deleted]",
+       "score": 999,
+       "body": "[deleted]",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/del/",
+       "replies": ""
+      }
+     },
+     {
+      "kind": "t1",
+      "data": {
+       "name": "t1_bot",
+       "id": "bot",
+       "author": "AutoModerator",
+       "score": 1000,
+       "body": "Please read the rules.",
+       "created_utc": 1764500000,
+       "link_id": "t3_1h2self",
+       "parent_id": "t3_1h2self",
+       "subreddit_name_prefixed": "r/rust",
+       "permalink": "/r/rust/comments/1h2self/t/bot/",
+       "replies": ""
+      }
+     },
+     {
+      "kind": "more",
+      "data": {
+       "count": 30,
+       "children": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    ]
+   }
+  }
+ ]
+}
