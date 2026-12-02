@@ -80,8 +80,12 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Opens (creating if needed) the ledger for appending.
+    /// Opens (creating it and its folder if needed) the ledger for
+    /// appending.
     pub fn open(path: &Path) -> io::Result<(Self, LoadReport)> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -359,5 +363,16 @@ mod tests {
             let line = format!(r#"{{"key":{bad},"status":"done","at":"2026-11-24T08:00:00Z"}}"#);
             assert!(serde_json::from_str::<Entry>(&line).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn open_creates_the_ledger_folder() {
+        let root = std::env::temp_dir().join(format!("dbs-pipeline-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("raindrop/ledger.jsonl");
+        let (_, report) = Ledger::open(&path).expect("open in a missing folder");
+        assert_eq!(report, LoadReport::default());
+        assert!(path.exists());
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }
