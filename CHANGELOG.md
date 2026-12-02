@@ -86,6 +86,10 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Reddit backup no longer soft-deletes old saves** (Mill Board #1662):
+  a saved walk withholds its reconcile marker unless it reached the end of
+  the listing (not stopped by `max_pages`) and returned fewer than 990
+  items, since Reddit's ~1,000-item listing cap may have hidden older saves.
 - **Clip quality from batch 1** (`dbs-clip`, #1660): in-article
   boilerplate (home link, job banner, "preferred source" line, author
   box) is dropped; highlights are capped with the cut marked `[…]`;
