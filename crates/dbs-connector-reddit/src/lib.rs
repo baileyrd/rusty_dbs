@@ -848,10 +848,33 @@ enum Stage {
 /// shrinks again, which is the safe direction for a backup.
 const LISTING_CAP_GUARD: usize = 990;
 
+/// A listing child's fullname (`t3_…` / `t1_…`), trimmed: the same key
+/// [`to_item`] uses as the item's external id. `None` when it has none.
+fn child_fullname(child: &Value) -> Option<&str> {
+    child
+        .get("data")
+        .and_then(|d| d.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Why a walk may have missed saves, or `None` when it provably saw the
-/// whole feed: it reached the listing's end and stayed under the cap.
+/// whole feed: it reached the listing's end, stayed under the cap, and
+/// every child it returned has a fullname to keep alive.
 fn partial_walk_reason(acquired: &AcquireOutput) -> Option<String> {
     let walked = acquired.children.len();
+    let unkeyed = acquired
+        .children
+        .iter()
+        .filter(|c| child_fullname(c).is_none())
+        .count();
+    if unkeyed > 0 {
+        return Some(format!(
+            "{unkeyed} of the {walked} saved children had no fullname, so the walk cannot \
+             say which saves it saw"
+        ));
+    }
     if !acquired.complete {
         return Some(format!(
             "the saved walk stopped after {walked} items without reaching the end of the \
@@ -961,16 +984,20 @@ impl RedditConnector {
             return false;
         };
         state.next += 1;
+        // Record every observed fullname before conversion, so the sweep
+        // never deletes a save that is still listed but was skipped here
+        // (an unmapped kind, a failed conversion, or out of
+        // `include_types` scope). A child with no fullname withholds the
+        // marker instead (see `partial_walk_reason`).
+        if let Some(fullname) = child_fullname(child) {
+            state.live_ids.insert(fullname.to_string());
+        }
         let Some(raw) = record_from_child(child, &state.extracted_at) else {
             return true;
         };
         let Some(item) = to_item(&self.config, ctx.http.as_ref(), ctx.store_media, &raw) else {
             return true;
         };
-        // Still record the id so the reconcile sweep never deletes
-        // an item that exists upstream but is merely out of
-        // current `include_types` scope.
-        state.live_ids.insert(item.external_id().to_string());
         if !self.config.include_types.is_empty()
             && !self.config.include_types.contains(&item.item_kind)
         {
@@ -1192,7 +1219,6 @@ mod tests {
             post_child("t3_a", "A", "/r/rust/a/", "https://example.com/a", ""),
             comment_child("t1_c", "filtered out"),
             post_child("t3_b", "B", "/r/rust/b/", "https://example.com/b", ""),
-            serde_json::json!({"kind": "t3", "data": {}}), // no fullname: skipped
             post_child("t3_d", "D", "/r/rust/d/", "https://example.com/d", ""),
         ];
         let evs: Vec<FetchEvent> = connector
@@ -1273,6 +1299,60 @@ mod tests {
     #[test]
     fn a_walk_past_the_listing_cap_withholds_the_marker() {
         assert!(!walk_emits_marker(1_000));
+    }
+
+    /// The ids in the run's reconcile marker, sorted, or `None` if it
+    /// emitted none; with the external ids of the items it emitted.
+    fn run_walk(children: Vec<Value>, complete: bool) -> (Vec<String>, Option<Vec<String>>) {
+        let connector = RedditConnector::new(RedditConfig::default());
+        let ctx = ctx_with(no_sleep_client(), None, false);
+        let evs: Vec<FetchEvent> = connector
+            .fetch_with_acquire(&ctx, String::new(), fake_walk(children, complete))
+            .map(|r| r.unwrap())
+            .collect();
+        let items = evs
+            .iter()
+            .filter_map(|e| match e {
+                FetchEvent::Item(i) => Some(i.external_id().to_string()),
+                _ => None,
+            })
+            .collect();
+        let marker = evs.iter().find_map(|e| match e {
+            FetchEvent::ReconcileMarker(m) => {
+                let mut ids: Vec<String> = m.live_ids.iter().cloned().collect();
+                ids.sort();
+                Some(ids)
+            }
+            _ => None,
+        });
+        (items, marker)
+    }
+
+    #[test]
+    fn a_complete_walk_keeps_an_observed_but_unconverted_child_alive() {
+        let children = vec![
+            post_child("t3_a", "A", "/r/rust/a/", "", ""),
+            // A listed save this connector does not map: never converted
+            // to an item, but its row must survive the sweep.
+            serde_json::json!({"kind": "t2", "data": {"name": "t3_q"}}),
+        ];
+        let (items, marker) = run_walk(children, true);
+        assert_eq!(items, vec!["t3_a"]);
+        assert_eq!(marker, Some(vec!["t3_a".to_string(), "t3_q".to_string()]));
+    }
+
+    #[test]
+    fn a_complete_walk_with_a_child_lacking_a_fullname_withholds_the_marker() {
+        for unkeyed in [
+            serde_json::json!({"kind": "t3", "data": {}}),
+            serde_json::json!({"kind": "t3", "data": {"name": "  "}}),
+            serde_json::json!({"kind": "t3"}),
+        ] {
+            let children = vec![post_child("t3_a", "A", "/r/rust/a/", "", ""), unkeyed];
+            let (items, marker) = run_walk(children, true);
+            assert_eq!(items, vec!["t3_a"], "valid items are still backed up");
+            assert_eq!(marker, None);
+        }
     }
 
     #[test]
