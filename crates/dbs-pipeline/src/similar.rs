@@ -1,0 +1,334 @@
+//! Near-copy detection (Mill Board #1661, decision D204): a page that
+//! copies another page under a different URL, with boilerplate around it,
+//! settles as a duplicate of the first, like an identical body does.
+//!
+//! The measure is MinHash over word 5-shingles: each body becomes a
+//! [`Sketch`] of the [`HASHES`] smallest shingle hashes under as many
+//! seeds, and the share of equal slots estimates the bodies' shingle
+//! Jaccard. On real pages a copy (hermes-ai.net reprinting alphasignal.ai)
+//! scored 0.58, and every other pair, retellings of the same news included,
+//! 0.07 or less, so [`THRESHOLD`] sits between with room both ways.
+//! Retellings are out of scope here: word overlap cannot tell them from
+//! unrelated pages.
+//!
+//! Nothing is persisted: [`SketchIndex::load`] sketches the notes already
+//! written, so the ledger format is unchanged.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// Slots in a sketch. The estimate's standard error at J = 0.58 is about
+/// 0.06, so a copy at that level clears [`THRESHOLD`] by about 3 sigma.
+pub const HASHES: usize = 64;
+/// Words per shingle.
+pub const SHINGLE: usize = 5;
+/// Estimated Jaccard at or above which two bodies are copies.
+pub const THRESHOLD: f64 = 0.4;
+/// Bodies shorter than this many words get no sketch, so thin landing
+/// copy cannot collide with other thin copy.
+pub const MIN_WORDS: usize = 50;
+
+/// The MinHash sketch of one body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sketch([u64; HASHES]);
+
+impl Sketch {
+    /// Sketches `body` (markdown without frontmatter), or `None` when it
+    /// has fewer than [`MIN_WORDS`] words.
+    pub fn of(body: &str) -> Option<Self> {
+        let words = words(body);
+        if words.len() < MIN_WORDS {
+            return None;
+        }
+        let shingles: HashSet<u64> = words.windows(SHINGLE).map(fnv1a).collect();
+        let mut mins = [u64::MAX; HASHES];
+        for shingle in shingles {
+            for (slot, min) in mins.iter_mut().enumerate() {
+                *min = (*min).min(mix(shingle, slot as u64));
+            }
+        }
+        Some(Sketch(mins))
+    }
+
+    /// The estimated Jaccard similarity of the two bodies' shingle sets.
+    pub fn similarity(&self, other: &Sketch) -> f64 {
+        let equal = self.0.iter().zip(&other.0).filter(|(a, b)| a == b).count();
+        equal as f64 / HASHES as f64
+    }
+}
+
+/// The sketches of the notes written so far, by bookmark id.
+#[derive(Debug, Default)]
+pub struct SketchIndex {
+    entries: Vec<(u64, Sketch)>,
+}
+
+/// The closest earlier note at or above [`THRESHOLD`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearCopy {
+    pub id: u64,
+    pub similarity: f64,
+}
+
+impl SketchIndex {
+    /// Sketches every `<id>.md` note in `dir`. Files with other names are
+    /// ignored; a missing directory is an empty index.
+    ///
+    /// # Errors
+    /// A directory or note that cannot be read.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let mut index = SketchIndex::default();
+        let listing = match fs::read_dir(dir) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(index),
+            Err(e) => return Err(e),
+        };
+        for item in listing {
+            let path = item?.path();
+            let Some(id) = note_id(&path) else {
+                continue;
+            };
+            let markdown = fs::read_to_string(&path)?;
+            if let Some(sketch) = Sketch::of(note_body(&markdown)) {
+                index.insert(id, sketch);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Adds a written note's sketch.
+    pub fn insert(&mut self, id: u64, sketch: Sketch) {
+        self.entries.push((id, sketch));
+    }
+
+    /// The most similar other note at or above [`THRESHOLD`]; on a tie,
+    /// the lowest id, so the answer does not depend on load order.
+    pub fn near_copy(&self, id: u64, sketch: &Sketch) -> Option<NearCopy> {
+        self.entries
+            .iter()
+            .filter(|(other, _)| *other != id)
+            .map(|(other, s)| NearCopy {
+                id: *other,
+                similarity: sketch.similarity(s),
+            })
+            .filter(|m| m.similarity >= THRESHOLD)
+            .max_by(|a, b| a.similarity.total_cmp(&b.similarity).then(b.id.cmp(&a.id)))
+    }
+}
+
+/// `<digits>.md` names a note; anything else (a `.md.tmp`) does not.
+fn note_id(path: &Path) -> Option<u64> {
+    if path.extension()? != "md" {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
+/// The note's body: what follows the closing `---` of its frontmatter, or
+/// the whole text when it has none.
+pub fn note_body(markdown: &str) -> &str {
+    let Some(rest) = markdown.strip_prefix("---\n") else {
+        return markdown;
+    };
+    match rest.find("\n---\n") {
+        Some(end) => &rest[end + 5..],
+        None => markdown,
+    }
+}
+
+/// Lowercased alphanumeric words of at least two characters, with link
+/// targets, code spans and bare URLs left out: they differ between a page
+/// and its copy (tracking parameters) or carry no prose.
+fn words(body: &str) -> Vec<String> {
+    let prose = strip_code_and_targets(body);
+    prose
+        .split_whitespace()
+        .filter(|token| !token.contains("://"))
+        .flat_map(|token| token.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.chars().count() > 1)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Drops text between backticks and markdown link targets `](...)`.
+fn strip_code_and_targets(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut in_code = false;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            in_code = !in_code;
+            out.push(' ');
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        if c == ']' && chars.peek() == Some(&'(') {
+            for t in chars.by_ref() {
+                if t == ')' {
+                    break;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// FNV-1a 64 over the words, separated so `["ab","c"]` and `["a","bc"]`
+/// differ. Hand-written because `DefaultHasher` may change between Rust
+/// releases, and sketches must compare across runs.
+fn fnv1a(words: &[String]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for word in words {
+        for byte in word.bytes().chain(std::iter::once(b' ')) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
+/// The shingle's hash under seed `slot`: splitmix64's finaliser, one
+/// independent-looking permutation per slot.
+fn mix(hash: u64, slot: u64) -> u64 {
+    let mut z = hash ^ slot.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` distinct words of prose, deterministic, starting at `from`.
+    fn prose(from: usize, n: usize) -> String {
+        (from..from + n)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn identical_bodies_are_fully_similar() {
+        let a = Sketch::of(&prose(0, 300)).unwrap();
+        assert_eq!(a.similarity(&a.clone()), 1.0);
+    }
+
+    #[test]
+    fn a_copy_wrapped_in_boilerplate_is_a_near_copy() {
+        let article = prose(0, 250);
+        let copy = format!(
+            "Contents\n\n## Takeaways\n\n{}\n\n{article}\n\nReporting is indexed from elsewhere. {}",
+            prose(5000, 60),
+            prose(6000, 60)
+        );
+        let s = Sketch::of(&article)
+            .unwrap()
+            .similarity(&Sketch::of(&copy).unwrap());
+        assert!(s >= THRESHOLD, "copy scored {s}");
+    }
+
+    #[test]
+    fn different_bodies_with_shared_vocabulary_are_not() {
+        // Same words, different order: no 5-word run in common.
+        let a = prose(0, 200);
+        let b: Vec<String> = (0..200).rev().map(|i| format!("word{i}")).collect();
+        let s = Sketch::of(&a)
+            .unwrap()
+            .similarity(&Sketch::of(&b.join(" ")).unwrap());
+        assert!(s < 0.1, "reordered text scored {s}");
+    }
+
+    #[test]
+    fn short_bodies_get_no_sketch() {
+        assert_eq!(Sketch::of(&prose(0, MIN_WORDS - 1)), None);
+        assert!(Sketch::of(&prose(0, MIN_WORDS)).is_some());
+    }
+
+    #[test]
+    fn link_targets_code_and_urls_are_ignored() {
+        let base = prose(0, 120);
+        let tracked = base.replacen(
+            "word10",
+            "[word10](https://e.com/a?utm_source=x) `let x = 1;` https://t.co/abc",
+            1,
+        );
+        assert_eq!(Sketch::of(&base), Sketch::of(&tracked));
+    }
+
+    #[test]
+    fn sketches_are_stable_across_runs() {
+        // Pinned: a change to tokenising or hashing breaks comparison with
+        // notes sketched by an older build, so it must be deliberate.
+        let s = Sketch::of(&prose(0, 60)).unwrap();
+        assert_eq!(fnv1a(&["ab".into(), "c".into()]), 0x9719_c72e_b5b5_ddc5);
+        assert_ne!(
+            fnv1a(&["ab".into(), "c".into()]),
+            fnv1a(&["a".into(), "bc".into()])
+        );
+        assert_eq!(
+            (s.0[0], s.0[63]),
+            (0x05f2_4e24_f1c4_59d3, 0x02cd_f309_af11_d7f4)
+        );
+    }
+
+    #[test]
+    fn note_body_skips_frontmatter() {
+        assert_eq!(note_body("---\ntitle: x\n---\nbody\n"), "body\n");
+        assert_eq!(note_body("no frontmatter"), "no frontmatter");
+        assert_eq!(note_body("---\nunclosed"), "---\nunclosed");
+    }
+
+    #[test]
+    fn index_finds_the_closest_other_note_and_breaks_ties_by_id() {
+        let article = Sketch::of(&prose(0, 200)).unwrap();
+        let mut index = SketchIndex::default();
+        index.insert(9, article.clone());
+        index.insert(3, article.clone());
+        index.insert(5, Sketch::of(&prose(1000, 200)).unwrap());
+        let hit = index.near_copy(7, &article).unwrap();
+        assert_eq!((hit.id, hit.similarity), (3, 1.0));
+        assert_eq!(
+            index.near_copy(3, &Sketch::of(&prose(2000, 200)).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn index_never_matches_an_id_to_itself() {
+        let article = Sketch::of(&prose(0, 200)).unwrap();
+        let mut index = SketchIndex::default();
+        index.insert(4, article.clone());
+        assert_eq!(index.near_copy(4, &article), None);
+    }
+
+    #[test]
+    fn load_reads_notes_and_ignores_other_files() {
+        let dir = std::env::temp_dir().join(format!("similar-load-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("11.md"),
+            format!("---\nt: a\n---\n{}", prose(0, 200)),
+        )
+        .unwrap();
+        fs::write(dir.join("12.md.tmp"), prose(0, 200)).unwrap();
+        fs::write(dir.join("notes.md"), prose(0, 200)).unwrap();
+        let index = SketchIndex::load(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let hit = index
+            .near_copy(99, &Sketch::of(&prose(0, 200)).unwrap())
+            .unwrap();
+        assert_eq!(hit.id, 11);
+        assert_eq!(index.entries.len(), 1);
+        assert!(SketchIndex::load(&dir).unwrap().entries.is_empty());
+    }
+}

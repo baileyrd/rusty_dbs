@@ -19,6 +19,7 @@ use url::Url;
 
 use crate::fetch::{Content, CopyStore, Fetched, Fetcher};
 use crate::ledger::{Entry, Ledger, Status};
+use crate::similar::{Sketch, SketchIndex};
 use crate::source::Bookmark;
 
 /// Settings for one batch.
@@ -68,12 +69,21 @@ where
     C: CopyStore + Sync + ?Sized,
 {
     fs::create_dir_all(&batch.out_dir)?;
+    let sketches = Mutex::new(SketchIndex::load(&batch.out_dir)?);
     let queue = Mutex::new(VecDeque::from(bookmarks));
     let summary = Mutex::new(Summary::default());
     let workers = batch.concurrency.max(1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| worker(&queue, ledger, copies, pages, batch, cancel, &summary)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let shared = Shared {
+                        ledger,
+                        sketches: &sketches,
+                    };
+                    worker(&queue, shared, copies, pages, batch, cancel, &summary)
+                })
+            })
             .collect();
         handles
             .into_iter()
@@ -88,9 +98,17 @@ where
     Ok(summary)
 }
 
+/// What every worker settles against. Lock order: ledger, then sketches.
+#[derive(Clone, Copy)]
+struct Shared<'a> {
+    ledger: &'a Mutex<Ledger>,
+    /// Sketches of the notes written so far (#1661).
+    sketches: &'a Mutex<SketchIndex>,
+}
+
 fn worker<C: CopyStore + Sync + ?Sized>(
     queue: &Mutex<VecDeque<Bookmark>>,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     copies: &C,
     pages: &(dyn Fn() -> Result<ManagedHttpClient, String> + Sync),
     batch: &Batch,
@@ -106,7 +124,7 @@ fn worker<C: CopyStore + Sync + ?Sized>(
         let Some(bookmark) = lock(queue)?.pop_front() else {
             return Ok(());
         };
-        let outcome = process(&bookmark, &mut fetcher, ledger, batch)?;
+        let outcome = process(&bookmark, &mut fetcher, shared, batch)?;
         count(&mut *lock(summary)?, outcome);
     }
 }
@@ -123,9 +141,10 @@ fn count(summary: &mut Summary, outcome: Outcome) {
 fn process<C: CopyStore + ?Sized>(
     bookmark: &Bookmark,
     fetcher: &mut Fetcher<'_, C>,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
+    let ledger = shared.ledger;
     {
         let mut ledger = lock(ledger)?;
         if ledger.is_settled(bookmark.id) {
@@ -138,7 +157,7 @@ fn process<C: CopyStore + ?Sized>(
     }
     let entry = match fetcher.fetch(bookmark) {
         Err(failure) => entry(bookmark, Status::Failed).reason(failure.to_string()),
-        Ok(fetched) => return settle_fetched(bookmark, fetched, ledger, batch),
+        Ok(fetched) => return settle_fetched(bookmark, fetched, shared, batch),
     };
     record(&mut *lock(ledger)?, entry)
 }
@@ -146,9 +165,10 @@ fn process<C: CopyStore + ?Sized>(
 fn settle_fetched(
     bookmark: &Bookmark,
     fetched: Fetched,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
+    let ledger = shared.ledger;
     let base = entry(bookmark, Status::Skipped).path(fetched.path);
     let html = match fetched.content {
         Content::Pdf => return record(&mut *lock(ledger)?, base.reason("pdf".to_string())),
@@ -174,7 +194,20 @@ fn settle_fetched(
             .hash(clipped.content_hash);
         return record(&mut ledger, entry);
     }
+    let sketch = Sketch::of(&clipped.body);
+    let mut sketches = lock(shared.sketches)?;
+    if let Some(copy) = sketch
+        .as_ref()
+        .and_then(|s| sketches.near_copy(bookmark.id, s))
+    {
+        let why = format!("similar content (J={:.2})", copy.similarity);
+        let entry = base.duplicate(copy.id, &why).hash(clipped.content_hash);
+        return record(&mut ledger, entry);
+    }
     write_note(&batch.out_dir, bookmark.id, &clipped.markdown())?;
+    if let Some(sketch) = sketch {
+        sketches.insert(bookmark.id, sketch);
+    }
     let done = Entry {
         status: Status::Done,
         ..base
