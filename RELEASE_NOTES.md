@@ -26,8 +26,8 @@ keeps the clip's keys and adds `subreddit`, `reddit_kind`, `score`,
 **Incremental walk.** `acquire.py` takes two optional arguments: a
 `stop_at` list of fullnames already ingested (the walk ends at the first
 one) and a thread count (the thread around each of the oldest N saves
-walked is fetched in the same browser session). A missing thread (404)
-is per item; a 429, 401/403 or 5xx fails the run. The backup connector
+walked is fetched in the same browser session). A thread Reddit will not serve (404, 403)
+is per item; a 401, 429 or 5xx fails the run. The backup connector
 passes neither and behaves as before.
 
 **Adapter.** `dbs_pipeline::reddit::RedditSaved` validates the JSON with
@@ -35,6 +35,12 @@ the backup's own `record_from_child` and returns the saves just after
 the ledger's frontier, oldest first, so a run cut short only ever leaves
 newer saves behind for the next walk. The stop set is the 25 most
 recently settled thread keys, so unsaving one does not force a full walk.
+A walk that reached neither a known save nor the feed's end is refused
+whole. A save whose thread may come back (malformed answer) holds the
+frontier for the next run; one Reddit will not serve (404, or 403 for a
+private subreddit) is rejected and passed over. A link post's target that
+fails to fetch is recorded failed but is not retried once the frontier
+has passed it; its thread note is kept.
 A link post's target is a second item (`t3_…-link`) fetched and clipped
 like a bookmark and deduped by URL against Raindrop; Reddit-hosted
 targets are not fetched. `by_ids` waits for R2 (the data export).

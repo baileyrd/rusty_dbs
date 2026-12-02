@@ -80,13 +80,24 @@ fn stub(
     children: Vec<Value>,
     walks: &RefCell<Vec<Walk>>,
 ) -> impl FnMut(&Walk) -> Result<AcquireOutput, ConnectorError> + '_ {
+    walk_ending(children, walks, false, true)
+}
+
+/// A fake acquisition whose walk reached the feed's end (`complete`) or
+/// a known save (`stopped`), or neither.
+fn walk_ending(
+    children: Vec<Value>,
+    walks: &RefCell<Vec<Walk>>,
+    complete: bool,
+    stopped: bool,
+) -> impl FnMut(&Walk) -> Result<AcquireOutput, ConnectorError> + '_ {
     move |walk| {
         walks.borrow_mut().push(walk.clone());
         Ok(AcquireOutput {
             account: "me".to_string(),
             children: children.clone(),
-            complete: false,
-            stopped: true,
+            complete,
+            stopped,
         })
     }
 }
@@ -100,6 +111,7 @@ fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
     let mut broken = fixture("self_post");
     broken["data"]["name"] = "t3_newest".into();
     broken["thread_error"] = "HTTP 404".into();
+    broken["thread_gone"] = true.into();
     let children = vec![
         broken,
         fixture("comment"),
@@ -147,6 +159,56 @@ fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
         Some("reddit/t3_newest".parse().expect("key"))
     );
     assert!(listing.rejected[0].reason.contains("HTTP 404"));
+}
+
+#[test]
+fn a_walk_that_reached_neither_a_known_save_nor_the_end_is_refused() {
+    let walks = RefCell::new(Vec::new());
+    let children = vec![fixture("comment"), fixture("self_post")];
+    let known = vec!["t3_known".to_string()];
+    let mut source = RedditSaved::new(
+        walk_ending(children, &walks, false, false),
+        known,
+        clipped(),
+    );
+    let err = source.newest(10).expect_err("a gap is never ingested");
+    assert!(err.to_string().contains("nothing was taken"), "{err}");
+}
+
+#[test]
+fn a_thread_that_may_come_back_holds_the_frontier() {
+    let mut flaky = fixture("link_post");
+    flaky
+        .as_object_mut()
+        .expect("object")
+        .remove("thread")
+        .expect("thread");
+    flaky["thread_error"] = "malformed thread JSON".into();
+    let mut gone = fixture("self_post");
+    gone["data"]["name"] = "t3_private".into();
+    gone["thread_error"] = "HTTP 403".into();
+    gone["thread_gone"] = true.into();
+    // Newest first: comment, flaky link post, gone, self post (oldest).
+    let children = vec![fixture("comment"), flaky, gone, fixture("self_post")];
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(children, &walks), vec![], clipped());
+
+    let listing = source.newest(10).expect("listing");
+
+    assert_eq!(keys(&listing.items), ["reddit/t3_1h2self"]);
+    let rejected: Vec<String> = listing
+        .rejected
+        .iter()
+        .filter_map(|r| r.key.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(rejected, ["reddit/t3_private", "reddit/t3_5link"]);
+    assert_eq!(
+        listing.warnings,
+        [
+            "held at reddit/t3_5link: it and newer saves are left for the next run",
+            "2 newer saves are left for the next run",
+        ]
+    );
 }
 
 #[test]

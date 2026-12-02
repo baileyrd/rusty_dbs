@@ -18,6 +18,18 @@
 //! `--newest` smaller than the backlog) leaves only newer saves behind,
 //! and the next walk reaches them again.
 //!
+//! Two more rules keep the frontier from passing a save that was not
+//! ingested:
+//!
+//! * A walk that ended neither at a known save nor at the end of the
+//!   feed (a malformed page, `max_pages`) is refused as a whole: its
+//!   oldest saves need not be the ones just after the frontier.
+//! * A save whose thread could not be read for a reason that may pass
+//!   (a malformed answer) holds the frontier: it and everything newer is
+//!   left for the next run. A thread Reddit will not serve (404, or 403
+//!   for a private subreddit) is rejected and passed over, or one such
+//!   save would stop the walk for good.
+//!
 //! A saved link post also yields its target page as a [`Body::Link`]
 //! item keyed `<fullname>-link`, which the runner fetches, clips and
 //! dedupes by URL against Raindrop like any bookmark. Reddit-hosted
@@ -92,16 +104,38 @@ where
             threads: n,
         };
         let acquired = (self.acquire)(&walk).map_err(source_error)?;
-        let mut listing = Listing::default();
         let walked = acquired.children.len();
+        if !acquired.stopped && !acquired.complete {
+            return Err(SourceError::Http(format!(
+                "the Reddit walk ended after {walked} saves without reaching a save already \
+                 ingested or the end of the feed; nothing was taken, so no save is skipped. \
+                 Run again; if it repeats, the saved feed is answering malformed pages"
+            )));
+        }
         let take = walked.min(n);
+        let mut listing = Listing::default();
+        let mut taken = 0;
         for child in acquired.children[walked - take..].iter().rev() {
             match items_from(child, self.clipped) {
                 Ok(items) => listing.items.extend(items),
-                Err(rejected) => listing.rejected.push(rejected),
+                Err(rejected) if thread_gone(child) => listing.rejected.push(rejected),
+                Err(rejected) => {
+                    listing.warnings.push(format!(
+                        "held at {}: it and newer saves are left for the next run",
+                        rejected
+                            .key
+                            .as_ref()
+                            .map_or("-".to_string(), ToString::to_string)
+                    ));
+                    listing.rejected.push(rejected);
+                    break;
+                }
             }
+            taken += 1;
         }
-        listing.warnings = walk_warnings(&acquired, &self.stop_at, take);
+        listing
+            .warnings
+            .extend(walk_warnings(&acquired, &self.stop_at, taken));
         Ok(listing)
     }
 
@@ -130,17 +164,17 @@ fn source_error(e: ConnectorError) -> SourceError {
     }
 }
 
-/// What the caller should know about a walk that may have missed saves
-/// or left some for the next run.
+/// Reddit will not serve this save's thread (`acquire.py` marks it), so
+/// waiting for it would stop the walk for good.
+fn thread_gone(child: &Value) -> bool {
+    child.get("thread_gone").and_then(Value::as_bool) == Some(true)
+}
+
+/// What the caller should know about a complete or stopped walk: the
+/// listing cap, and saves left for the next run.
 fn walk_warnings(acquired: &AcquireOutput, stop_at: &[String], taken: usize) -> Vec<String> {
     let walked = acquired.children.len();
     let mut warnings = Vec::new();
-    if !acquired.stopped && !acquired.complete {
-        warnings.push(format!(
-            "the walk ended after {walked} saves without reaching a save already ingested \
-             or the end of the feed; older saves may be missing"
-        ));
-    }
     let past_cap = walked >= LISTING_CAP_GUARD && !acquired.stopped;
     if past_cap && !stop_at.is_empty() {
         warnings.push(format!(
@@ -414,13 +448,10 @@ mod tests {
     }
 
     #[test]
-    fn warnings_name_a_possible_gap_the_cap_and_what_was_left() {
+    fn warnings_name_the_cap_and_what_was_left() {
         let known = vec!["t3_k".to_string()];
         assert!(walk_warnings(&acquired(3, false, true), &known, 3).is_empty());
         assert!(walk_warnings(&acquired(3, true, false), &[], 3).is_empty());
-        let gap = walk_warnings(&acquired(3, false, false), &known, 3);
-        assert_eq!(gap.len(), 1);
-        assert!(gap[0].contains("older saves may be missing"));
         let cap = walk_warnings(&acquired(LISTING_CAP_GUARD, true, false), &known, 5);
         assert!(cap[0].contains("listing cap"), "{cap:?}");
         assert!(cap[1].contains("985 newer saves"), "{cap:?}");

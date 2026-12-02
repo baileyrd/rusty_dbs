@@ -1706,6 +1706,10 @@ print(json.dumps(children))
 
     const POST_THREAD: &str =
         "https://www.reddit.com/comments/a1.json?sort=top&limit=10&depth=2&raw_json=1";
+    const NEWEST_THREAD: &str =
+        "https://www.reddit.com/comments/newest.json?sort=top&limit=10&depth=2&raw_json=1";
+    const GONE_THREAD: &str =
+        "https://www.reddit.com/comments/priv.json?sort=top&limit=10&depth=2&raw_json=1";
     const COMMENT_THREAD: &str =
         "https://www.reddit.com/comments/p9/_/c2.json?context=8&sort=top&raw_json=1";
 
@@ -1727,6 +1731,8 @@ print(json.dumps(children))
         let answers = serde_json::json!({
             POST_THREAD: [200, "[{\"kind\": \"Listing\"}, {\"kind\": \"Listing\"}]"],
             COMMENT_THREAD: [200, "[{}, {}]"],
+            NEWEST_THREAD: [200, "not json"],
+            GONE_THREAD: [403, ""],
         });
         let out = attach_threads(py, &saved_children(), 4, &answers);
         let field = |i: usize, key: &str| out[i].get(key).cloned();
@@ -1748,6 +1754,31 @@ print(json.dumps(children))
             .as_str()
             .unwrap()
             .contains("no post or comment id"));
+        assert_eq!(field(3, "thread_gone"), Some(Value::Bool(true)));
+        assert_eq!(field(4, "thread_gone"), Some(Value::Bool(true)));
+
+        let all = attach_threads(py, &saved_children(), 5, &answers);
+        assert!(all[0]["thread_error"]
+            .as_str()
+            .unwrap()
+            .contains("malformed"));
+        assert_eq!(
+            all[0].get("thread_gone"),
+            None,
+            "malformed may pass: not gone"
+        );
+    }
+
+    #[test]
+    fn a_private_subreddit_thread_is_gone_not_a_failed_run() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let children = serde_json::json!([{"kind": "t3", "data": {"name": "t3_priv"}}]);
+        let answers = serde_json::json!({ GONE_THREAD: [403, ""] });
+        let out = attach_threads(py, &children, 1, &answers);
+        assert_eq!(out[0]["thread_gone"], true, "{out}");
+        assert!(out[0]["thread_error"].as_str().unwrap().contains("403"));
     }
 
     #[test]

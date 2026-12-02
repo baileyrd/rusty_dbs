@@ -285,9 +285,11 @@ def _attach_threads(
 ) -> None:
     """Attach `thread` (or `thread_error`) to the oldest `count` children.
 
-    Only a missing thread (404) or a malformed answer is per-item; any
-    other failure (auth, 429, 5xx) fails the run through _check_status,
-    so the caller never ingests newer items past one that was lost.
+    Per item: a thread Reddit will not serve (404, or 403 for a private or
+    banned subreddit; the saved feed itself was readable) or a child with
+    no ids, both marked `thread_gone`, and a malformed answer, which may be
+    passing and is not marked. Any other failure (401, 429, 5xx) fails the
+    run through _check_status, so nothing newer than it is ingested.
     """
     if count <= 0:
         return
@@ -295,10 +297,12 @@ def _attach_threads(
         url = _thread_url(child)
         if url is None:
             child["thread_error"] = "no post or comment id to fetch the thread by"
+            child["thread_gone"] = True
             continue
         status, text = _page_get(page, url)
-        if status == 404:
-            child["thread_error"] = f"HTTP 404 from {url}"
+        if status in (403, 404):
+            child["thread_error"] = f"HTTP {status} from {url}"
+            child["thread_gone"] = True
             continue
         _check_status(status, url)
         try:
