@@ -23,6 +23,9 @@ use crate::{sha256_hex, Clipped, ItemKey, Quality, SourceKind};
 const PARAGRAPH_MS: u64 = 60_000;
 /// Longest rolled-over run of words looked for between two cues.
 const MAX_OVERLAP_WORDS: usize = 40;
+/// A cue starting this long after the one before is new speech, not a
+/// rolled-over line, so nothing is dropped from it.
+const ROLL_WINDOW_MS: u64 = 10_000;
 
 /// A YouTube video id: 11 ASCII letters, digits, `_` or `-`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -345,11 +348,18 @@ fn timestamp(seconds: u64) -> String {
 
 /// Drops the words each auto-caption cue repeats from the text before
 /// it. A rolled-over run must be at least two words, or the whole cue,
-/// so a word that is merely said twice is kept.
+/// so a word that is merely said twice is kept. Only a cue within
+/// [`ROLL_WINDOW_MS`] of the one before can repeat it: a phrase said
+/// again after a pause is kept.
 fn collapse_rolling(cues: &[Cue]) -> Vec<Cue> {
     let mut out: Vec<Cue> = Vec::new();
     let mut tail: Vec<String> = Vec::new();
+    let mut last_start: Option<u64> = None;
     for cue in cues {
+        if last_start.is_some_and(|t| cue.start_ms.saturating_sub(t) > ROLL_WINDOW_MS) {
+            tail.clear();
+        }
+        last_start = Some(cue.start_ms);
         let words: Vec<String> = cue.text.split_whitespace().map(str::to_string).collect();
         let overlap = overlap(&tail, &words);
         let fresh = &words[overlap..];
@@ -423,6 +433,16 @@ mod tests {
             ["so today we are", "going to talk", "about cron"]
         );
         assert_eq!(collapsed[2].start_ms, 2000);
+    }
+
+    #[test]
+    fn a_phrase_said_again_after_a_pause_is_kept() {
+        let cues = [
+            cue(0, "thank you"),
+            cue(600_000, "thank you"),
+            cue(600_500, "thank you"),
+        ];
+        assert_eq!(texts(&collapse_rolling(&cues)), ["thank you", "thank you"]);
     }
 
     #[test]

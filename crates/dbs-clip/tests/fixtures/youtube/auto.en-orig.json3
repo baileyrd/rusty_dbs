@@ -5,6 +5,6 @@
 {"tStartMs":2110,"dDurationMs":4000,"wWinId":1,"segs":[{"utf8":"today we are"},{"utf8":" going","tOffsetMs":300},{"utf8":" to","tOffsetMs":500},{"utf8":" talk","tOffsetMs":700}]},
 {"tStartMs":4200,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"going to talk about"},{"utf8":" cron","tOffsetMs":600}]},
 {"tStartMs":30000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"the"},{"utf8":" first","tOffsetMs":200},{"utf8":" job","tOffsetMs":400}]},
-{"tStartMs":62000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"first job runs"},{"utf8":" nightly","tOffsetMs":400}]},
+{"tStartMs":32000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"first job runs"},{"utf8":" nightly","tOffsetMs":400}]},
 {"tStartMs":125000,"dDurationMs":3000,"wWinId":1,"segs":[{"utf8":"[Music]"}]}
 ]}
