@@ -43,13 +43,15 @@ impl fmt::Display for Attempt {
     }
 }
 
-/// A successful fetch.
+/// A path whose content was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fetched {
+pub struct Fetched<T> {
     pub path: FetchPath,
-    /// The URL the content came from, after redirects.
-    pub url: Url,
-    pub content: Content,
+    /// What `accept` made of the path's content.
+    pub content: T,
+    /// Where the live link landed after redirects, if the live fetch
+    /// got a page (even one `accept` refused).
+    pub resolved: Option<Url>,
     /// Steps that failed before this one succeeded.
     pub failed_before: Vec<Attempt>,
 }
@@ -58,6 +60,8 @@ pub struct Fetched {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchFailure {
     pub attempts: Vec<Attempt>,
+    /// As [`Fetched::resolved`].
+    pub resolved: Option<Url>,
 }
 
 impl fmt::Display for FetchFailure {
@@ -101,27 +105,40 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         }
     }
 
-    /// Live page, then stored copy, then Wayback.
-    pub fn fetch(&mut self, bookmark: &Bookmark) -> Result<Fetched, FetchFailure> {
+    /// Live page, then stored copy, then Wayback, until `accept` takes a
+    /// path's content. A refusal (say, a JS-only page that clips to
+    /// nothing) counts as that path failing, so the chain moves on.
+    pub fn fetch<T>(
+        &mut self,
+        bookmark: &Bookmark,
+        mut accept: impl FnMut(FetchPath, Option<&Url>, Content) -> Result<T, String>,
+    ) -> Result<Fetched<T>, FetchFailure> {
         let mut attempts = Vec::new();
+        let mut resolved = None;
         for path in [
             FetchPath::Live,
             FetchPath::RaindropCache,
             FetchPath::Wayback,
         ] {
-            match self.try_path(path, bookmark) {
-                Ok((url, content)) => {
+            let taken = self.try_path(path, bookmark).and_then(|(url, content)| {
+                if path == FetchPath::Live {
+                    resolved = Some(url);
+                }
+                accept(path, resolved.as_ref(), content)
+            });
+            match taken {
+                Ok(content) => {
                     return Ok(Fetched {
                         path,
-                        url,
                         content,
+                        resolved,
                         failed_before: attempts,
                     })
                 }
                 Err(error) => attempts.push(Attempt { path, error }),
             }
         }
-        Err(FetchFailure { attempts })
+        Err(FetchFailure { attempts, resolved })
     }
 
     fn try_path(&mut self, path: FetchPath, bookmark: &Bookmark) -> Result<(Url, Content), String> {

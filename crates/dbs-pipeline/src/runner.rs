@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{NaiveDate, Utc};
-use dbs_clip::{clip, ClipError, FetchPath, SourceMeta};
+use dbs_clip::{clip, ClipError, Clipped, FetchPath, SourceMeta};
 use dbs_core::{CancelToken, ManagedHttpClient};
 use url::Url;
 
 use crate::fetch::{Content, CopyStore, Fetched, Fetcher};
-use crate::ledger::{Entry, Ledger, Status};
+use crate::ledger::{clean_url, Entry, Ledger, Status};
 use crate::source::Bookmark;
 
 /// Settings for one batch.
@@ -49,6 +49,13 @@ pub struct Summary {
 enum Outcome {
     Recorded(Status),
     AlreadySettled,
+}
+
+/// What a fetch path's content became.
+enum Page {
+    /// Recorded as such, not clipped.
+    Pdf,
+    Clipped(Clipped),
 }
 
 /// Runs the batch. `pages` makes one page client per worker.
@@ -136,38 +143,60 @@ fn process<C: CopyStore + ?Sized>(
             return record(&mut ledger, entry);
         }
     }
-    let entry = match fetcher.fetch(bookmark) {
-        Err(failure) => entry(bookmark, Status::Failed).reason(failure.to_string()),
-        Ok(fetched) => return settle_fetched(bookmark, fetched, ledger, batch),
-    };
-    record(&mut *lock(ledger)?, entry)
+    let fetched = fetcher.fetch(bookmark, |path, resolved, content| {
+        prepare(bookmark, path, resolved, content, batch.clipped)
+    });
+    match fetched {
+        Ok(fetched) => settle(bookmark, fetched, ledger, batch),
+        Err(failure) => {
+            let entry = entry(bookmark, Status::Failed)
+                .resolved(failure.resolved.as_ref())
+                .reason(failure.to_string());
+            record(&mut *lock(ledger)?, entry)
+        }
+    }
 }
 
-fn settle_fetched(
+/// Clips one path's content. A page with no article is refused, so the
+/// fetch chain tries the next path.
+fn prepare(
     bookmark: &Bookmark,
-    fetched: Fetched,
-    ledger: &Mutex<Ledger>,
-    batch: &Batch,
-) -> io::Result<Outcome> {
-    let base = entry(bookmark, Status::Skipped).path(fetched.path);
-    let html = match fetched.content {
-        Content::Pdf => return record(&mut *lock(ledger)?, base.reason("pdf".to_string())),
+    path: FetchPath,
+    resolved: Option<&Url>,
+    content: Content,
+    clipped: NaiveDate,
+) -> Result<Page, String> {
+    let html = match content {
+        Content::Pdf => return Ok(Page::Pdf),
         Content::Html(html) => html,
         Content::Text(text) => text_to_html(&text),
     };
-    let meta = source_meta(bookmark, &fetched.url, fetched.path, batch.clipped);
-    let clipped = match clip(&html, &meta) {
-        Ok(c) => c,
-        Err(ClipError::NoContent) => {
-            let failed = Entry {
-                status: Status::Failed,
-                ..base
-            };
-            let reason = format!("{} page had no article content", fetched.path);
-            return record(&mut *lock(ledger)?, failed.reason(reason));
-        }
+    let meta = source_meta(bookmark, resolved, path, clipped);
+    match clip(&html, &meta) {
+        Ok(c) => Ok(Page::Clipped(c)),
+        Err(ClipError::NoContent) => Err("page had no article content".to_string()),
+    }
+}
+
+fn settle(
+    bookmark: &Bookmark,
+    fetched: Fetched<Page>,
+    ledger: &Mutex<Ledger>,
+    batch: &Batch,
+) -> io::Result<Outcome> {
+    let resolved = fetched.resolved.as_ref();
+    let base = entry(bookmark, Status::Skipped)
+        .path(fetched.path)
+        .resolved(resolved);
+    let clipped = match fetched.content {
+        Page::Pdf => return record(&mut *lock(ledger)?, base.reason("pdf".to_string())),
+        Page::Clipped(c) => c,
     };
     let mut ledger = lock(ledger)?;
+    let landed = resolved.filter(|_| fetched.path == FetchPath::Live);
+    if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(bookmark.id, url)) {
+        return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
+    }
     if let Some(owner) = ledger.hash_owner(bookmark.id, &clipped.content_hash) {
         let entry = base
             .duplicate(owner, "same content")
@@ -183,21 +212,21 @@ fn settle_fetched(
     record(&mut ledger, done)
 }
 
-/// The note's `source:` is the bookmark, except after a live redirect
-/// (share.google), where the page actually read is the useful link.
+/// The note's `source:` is where the live link landed when that page was
+/// clipped (share.google resolves to the real post), else the bookmark: a
+/// fallback after a login or consent redirect must not cite the redirect.
+/// Tracking parameters are removed either way.
 fn source_meta(
     bookmark: &Bookmark,
-    fetched_url: &Url,
+    resolved: Option<&Url>,
     path: FetchPath,
     clipped: NaiveDate,
 ) -> SourceMeta {
-    let source = if path == FetchPath::Live {
-        fetched_url
-    } else {
-        &bookmark.link
-    };
     SourceMeta {
-        source: source.clone(),
+        source: clean_url(match (path, resolved) {
+            (FetchPath::Live, Some(url)) => url,
+            _ => &bookmark.link,
+        }),
         clipped,
         fetch_path: path,
         raindrop_id: Some(bookmark.id),
@@ -219,6 +248,7 @@ fn entry(bookmark: &Bookmark, status: Status) -> Entry {
         id: bookmark.id,
         status,
         url: bookmark.link.to_string(),
+        resolved_url: None,
         fetch_path: None,
         content_hash: None,
         at: Utc::now(),
@@ -231,6 +261,13 @@ impl Entry {
     fn reason(self, reason: String) -> Self {
         Entry {
             reason: Some(reason),
+            ..self
+        }
+    }
+
+    fn resolved(self, url: Option<&Url>) -> Self {
+        Entry {
+            resolved_url: url.map(|u| clean_url(u).to_string()),
             ..self
         }
     }

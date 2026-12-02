@@ -34,6 +34,10 @@ pub struct Entry {
     pub status: Status,
     /// The bookmark's link as saved.
     pub url: String,
+    /// Where the live link landed after redirects, tracking parameters
+    /// removed. Absent on lines written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_url: Option<String>,
     #[serde(
         default,
         with = "fetch_path_serde",
@@ -128,8 +132,17 @@ impl Ledger {
         if entry.status != Status::Done {
             return;
         }
-        if let Some(norm) = Url::parse(&entry.url).ok().map(|u| normalize_url(&u)) {
-            self.url_owner.entry(norm).or_insert(entry.id);
+        // A resolved URL identifies the page only when the live page itself
+        // was clipped; a fallback after a login or consent redirect says
+        // nothing about where that redirect landed.
+        let live = entry.fetch_path == Some(FetchPath::Live);
+        let resolved = entry.resolved_url.as_ref().filter(|_| live);
+        let urls = std::iter::once(&entry.url).chain(resolved);
+        for url in urls.filter_map(|u| Url::parse(u).ok()) {
+            let norm = normalize_url(&url);
+            if self.done_owner(entry.id, &norm).is_none() {
+                self.url_owner.insert(norm, entry.id);
+            }
         }
         if let Some(hash) = &entry.content_hash {
             self.hash_owner.entry(hash.clone()).or_insert(entry.id);
@@ -155,6 +168,19 @@ impl Ledger {
         }
     }
 
+    /// The other id that owns this URL and is done. An in-flight claim
+    /// does not count: its fetch may still fail.
+    pub fn done_url_owner(&self, id: u64, url: &Url) -> Option<u64> {
+        self.done_owner(id, &normalize_url(url))
+    }
+
+    fn done_owner(&self, id: u64, norm: &str) -> Option<u64> {
+        self.url_owner
+            .get(norm)
+            .copied()
+            .filter(|owner| *owner != id && self.settled.get(owner) == Some(&Status::Done))
+    }
+
     /// The other done id with this body hash, if any.
     pub fn hash_owner(&self, id: u64, hash: &str) -> Option<u64> {
         self.hash_owner
@@ -178,8 +204,36 @@ impl Ledger {
     }
 }
 
-/// Tracking parameters dropped when comparing URLs.
-const TRACKING_PARAMS: &[&str] = &["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src"];
+/// Tracking parameters dropped when comparing or citing URLs, besides
+/// every `utm_*`. `shem` is Google's share.google marker.
+const TRACKING_PARAMS: &[&str] = &[
+    "fbclid", "gclid", "dclid", "msclkid", "yclid", "igshid", "mc_cid", "mc_eid", "ref", "ref_src",
+    "shem", "srsltid",
+];
+
+fn is_tracking_param(key: &str) -> bool {
+    key.starts_with("utm_") || TRACKING_PARAMS.contains(&key)
+}
+
+/// `url` without tracking parameters, otherwise untouched: the link a
+/// note cites and the ledger records.
+pub fn clean_url(url: &Url) -> Url {
+    if !url.query_pairs().any(|(k, _)| is_tracking_param(&k)) {
+        return url.clone();
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !is_tracking_param(k))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut clean = url.clone();
+    if kept.is_empty() {
+        clean.set_query(None);
+    } else {
+        clean.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    clean
+}
 
 /// A comparison key for "the same page": scheme, `www.`, fragment,
 /// tracking parameters and a trailing slash do not count.
@@ -195,7 +249,7 @@ pub fn normalize_url(url: &Url) -> String {
     };
     let query: Vec<String> = url
         .query_pairs()
-        .filter(|(k, _)| !k.starts_with("utm_") && !TRACKING_PARAMS.contains(&k.as_ref()))
+        .filter(|(k, _)| !is_tracking_param(k))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     let query = if query.is_empty() {
@@ -253,11 +307,66 @@ mod tests {
     }
 
     #[test]
+    fn clean_url_drops_trackers_and_keeps_the_rest() {
+        let shared = url("https://x.com/kanzo/status/19?shem=abc&s=20&utm_source=share#r");
+        assert_eq!(
+            clean_url(&shared).as_str(),
+            "https://x.com/kanzo/status/19?s=20#r"
+        );
+        assert_eq!(
+            clean_url(&url("https://e.com/a?shem=1")).as_str(),
+            "https://e.com/a"
+        );
+        let plain = url("https://e.com/a?q=a+b&id=7");
+        assert_eq!(clean_url(&plain), plain);
+    }
+
+    #[test]
+    fn done_entry_owns_its_resolved_url() {
+        let line = r#"{"id":1,"status":"done","url":"https://share.google/aa","resolved_url":"https://x.com/p/1","fetch_path":"live","at":"2026-11-24T08:00:00Z"}"#;
+        let (mut ledger, report) = Ledger::replay(line);
+        assert_eq!(report.entries, 1);
+        assert_eq!(
+            ledger.done_url_owner(2, &url("https://x.com/p/1?shem=z")),
+            Some(1)
+        );
+        assert_eq!(
+            ledger.claim_url(2, &url("https://share.google/aa")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn fallback_entry_does_not_own_the_rejected_live_destination() {
+        let line = r#"{"id":1,"status":"done","url":"https://e.com/a","resolved_url":"https://e.com/login","fetch_path":"raindrop_cache","at":"2026-11-24T08:00:00Z"}"#;
+        let (ledger, _) = Ledger::replay(line);
+        assert_eq!(ledger.done_url_owner(2, &url("https://e.com/login")), None);
+    }
+
+    #[test]
+    fn in_flight_claim_is_not_a_done_owner() {
+        let (mut ledger, _) = Ledger::replay("");
+        assert_eq!(ledger.claim_url(1, &url("https://e.com/post")), None);
+        assert_eq!(ledger.done_url_owner(2, &url("https://e.com/post")), None);
+    }
+
+    #[test]
+    fn old_line_without_resolved_url_still_loads() {
+        let line = r#"{"id":3,"status":"failed","url":"https://e.com/a","at":"2026-11-24T08:00:00Z","reason":"x"}"#;
+        let entry: Entry = serde_json::from_str(line).expect("old line");
+        assert_eq!(entry.resolved_url, None);
+        assert!(!serde_json::to_string(&entry)
+            .expect("json")
+            .contains("resolved_url"));
+    }
+
+    #[test]
     fn entry_round_trips_and_omits_empty_fields() {
         let entry = Entry {
             id: 1,
             status: Status::Done,
             url: "https://e.com/a".into(),
+            resolved_url: None,
             fetch_path: Some(FetchPath::RaindropCache),
             content_hash: Some("ab".into()),
             at: DateTime::parse_from_rfc3339("2026-11-24T08:00:00Z")

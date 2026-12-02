@@ -86,6 +86,12 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Knowledge pipeline** (`dbs-pipeline`, #1658, #1659): a live page that
+  clips to nothing (a JS-only x.com post) now falls back to Raindrop's
+  stored copy, then Wayback. The ledger records where a redirected link
+  landed (`resolved_url`, without `shem`/`utm_*`). When the live page
+  itself was clipped, the note cites it and a second link that lands on
+  the same page settles as a duplicate.
 - **Reddit backup no longer soft-deletes old saves** (Mill Board #1662):
   a saved walk withholds its reconcile marker unless it reached the end of
   the listing (not stopped by `max_pages`) and returned fewer than 990

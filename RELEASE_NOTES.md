@@ -8,6 +8,47 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: fall back on empty pages, record resolved URLs (Mill Board #1658, #1659)
+**2026-12-01**
+
+Knowledge batch 1 (#1310) showed two gaps in `dbs-pipeline`.
+
+**JS-only pages never reached the fallbacks.** 1911641090 (a share.google
+link to an x.com post) got a 200 with an empty shell, clipped to nothing
+and was recorded as failed. The fetch chain moved on only when a fetch
+errored. Now `Fetcher::fetch` takes an `accept` step, and the runner
+clips inside it: a page with no article counts as that path failing, so
+the chain goes on to Raindrop's stored copy, then Wayback. When every
+path is empty the reason names all three. PDF and duplicate handling are
+unchanged.
+
+**Redirected links kept their share link and tracking parameter.** The
+ledger now has an optional `resolved_url`: where the live link landed,
+with `utm_*`, `shem` (Google's share marker), `srsltid` and similar
+trackers removed by the same list URL dedupe uses. It is recorded even
+when the live page clipped to nothing and a fallback supplied the text,
+but then it is only a note: a redirect to a login or consent page is not
+the article. When the live page itself was clipped, the note's `source:`
+cites it and the done entry owns it next to its link, so a second link
+that lands on the same page settles as `duplicate: same resolved URL`.
+Only a done owner counts; an in-flight claim whose fetch may still fail
+does not. Old ledger lines without the field load as before.
+
+Known case, out of scope here: 1911641090 (x.com) and 1912172691
+(hermes-ai.net) report the same news. Once the x.com post clips they
+are near-duplicates that neither URL nor body-hash dedupe catches. That
+detection is its own card (#1661).
+
+### Fixed
+- Empty live pages fall back to the stored copy and Wayback.
+- Notes cite the resolved page, without tracking parameters, when the
+  live page itself was clipped.
+
+### Security
+- None.
+
+---
+
 ## Clip quality fixes from knowledge batch 1 (Mill Board #1660)
 **2026-12-01**
 
