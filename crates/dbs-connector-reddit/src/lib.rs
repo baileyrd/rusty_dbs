@@ -36,7 +36,10 @@
 //! from the feed (no trash to poll). So this is a **full-enumeration**
 //! source: `supports_incremental = false`, and a full run yields a
 //! single [`ReconcileMarker`][dbs_core::ReconcileMarker] covering
-//! every live id.
+//! every live id, unless the walk may be partial: the script did not
+//! report reaching the listing's end (`max_pages` stopped it), or the
+//! walk is large enough to have hit Reddit's ~1,000-item listing cap
+//! (see `LISTING_CAP_GUARD`).
 //!
 //! Auth is a **path-valued secret**: `REDDIT_SESSION_DIR` points at
 //! the Playwright persistent-context directory holding the logged-in
@@ -406,6 +409,9 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(900);
 struct AcquireOutput {
     account: String,
     children: Vec<Value>,
+    /// The walk reached the listing's end. False when it stopped at
+    /// `max_pages`, or when the script did not say (fail safe).
+    complete: bool,
 }
 
 fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorError {
@@ -470,17 +476,28 @@ fn acquire_using(
             .to_string();
         return Err(script_error_to_connector_error(kind, message));
     }
+    // A success without a `children` array is a broken result, not an
+    // empty feed: reading it as empty would let the sweep delete every save.
+    let children = parsed
+        .get("children")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| {
+            ConnectorError::Transient(format!(
+                "reddit: acquisition script reported success without a children list: {last_line}"
+            ))
+        })?;
     Ok(AcquireOutput {
         account: parsed
             .get("account")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        children: parsed
-            .get("children")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+        children,
+        complete: parsed
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -818,6 +835,61 @@ enum Stage {
     Done,
 }
 
+/// A saved walk at or above this many children is treated as truncated,
+/// so its run withholds the reconcile marker.
+///
+/// Reddit listings, Saved included, stop at about 1,000 items (PRAW's
+/// documented limit; Reddit only documents the 100-per-page cap). Past
+/// that, the oldest saves silently drop out of the walk, and a marker
+/// over only the ids seen would soft-delete saves that still exist. The
+/// guard sits a little under 1,000 so a cap that lands slightly early
+/// still counts. Below it the walk is complete and un-saves are swept as
+/// before; at or above it un-saves are not detected until the feed
+/// shrinks again, which is the safe direction for a backup.
+const LISTING_CAP_GUARD: usize = 990;
+
+/// A listing child's fullname (`t3_…` / `t1_…`), trimmed: the same key
+/// [`to_item`] uses as the item's external id. `None` when it has none.
+fn child_fullname(child: &Value) -> Option<&str> {
+    child
+        .get("data")
+        .and_then(|d| d.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Why a walk may have missed saves, or `None` when it provably saw the
+/// whole feed: it reached the listing's end, stayed under the cap, and
+/// every child it returned has a fullname to keep alive.
+fn partial_walk_reason(acquired: &AcquireOutput) -> Option<String> {
+    let walked = acquired.children.len();
+    let unkeyed = acquired
+        .children
+        .iter()
+        .filter(|c| child_fullname(c).is_none())
+        .count();
+    if unkeyed > 0 {
+        return Some(format!(
+            "{unkeyed} of the {walked} saved children had no fullname, so the walk cannot \
+             say which saves it saw"
+        ));
+    }
+    if !acquired.complete {
+        return Some(format!(
+            "the saved walk stopped after {walked} items without reaching the end of the \
+             listing (max_pages reached, or completion not reported)"
+        ));
+    }
+    if walked >= LISTING_CAP_GUARD {
+        return Some(format!(
+            "the saved walk returned {walked} items (>= {LISTING_CAP_GUARD}), so Reddit's \
+             ~1,000-item listing cap may have hidden older saves"
+        ));
+    }
+    None
+}
+
 /// Progress through the acquired saved feed.
 struct ChildrenState {
     acquired: AcquireOutput,
@@ -912,16 +984,20 @@ impl RedditConnector {
             return false;
         };
         state.next += 1;
+        // Record every observed fullname before conversion, so the sweep
+        // never deletes a save that is still listed but was skipped here
+        // (an unmapped kind, a failed conversion, or out of
+        // `include_types` scope). A child with no fullname withholds the
+        // marker instead (see `partial_walk_reason`).
+        if let Some(fullname) = child_fullname(child) {
+            state.live_ids.insert(fullname.to_string());
+        }
         let Some(raw) = record_from_child(child, &state.extracted_at) else {
             return true;
         };
         let Some(item) = to_item(&self.config, ctx.http.as_ref(), ctx.store_media, &raw) else {
             return true;
         };
-        // Still record the id so the reconcile sweep never deletes
-        // an item that exists upstream but is merely out of
-        // current `include_types` scope.
-        state.live_ids.insert(item.external_id().to_string());
         if !self.config.include_types.is_empty()
             && !self.config.include_types.contains(&item.item_kind)
         {
@@ -958,6 +1034,14 @@ impl RedditConnector {
             },
             note: "final".to_string(),
         })));
+        if let Some(reason) = partial_walk_reason(&state.acquired) {
+            eprintln!(
+                "reddit: withholding the reconcile marker: {reason}. A sweep would soft-delete \
+                 unseen saves although they are still saved. Un-saves are not detected on \
+                 this run."
+            );
+            return;
+        }
         out.push_back(Ok(FetchEvent::ReconcileMarker(ReconcileMarker::new(
             std::mem::take(&mut state.live_ids),
         ))));
@@ -1105,10 +1189,20 @@ mod tests {
     fn fake_acquire(
         children: Vec<Value>,
     ) -> impl Fn(&str, bool, u32, f64) -> Result<AcquireOutput, ConnectorError> {
+        fake_walk(children, true)
+    }
+
+    /// A fake acquisition whose walk did (`complete`) or did not reach
+    /// the listing's end.
+    fn fake_walk(
+        children: Vec<Value>,
+        complete: bool,
+    ) -> impl Fn(&str, bool, u32, f64) -> Result<AcquireOutput, ConnectorError> {
         move |_, _, _, _| {
             Ok(AcquireOutput {
                 account: "me".to_string(),
                 children: children.clone(),
+                complete,
             })
         }
     }
@@ -1125,7 +1219,6 @@ mod tests {
             post_child("t3_a", "A", "/r/rust/a/", "https://example.com/a", ""),
             comment_child("t1_c", "filtered out"),
             post_child("t3_b", "B", "/r/rust/b/", "https://example.com/b", ""),
-            serde_json::json!({"kind": "t3", "data": {}}), // no fullname: skipped
             post_child("t3_d", "D", "/r/rust/d/", "https://example.com/d", ""),
         ];
         let evs: Vec<FetchEvent> = connector
@@ -1155,6 +1248,127 @@ mod tests {
                 "marker t1_c,t3_a,t3_b,t3_d",
             ]
         );
+    }
+
+    /// Runs a complete walk of `n` post children and reports whether
+    /// the run ended with a reconcile marker.
+    fn walk_emits_marker(n: usize) -> bool {
+        walk_of(n, true)
+    }
+
+    /// Runs a walk of `n` post children that did or did not reach the
+    /// listing's end, checks every item and the final checkpoint still
+    /// arrive, and reports whether a reconcile marker was emitted.
+    fn walk_of(n: usize, complete: bool) -> bool {
+        let connector = RedditConnector::new(RedditConfig::default());
+        let ctx = ctx_with(no_sleep_client(), None, false);
+        let children: Vec<Value> = (0..n)
+            .map(|i| {
+                let name = format!("t3_{i}");
+                post_child(&name, "T", &format!("/r/rust/{i}/"), "", "")
+            })
+            .collect();
+        let evs: Vec<FetchEvent> = connector
+            .fetch_with_acquire(&ctx, String::new(), fake_walk(children, complete))
+            .map(|r| r.unwrap())
+            .collect();
+        let items = evs
+            .iter()
+            .filter(|e| matches!(e, FetchEvent::Item(_)))
+            .count();
+        assert_eq!(items, n, "every child is still backed up");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, FetchEvent::Checkpoint(cp) if cp.note == "final")),
+            "the run still queues its final checkpoint"
+        );
+        evs.iter()
+            .any(|e| matches!(e, FetchEvent::ReconcileMarker(_)))
+    }
+
+    #[test]
+    fn a_walk_just_under_the_listing_cap_guard_emits_the_marker() {
+        assert!(walk_emits_marker(LISTING_CAP_GUARD - 1));
+    }
+
+    #[test]
+    fn a_walk_at_the_listing_cap_guard_withholds_the_marker() {
+        assert!(!walk_emits_marker(LISTING_CAP_GUARD));
+    }
+
+    #[test]
+    fn a_walk_past_the_listing_cap_withholds_the_marker() {
+        assert!(!walk_emits_marker(1_000));
+    }
+
+    /// The ids in the run's reconcile marker, sorted, or `None` if it
+    /// emitted none; with the external ids of the items it emitted.
+    fn run_walk(children: Vec<Value>, complete: bool) -> (Vec<String>, Option<Vec<String>>) {
+        let connector = RedditConnector::new(RedditConfig::default());
+        let ctx = ctx_with(no_sleep_client(), None, false);
+        let evs: Vec<FetchEvent> = connector
+            .fetch_with_acquire(&ctx, String::new(), fake_walk(children, complete))
+            .map(|r| r.unwrap())
+            .collect();
+        let items = evs
+            .iter()
+            .filter_map(|e| match e {
+                FetchEvent::Item(i) => Some(i.external_id().to_string()),
+                _ => None,
+            })
+            .collect();
+        let marker = evs.iter().find_map(|e| match e {
+            FetchEvent::ReconcileMarker(m) => {
+                let mut ids: Vec<String> = m.live_ids.iter().cloned().collect();
+                ids.sort();
+                Some(ids)
+            }
+            _ => None,
+        });
+        (items, marker)
+    }
+
+    #[test]
+    fn a_complete_walk_keeps_an_observed_but_unconverted_child_alive() {
+        let children = vec![
+            post_child("t3_a", "A", "/r/rust/a/", "", ""),
+            // A listed save this connector does not map: never converted
+            // to an item, but its row must survive the sweep.
+            serde_json::json!({"kind": "t2", "data": {"name": "t3_q"}}),
+        ];
+        let (items, marker) = run_walk(children, true);
+        assert_eq!(items, vec!["t3_a"]);
+        assert_eq!(marker, Some(vec!["t3_a".to_string(), "t3_q".to_string()]));
+    }
+
+    #[test]
+    fn a_complete_walk_with_a_child_lacking_a_fullname_withholds_the_marker() {
+        for unkeyed in [
+            serde_json::json!({"kind": "t3", "data": {}}),
+            serde_json::json!({"kind": "t3", "data": {"name": "  "}}),
+            serde_json::json!({"kind": "t3"}),
+        ] {
+            let children = vec![post_child("t3_a", "A", "/r/rust/a/", "", ""), unkeyed];
+            let (items, marker) = run_walk(children, true);
+            assert_eq!(items, vec!["t3_a"], "valid items are still backed up");
+            assert_eq!(marker, None);
+        }
+    }
+
+    #[test]
+    fn a_complete_walk_well_under_the_cap_emits_the_marker() {
+        assert!(walk_of(200, true));
+    }
+
+    #[test]
+    fn a_walk_stopped_by_max_pages_under_the_cap_withholds_the_marker() {
+        // e.g. max_pages = 2: 200 items seen, more saves past the cursor.
+        assert!(!walk_of(200, false));
+    }
+
+    #[test]
+    fn an_empty_incomplete_walk_withholds_the_marker() {
+        assert!(!walk_of(0, false));
     }
 
     #[test]
@@ -1275,6 +1489,189 @@ mod tests {
         .unwrap();
         assert_eq!(result.account, "someone");
         assert_eq!(result.children.len(), 1);
+        assert!(
+            !result.complete,
+            "a result without `complete` counts as incomplete"
+        );
+    }
+
+    #[cfg(unix)]
+    fn acquire_with_complete(dir: &std::path::Path, complete: &str) -> AcquireOutput {
+        let script = write_stub_script(
+            dir,
+            &format!(r#"{{"ok": true, "account": "a", "children": [], "complete": {complete}}}"#),
+            0,
+        );
+        acquire_using(
+            "/bin/sh",
+            &script,
+            "/some/dir",
+            true,
+            10,
+            0.0,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_using_rejects_a_success_without_a_children_list() {
+        let dir = temp_dir("acquire-no-children");
+        for body in [
+            r#"{"ok": true, "account": "a", "complete": true}"#,
+            r#"{"ok": true, "account": "a", "children": null, "complete": true}"#,
+            r#"{"ok": true, "account": "a", "children": {}, "complete": true}"#,
+        ] {
+            let script = write_stub_script(&dir, body, 0);
+            let result = acquire_using(
+                "/bin/sh",
+                &script,
+                "/some/dir",
+                true,
+                10,
+                0.0,
+                Duration::from_secs(5),
+            );
+            assert!(
+                matches!(result, Err(ConnectorError::Transient(_))),
+                "{body}: {result:?}"
+            );
+        }
+    }
+
+    // -- The real `_walk_saved_json` in scripts/acquire.py, driven by
+    // fixture pages through a stubbed `_page_get` (no browser, no
+    // network). Reports (children kept, complete). -------------------
+
+    const WALK_DRIVER: &str = r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("acquire", sys.argv[1])
+acq = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acq)
+pages = iter(json.loads(sys.argv[3]))
+acq._page_get = lambda page, url: (200, next(pages))
+children, complete = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0)
+print(json.dumps([len(children), complete]))
+"#;
+
+    /// The interpreter for the walk tests, or `None` to skip them on a
+    /// dev machine without Python. CI must have one.
+    fn python_for_walk_tests() -> Option<&'static str> {
+        let python = find_python();
+        assert!(
+            python.is_some() || std::env::var_os("CI").is_none(),
+            "CI needs python3 for the acquire.py walk tests"
+        );
+        python
+    }
+
+    /// Runs the walk over `pages` (raw response bodies) with `max_pages`.
+    fn walk_fixture(python: &str, pages: &[&str], max_pages: u32) -> (usize, bool) {
+        let dir = temp_dir("walk");
+        let script = dir.join("acquire.py");
+        let driver = dir.join("driver.py");
+        std::fs::write(&script, ACQUIRE_SCRIPT).unwrap();
+        std::fs::write(&driver, WALK_DRIVER).unwrap();
+        let out = std::process::Command::new(python)
+            .arg("-I")
+            .arg(&driver)
+            .arg(&script)
+            .arg(max_pages.to_string())
+            .arg(serde_json::to_string(pages).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn listing_page(names: &[&str], after: Option<&str>) -> String {
+        let children: Vec<Value> = names
+            .iter()
+            .map(|n| serde_json::json!({"kind": "t3", "data": {"name": n}}))
+            .collect();
+        serde_json::json!({"kind": "Listing", "data": {"after": after, "children": children}})
+            .to_string()
+    }
+
+    const MALFORMED_PAGES: &[&str] = &[
+        "not json",
+        "null",
+        r#"{"kind": "Listing"}"#,
+        r#"{"kind": "Listing", "data": {"children": []}}"#,
+        r#"{"kind": "Listing", "data": {"after": null}}"#,
+        r#"{"kind": "Listing", "data": {"after": null, "children": {}}}"#,
+        r#"{"kind": "Listing", "data": {"after": "", "children": []}}"#,
+        r#"{"kind": "Listing", "data": {"after": null, "children": [{"data": {}}]}}"#,
+        r#"{"data": {"after": null, "children": []}}"#,
+    ];
+
+    #[test]
+    fn walk_a_malformed_first_page_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        for bad in MALFORMED_PAGES {
+            assert_eq!(walk_fixture(py, &[bad], 5), (0, false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn walk_a_malformed_page_after_a_valid_one_keeps_its_children_and_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a", "t3_b"], Some("t3_b"));
+        for bad in MALFORMED_PAGES {
+            assert_eq!(walk_fixture(py, &[&first, bad], 5), (2, false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn walk_reaching_an_explicit_null_cursor_is_complete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a", "t3_b"], Some("t3_b"));
+        let last = listing_page(&["t1_c"], None);
+        assert_eq!(walk_fixture(py, &[&first, &last], 5), (3, true));
+    }
+
+    #[test]
+    fn walk_a_well_formed_empty_terminal_listing_is_complete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let empty = listing_page(&[], None);
+        assert_eq!(walk_fixture(py, &[&empty], 5), (0, true));
+    }
+
+    #[test]
+    fn walk_stopped_by_max_pages_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a"], Some("t3_a"));
+        assert_eq!(walk_fixture(py, &[&first], 1), (1, false));
+    }
+
+    #[test]
+    fn walk_an_empty_page_with_a_cursor_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a"], Some("t3_a"));
+        let empty = listing_page(&[], Some("t3_x"));
+        assert_eq!(walk_fixture(py, &[&first, &empty], 5), (1, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_using_reads_the_complete_flag_and_fails_safe_on_a_bad_value() {
+        let dir = temp_dir("acquire-complete");
+        assert!(acquire_with_complete(&dir, "true").complete);
+        assert!(!acquire_with_complete(&dir, "false").complete);
+        assert!(!acquire_with_complete(&dir, r#""yes""#).complete);
     }
 
     #[cfg(unix)]

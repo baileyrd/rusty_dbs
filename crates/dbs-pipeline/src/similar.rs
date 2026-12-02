@@ -11,13 +11,17 @@
 //! Retellings are out of scope here: word overlap cannot tell them from
 //! unrelated pages.
 //!
+//! A note is only compared with notes of its own source (D204 covers a
+//! copy on another site within one source, such as two Raindrop links).
 //! Nothing is persisted: [`SketchIndex::load`] sketches the notes already
-//! written, so the ledger format is unchanged.
+//! under the raw root, so the ledger format is unchanged.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
+
+use crate::source::{ItemKey, SourceKind};
 
 /// Slots in a sketch. The estimate's standard error at J = 0.58 is about
 /// 0.06, so a copy at that level clears [`THRESHOLD`] by about 3 sigma.
@@ -59,76 +63,98 @@ impl Sketch {
     }
 }
 
-/// The sketches of the notes written so far, by bookmark id.
+/// The sketches of the notes written so far, by item key.
 #[derive(Debug, Default)]
 pub struct SketchIndex {
-    entries: Vec<(u64, Sketch)>,
+    entries: Vec<(ItemKey, Sketch)>,
 }
 
 /// The closest earlier note at or above [`THRESHOLD`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NearCopy {
-    pub id: u64,
+    pub key: ItemKey,
     pub similarity: f64,
 }
 
 impl SketchIndex {
-    /// Sketches every `<id>.md` note in `dir`. Files with other names are
-    /// ignored; a missing directory is an empty index.
+    /// Sketches every note under the raw root, `<root>/<source>/<id>.md`,
+    /// keyed by source and id. Folders that name no source and files that
+    /// are not `<id>.md` (a `.md.tmp`) are ignored; a missing root is an
+    /// empty index.
     ///
     /// # Errors
-    /// A directory or note that cannot be read.
-    pub fn load(dir: &Path) -> io::Result<Self> {
+    /// A folder or note that cannot be read.
+    pub fn load(root: &Path) -> io::Result<Self> {
         let mut index = SketchIndex::default();
-        let listing = match fs::read_dir(dir) {
+        let listing = match fs::read_dir(root) {
             Ok(listing) => listing,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(index),
             Err(e) => return Err(e),
         };
-        for item in listing {
-            let path = item?.path();
-            let Some(id) = note_id(&path) else {
-                continue;
-            };
-            let markdown = fs::read_to_string(&path)?;
-            if let Some(sketch) = Sketch::of(note_body(&markdown)) {
-                index.set(id, Some(sketch));
+        for entry in listing {
+            let path = entry?.path();
+            let kind = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(SourceKind::parse);
+            if let Some(kind) = kind.filter(|_| path.is_dir()) {
+                index.load_source(&path, kind)?;
             }
         }
         Ok(index)
     }
 
-    /// Records the sketch of the note just written for `id`, replacing
+    fn load_source(&mut self, dir: &Path, kind: SourceKind) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let Some(key) = note_key(&path, kind) else {
+                continue;
+            };
+            let markdown = fs::read_to_string(&path)?;
+            self.set(&key, Sketch::of(note_body(&markdown)));
+        }
+        Ok(())
+    }
+
+    /// Records the sketch of the note just written for `key`, replacing
     /// any sketch of an earlier version of that note (a retry after a crash
     /// rewrites it); `None` when the new note is too short for one.
-    pub fn set(&mut self, id: u64, sketch: Option<Sketch>) {
-        self.entries.retain(|(other, _)| *other != id);
+    pub fn set(&mut self, key: &ItemKey, sketch: Option<Sketch>) {
+        self.entries.retain(|(other, _)| other != key);
         if let Some(sketch) = sketch {
-            self.entries.push((id, sketch));
+            self.entries.push((key.clone(), sketch));
         }
     }
 
-    /// The most similar other note at or above [`THRESHOLD`]; on a tie,
-    /// the lowest id, so the answer does not depend on load order.
-    pub fn near_copy(&self, id: u64, sketch: &Sketch) -> Option<NearCopy> {
+    /// The most similar other note **of the same source** at or above
+    /// [`THRESHOLD`]; on a tie, the lowest key, so the answer does not
+    /// depend on load order. Notes of other sources are never matched, so
+    /// an equal id elsewhere (`reddit/11` beside `raindrop/11`) neither
+    /// aliases the note nor suppresses it.
+    pub fn near_copy(&self, key: &ItemKey, sketch: &Sketch) -> Option<NearCopy> {
         self.entries
             .iter()
-            .filter(|(other, _)| *other != id)
+            .filter(|(other, _)| other.source() == key.source() && other != key)
             .map(|(other, s)| NearCopy {
-                id: *other,
+                key: other.clone(),
                 similarity: sketch.similarity(s),
             })
             .filter(|m| m.similarity >= THRESHOLD)
-            .max_by(|a, b| a.similarity.total_cmp(&b.similarity).then(b.id.cmp(&a.id)))
+            .max_by(|a, b| {
+                a.similarity
+                    .total_cmp(&b.similarity)
+                    .then_with(|| b.key.cmp(&a.key))
+            })
     }
 }
 
-/// `<digits>.md` names a note; anything else (a `.md.tmp`) does not.
-fn note_id(path: &Path) -> Option<u64> {
+/// `<id>.md` in a source's folder names that source's note; anything else
+/// (a `.md.tmp`, an id the key rules refuse) does not.
+fn note_key(path: &Path, kind: SourceKind) -> Option<ItemKey> {
     if path.extension()? != "md" {
         return None;
     }
-    path.file_stem()?.to_str()?.parse().ok()
+    ItemKey::new(kind, path.file_stem()?.to_str()?).ok()
 }
 
 /// The note's body: what follows the closing `---` of its frontmatter, or
@@ -309,27 +335,44 @@ mod tests {
         assert_eq!(note_body("---\nunclosed"), "---\nunclosed");
     }
 
+    fn rd(id: u64) -> ItemKey {
+        ItemKey::raindrop(id)
+    }
+
     #[test]
-    fn index_finds_the_closest_other_note_and_breaks_ties_by_id() {
+    fn index_finds_the_closest_other_note_and_breaks_ties_by_key() {
         let article = Sketch::of(&prose(0, 200)).unwrap();
         let mut index = SketchIndex::default();
-        index.set(9, Some(article.clone()));
-        index.set(3, Some(article.clone()));
-        index.set(5, Sketch::of(&prose(1000, 200)));
-        let hit = index.near_copy(7, &article).unwrap();
-        assert_eq!((hit.id, hit.similarity), (3, 1.0));
+        index.set(&rd(9), Some(article.clone()));
+        index.set(&rd(3), Some(article.clone()));
+        index.set(&rd(5), Sketch::of(&prose(1000, 200)));
+        let hit = index.near_copy(&rd(7), &article).unwrap();
+        assert_eq!((hit.key, hit.similarity), (rd(3), 1.0));
         assert_eq!(
-            index.near_copy(3, &Sketch::of(&prose(2000, 200)).unwrap()),
+            index.near_copy(&rd(3), &Sketch::of(&prose(2000, 200)).unwrap()),
             None
         );
     }
 
     #[test]
-    fn index_never_matches_an_id_to_itself() {
+    fn index_never_matches_a_key_to_itself() {
         let article = Sketch::of(&prose(0, 200)).unwrap();
         let mut index = SketchIndex::default();
-        index.set(4, Some(article.clone()));
-        assert_eq!(index.near_copy(4, &article), None);
+        index.set(&rd(4), Some(article.clone()));
+        assert_eq!(index.near_copy(&rd(4), &article), None);
+    }
+
+    #[test]
+    fn an_equal_id_in_another_source_neither_aliases_nor_matches() {
+        let article = Sketch::of(&prose(0, 200)).unwrap();
+        let reddit: ItemKey = "reddit/11".parse().unwrap();
+        let mut index = SketchIndex::default();
+        index.set(&rd(11), Some(article.clone()));
+        // Not treated as the same note, and not a copy across sources.
+        assert_eq!(index.near_copy(&reddit, &article), None);
+        // Setting the reddit note leaves the raindrop one in place.
+        index.set(&reddit, Some(article.clone()));
+        assert_eq!(index.near_copy(&rd(12), &article).unwrap().key, rd(11));
     }
 
     #[test]
@@ -358,31 +401,32 @@ mod tests {
     fn a_rewritten_note_replaces_its_old_sketch() {
         let old = Sketch::of(&prose(0, 200)).unwrap();
         let mut index = SketchIndex::default();
-        index.set(8, Some(old.clone()));
-        index.set(8, Sketch::of(&prose(1000, 200)));
-        assert_eq!(index.near_copy(9, &old), None);
-        index.set(8, None);
+        index.set(&rd(8), Some(old.clone()));
+        index.set(&rd(8), Sketch::of(&prose(1000, 200)));
+        assert_eq!(index.near_copy(&rd(9), &old), None);
+        index.set(&rd(8), None);
         assert!(index.entries.is_empty());
     }
 
     #[test]
-    fn load_reads_notes_and_ignores_other_files() {
-        let dir = std::env::temp_dir().join(format!("similar-load-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("11.md"),
-            format!("---\nt: a\n---\n{}", prose(0, 200)),
-        )
-        .unwrap();
-        fs::write(dir.join("12.md.tmp"), prose(0, 200)).unwrap();
-        fs::write(dir.join("notes.md"), prose(0, 200)).unwrap();
-        let index = SketchIndex::load(&dir).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-        let hit = index
-            .near_copy(99, &Sketch::of(&prose(0, 200)).unwrap())
-            .unwrap();
-        assert_eq!(hit.id, 11);
+    fn load_reads_the_raw_root_by_source_and_ignores_other_files() {
+        let root = std::env::temp_dir().join(format!("similar-load-{}", std::process::id()));
+        let note = format!("---\nt: a\n---\n{}", prose(0, 200));
+        for (dir, file) in [
+            ("raindrop", "11.md"),
+            ("raindrop", "12.md.tmp"),
+            ("raindrop", "notes.txt"),
+            ("unknown", "13.md"),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(file), &note).unwrap();
+        }
+        fs::write(root.join("14.md"), &note).unwrap();
+        let index = SketchIndex::load(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let article = Sketch::of(&prose(0, 200)).unwrap();
+        assert_eq!(index.near_copy(&rd(99), &article).unwrap().key, rd(11));
         assert_eq!(index.entries.len(), 1);
-        assert!(SketchIndex::load(&dir).unwrap().entries.is_empty());
+        assert!(SketchIndex::load(&root).unwrap().entries.is_empty());
     }
 }

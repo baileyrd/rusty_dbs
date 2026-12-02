@@ -1,10 +1,12 @@
 //! Knowledge pipeline, first stages (Mill Board #1308, parent #763):
-//! Raindrop bookmarks are fetched (live page, then Raindrop's stored copy,
-//! then the Wayback Machine), clipped to markdown by `dbs-clip`, and
-//! written one file per bookmark id, with every outcome recorded in an
-//! append-only ledger so batches resume.
+//! saved items are fetched (live page, then Raindrop's stored copy, then
+//! the Wayback Machine), clipped to markdown by `dbs-clip`, and written
+//! one file per [`source::ItemKey`] as `<source>/<id>.md`, with every
+//! outcome recorded in an append-only ledger so batches resume. Items
+//! whose source already holds the content arrive as rendered documents
+//! and skip fetch and clip (#1663).
 //!
-//! Ports and adapters: [`source::BookmarkSource`] (Raindrop adapter
+//! Ports and adapters: [`source::Source`] (Raindrop adapter
 //! [`source::RaindropApi`]), the fetch chain [`fetch::Fetcher`] over a
 //! [`fetch::CopyStore`], the [`ledger::Ledger`], and [`runner::run`]
 //! which composes them.

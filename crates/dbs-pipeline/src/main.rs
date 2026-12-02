@@ -5,6 +5,12 @@
 //!              [--ledger PATH] [--concurrency 4] [--token-env RAINDROP_TOKEN]
 //! ```
 //!
+//! `--out` is the raw root (such as `~/knowledge/raw`): notes go to
+//! `<out>/raindrop/<id>.md` and the ledger defaults to
+//! `<out>/raindrop/ledger.jsonl`, where batch 1 left it. An `--out` that
+//! already names a source folder is refused, so notes never land in
+//! `raindrop/raindrop/`.
+//!
 //! The Raindrop token is read from the environment and never printed.
 
 use std::path::PathBuf;
@@ -18,7 +24,7 @@ use dbs_pipeline::fetch::page_http_client;
 use dbs_pipeline::ledger::Ledger;
 use dbs_pipeline::plan::plan;
 use dbs_pipeline::runner::{run, Batch};
-use dbs_pipeline::source::{api_http_client, BookmarkSource, Listing, RaindropApi};
+use dbs_pipeline::source::{api_http_client, Listing, RaindropApi, Source, SourceKind};
 use url::Url;
 
 const RAINDROP_BASE: &str = "https://api.raindrop.io/";
@@ -27,7 +33,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 enum Selection {
-    Ids(Vec<u64>),
+    Ids(Vec<String>),
     Newest(usize),
 }
 
@@ -41,7 +47,10 @@ struct Args {
     token_env: String,
 }
 
-const USAGE: &str = "usage: dbs-pipeline --out DIR (--ids 1,2,3 | --newest N) [--dry-run] \
+/// The only source the CLI reads so far.
+const SOURCE: SourceKind = SourceKind::Raindrop;
+
+const USAGE: &str = "usage: dbs-pipeline --out RAW_ROOT (--ids 1,2,3 | --newest N) [--dry-run] \
 [--ledger PATH] [--concurrency N] [--token-env NAME]";
 
 fn main() -> ExitCode {
@@ -106,7 +115,12 @@ fn run_batch(args: &Args, api: RaindropApi, listing: Listing) -> Result<(), Stri
         );
     }
     for rejected in &listing.rejected {
-        eprintln!("rejected {:?}: {}", rejected.id, rejected.reason);
+        let key = rejected.key.as_ref().map(ToString::to_string);
+        eprintln!(
+            "rejected {}: {}",
+            key.as_deref().unwrap_or("-"),
+            rejected.reason
+        );
     }
     let batch = Batch {
         out_dir: args.out.clone(),
@@ -117,7 +131,7 @@ fn run_batch(args: &Args, api: RaindropApi, listing: Listing) -> Result<(), Stri
     let cancel = install_stop_handler();
     let pages = || page_http_client(HTTP_TIMEOUT);
     let summary = run(
-        listing.bookmarks,
+        listing.items,
         &Mutex::new(ledger),
         &Mutex::new(api),
         &pages,
@@ -176,8 +190,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     let out = out.ok_or("--out is required")?;
+    if let Some(name) = out.file_name().and_then(|n| n.to_str()) {
+        if SourceKind::parse(name).is_some() {
+            return Err(format!(
+                "--out is the raw root and notes go to <out>/{SOURCE}/; did you mean {}?",
+                out.parent().unwrap_or(&out).display()
+            ));
+        }
+    }
     Ok(Args {
-        ledger: ledger.unwrap_or_else(|| out.join("ledger.jsonl")),
+        ledger: ledger.unwrap_or_else(|| out.join(SOURCE.as_str()).join("ledger.jsonl")),
         out,
         selection: selection.ok_or("one of --ids or --newest is required")?,
         dry_run,
@@ -186,12 +208,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
-fn parse_ids(text: &str) -> Result<Vec<u64>, String> {
-    let ids: Vec<u64> = text
+/// Raindrop ids are numbers; anything else is refused here.
+fn parse_ids(text: &str) -> Result<Vec<String>, String> {
+    let ids: Vec<String> = text
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u64>().map_err(|_| format!("bad id {s:?}")))
+        .map(|s| match s.parse::<u64>() {
+            Ok(id) => Ok(id.to_string()),
+            Err(_) => Err(format!("bad id {s:?}")),
+        })
         .collect::<Result<_, _>>()?;
     if ids.is_empty() {
         return Err("--ids needs at least one id".to_string());
@@ -217,8 +243,8 @@ mod tests {
     #[test]
     fn parses_ids_and_defaults() {
         let a = args(&["--out", "o", "--ids", "1, 2,3"]).expect("args");
-        assert!(matches!(a.selection, Selection::Ids(ref ids) if ids == &[1, 2, 3]));
-        assert_eq!(a.ledger, PathBuf::from("o/ledger.jsonl"));
+        assert!(matches!(a.selection, Selection::Ids(ref ids) if ids == &["1", "2", "3"]));
+        assert_eq!(a.ledger, PathBuf::from("o/raindrop/ledger.jsonl"));
         assert_eq!(a.concurrency, 4);
         assert!(!a.dry_run);
     }
@@ -231,5 +257,7 @@ mod tests {
         assert!(args(&["--out", "o", "--newest", "0"]).is_err());
         assert!(args(&["--out", "o", "--newest"]).is_err());
         assert!(args(&["--out", "o", "--newest", "5", "--bogus"]).is_err());
+        let nested = args(&["--out", "raw/raindrop", "--newest", "5"]).unwrap_err();
+        assert!(nested.contains("did you mean raw?"), "{nested}");
     }
 }
