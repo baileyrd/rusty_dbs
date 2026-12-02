@@ -36,8 +36,10 @@
 //! from the feed (no trash to poll). So this is a **full-enumeration**
 //! source: `supports_incremental = false`, and a full run yields a
 //! single [`ReconcileMarker`][dbs_core::ReconcileMarker] covering
-//! every live id, unless the walk is large enough to have hit Reddit's
-//! ~1,000-item listing cap (see `LISTING_CAP_GUARD`).
+//! every live id, unless the walk may be partial: the script did not
+//! report reaching the listing's end (`max_pages` stopped it), or the
+//! walk is large enough to have hit Reddit's ~1,000-item listing cap
+//! (see `LISTING_CAP_GUARD`).
 //!
 //! Auth is a **path-valued secret**: `REDDIT_SESSION_DIR` points at
 //! the Playwright persistent-context directory holding the logged-in
@@ -407,6 +409,9 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(900);
 struct AcquireOutput {
     account: String,
     children: Vec<Value>,
+    /// The walk reached the listing's end. False when it stopped at
+    /// `max_pages`, or when the script did not say (fail safe).
+    complete: bool,
 }
 
 fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorError {
@@ -482,6 +487,10 @@ fn acquire_using(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
+        complete: parsed
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -832,6 +841,25 @@ enum Stage {
 /// shrinks again, which is the safe direction for a backup.
 const LISTING_CAP_GUARD: usize = 990;
 
+/// Why a walk may have missed saves, or `None` when it provably saw the
+/// whole feed: it reached the listing's end and stayed under the cap.
+fn partial_walk_reason(acquired: &AcquireOutput) -> Option<String> {
+    let walked = acquired.children.len();
+    if !acquired.complete {
+        return Some(format!(
+            "the saved walk stopped after {walked} items without reaching the end of the \
+             listing (max_pages reached, or completion not reported)"
+        ));
+    }
+    if walked >= LISTING_CAP_GUARD {
+        return Some(format!(
+            "the saved walk returned {walked} items (>= {LISTING_CAP_GUARD}), so Reddit's \
+             ~1,000-item listing cap may have hidden older saves"
+        ));
+    }
+    None
+}
+
 /// Progress through the acquired saved feed.
 struct ChildrenState {
     acquired: AcquireOutput,
@@ -972,13 +1000,11 @@ impl RedditConnector {
             },
             note: "final".to_string(),
         })));
-        let walked = state.acquired.children.len();
-        if walked >= LISTING_CAP_GUARD {
+        if let Some(reason) = partial_walk_reason(&state.acquired) {
             eprintln!(
-                "reddit: withholding the reconcile marker: the saved walk returned {walked} \
-                 items (>= {LISTING_CAP_GUARD}), so Reddit's ~1,000-item listing cap may have \
-                 hidden older saves, and a sweep would soft-delete them although they are \
-                 still saved. Un-saves are not detected on this run."
+                "reddit: withholding the reconcile marker: {reason}. A sweep would soft-delete \
+                 unseen saves although they are still saved. Un-saves are not detected on \
+                 this run."
             );
             return;
         }
@@ -1129,10 +1155,20 @@ mod tests {
     fn fake_acquire(
         children: Vec<Value>,
     ) -> impl Fn(&str, bool, u32, f64) -> Result<AcquireOutput, ConnectorError> {
+        fake_walk(children, true)
+    }
+
+    /// A fake acquisition whose walk did (`complete`) or did not reach
+    /// the listing's end.
+    fn fake_walk(
+        children: Vec<Value>,
+        complete: bool,
+    ) -> impl Fn(&str, bool, u32, f64) -> Result<AcquireOutput, ConnectorError> {
         move |_, _, _, _| {
             Ok(AcquireOutput {
                 account: "me".to_string(),
                 children: children.clone(),
+                complete,
             })
         }
     }
@@ -1181,9 +1217,16 @@ mod tests {
         );
     }
 
-    /// Runs a walk of `n` post children and reports whether the run
-    /// ended with a reconcile marker.
+    /// Runs a complete walk of `n` post children and reports whether
+    /// the run ended with a reconcile marker.
     fn walk_emits_marker(n: usize) -> bool {
+        walk_of(n, true)
+    }
+
+    /// Runs a walk of `n` post children that did or did not reach the
+    /// listing's end, checks every item and the final checkpoint still
+    /// arrive, and reports whether a reconcile marker was emitted.
+    fn walk_of(n: usize, complete: bool) -> bool {
         let connector = RedditConnector::new(RedditConfig::default());
         let ctx = ctx_with(no_sleep_client(), None, false);
         let children: Vec<Value> = (0..n)
@@ -1193,7 +1236,7 @@ mod tests {
             })
             .collect();
         let evs: Vec<FetchEvent> = connector
-            .fetch_with_acquire(&ctx, String::new(), fake_acquire(children))
+            .fetch_with_acquire(&ctx, String::new(), fake_walk(children, complete))
             .map(|r| r.unwrap())
             .collect();
         let items = evs
@@ -1223,6 +1266,22 @@ mod tests {
     #[test]
     fn a_walk_past_the_listing_cap_withholds_the_marker() {
         assert!(!walk_emits_marker(1_000));
+    }
+
+    #[test]
+    fn a_complete_walk_well_under_the_cap_emits_the_marker() {
+        assert!(walk_of(200, true));
+    }
+
+    #[test]
+    fn a_walk_stopped_by_max_pages_under_the_cap_withholds_the_marker() {
+        // e.g. max_pages = 2: 200 items seen, more saves past the cursor.
+        assert!(!walk_of(200, false));
+    }
+
+    #[test]
+    fn an_empty_incomplete_walk_withholds_the_marker() {
+        assert!(!walk_of(0, false));
     }
 
     #[test]
@@ -1343,6 +1402,38 @@ mod tests {
         .unwrap();
         assert_eq!(result.account, "someone");
         assert_eq!(result.children.len(), 1);
+        assert!(
+            !result.complete,
+            "a result without `complete` counts as incomplete"
+        );
+    }
+
+    #[cfg(unix)]
+    fn acquire_with_complete(dir: &std::path::Path, complete: &str) -> AcquireOutput {
+        let script = write_stub_script(
+            dir,
+            &format!(r#"{{"ok": true, "account": "a", "children": [], "complete": {complete}}}"#),
+            0,
+        );
+        acquire_using(
+            "/bin/sh",
+            &script,
+            "/some/dir",
+            true,
+            10,
+            0.0,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_using_reads_the_complete_flag_and_fails_safe_on_a_bad_value() {
+        let dir = temp_dir("acquire-complete");
+        assert!(acquire_with_complete(&dir, "true").complete);
+        assert!(!acquire_with_complete(&dir, "false").complete);
+        assert!(!acquire_with_complete(&dir, r#""yes""#).complete);
     }
 
     #[cfg(unix)]

@@ -16,11 +16,17 @@ stdout and nothing else there (diagnostics go to stderr, where Rust
 doesn't parse them) so the caller's line-oriented result parsing can't
 be confused by, say, Playwright's own startup chatter:
 
-  success: {"ok": true, "account": "<name>", "children": [...]}
+  success: {"ok": true, "account": "<name>", "children": [...],
+            "complete": true|false}
   failure: {"ok": false, "kind": "config"|"auth"|"transient"|
             "rate_limited", "message": "..."}
 
 Exit code mirrors `ok`: 0 on success, 1 on failure.
+
+`complete` is true only when the walk reached the listing's end (Reddit
+returned no `after` cursor). A walk that stopped at `max_pages`, or on
+a page with no children but a cursor, is incomplete, and Rust then
+withholds its reconcile marker so unseen saves are not soft-deleted.
 """
 
 from __future__ import annotations
@@ -153,7 +159,9 @@ def _verify_login(page: Any) -> str:
 
 def _walk_saved_json(
     page: Any, name: str, max_pages: int, delay: float
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
+    """Walk the saved listing; return its children and whether the walk
+    reached the listing's end."""
     seen_ids: set[str] = set()
     children: list[dict[str, Any]] = []
     after: str | None = None
@@ -176,12 +184,14 @@ def _walk_saved_json(
                 children.append(child)
 
         after = data.get("after")
-        if not after or not data.get("children"):
-            break
+        if not after:
+            return children, True
+        if not data.get("children"):
+            return children, False
         if delay:
             time.sleep(delay)
 
-    return children
+    return children, False
 
 
 def main() -> None:
@@ -218,7 +228,7 @@ def main() -> None:
                 page.goto(_ANCHOR_URL, wait_until="load")
                 _require_login_cookie(context)
                 name = _verify_login(page)
-                children = _walk_saved_json(page, name, max_pages, delay)
+                children, complete = _walk_saved_json(page, name, max_pages, delay)
             finally:
                 context.close()
     except SystemExit:
@@ -226,7 +236,11 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - last-resort: never crash without JSON
         _fail("transient", f"reddit: acquisition failed: {exc}")
 
-    print(json.dumps({"ok": True, "account": name, "children": children}))
+    print(
+        json.dumps(
+            {"ok": True, "account": name, "children": children, "complete": complete}
+        )
+    )
     sys.exit(0)
 
 
