@@ -476,17 +476,24 @@ fn acquire_using(
             .to_string();
         return Err(script_error_to_connector_error(kind, message));
     }
+    // A success without a `children` array is a broken result, not an
+    // empty feed: reading it as empty would let the sweep delete every save.
+    let children = parsed
+        .get("children")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| {
+            ConnectorError::Transient(format!(
+                "reddit: acquisition script reported success without a children list: {last_line}"
+            ))
+        })?;
     Ok(AcquireOutput {
         account: parsed
             .get("account")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        children: parsed
-            .get("children")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+        children,
         complete: parsed
             .get("complete")
             .and_then(Value::as_bool)
@@ -1425,6 +1432,157 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_using_rejects_a_success_without_a_children_list() {
+        let dir = temp_dir("acquire-no-children");
+        for body in [
+            r#"{"ok": true, "account": "a", "complete": true}"#,
+            r#"{"ok": true, "account": "a", "children": null, "complete": true}"#,
+            r#"{"ok": true, "account": "a", "children": {}, "complete": true}"#,
+        ] {
+            let script = write_stub_script(&dir, body, 0);
+            let result = acquire_using(
+                "/bin/sh",
+                &script,
+                "/some/dir",
+                true,
+                10,
+                0.0,
+                Duration::from_secs(5),
+            );
+            assert!(
+                matches!(result, Err(ConnectorError::Transient(_))),
+                "{body}: {result:?}"
+            );
+        }
+    }
+
+    // -- The real `_walk_saved_json` in scripts/acquire.py, driven by
+    // fixture pages through a stubbed `_page_get` (no browser, no
+    // network). Reports (children kept, complete). -------------------
+
+    const WALK_DRIVER: &str = r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("acquire", sys.argv[1])
+acq = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acq)
+pages = iter(json.loads(sys.argv[3]))
+acq._page_get = lambda page, url: (200, next(pages))
+children, complete = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0)
+print(json.dumps([len(children), complete]))
+"#;
+
+    /// The interpreter for the walk tests, or `None` to skip them on a
+    /// dev machine without Python. CI must have one.
+    fn python_for_walk_tests() -> Option<&'static str> {
+        let python = find_python();
+        assert!(
+            python.is_some() || std::env::var_os("CI").is_none(),
+            "CI needs python3 for the acquire.py walk tests"
+        );
+        python
+    }
+
+    /// Runs the walk over `pages` (raw response bodies) with `max_pages`.
+    fn walk_fixture(python: &str, pages: &[&str], max_pages: u32) -> (usize, bool) {
+        let dir = temp_dir("walk");
+        let script = dir.join("acquire.py");
+        let driver = dir.join("driver.py");
+        std::fs::write(&script, ACQUIRE_SCRIPT).unwrap();
+        std::fs::write(&driver, WALK_DRIVER).unwrap();
+        let out = std::process::Command::new(python)
+            .arg("-I")
+            .arg(&driver)
+            .arg(&script)
+            .arg(max_pages.to_string())
+            .arg(serde_json::to_string(pages).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn listing_page(names: &[&str], after: Option<&str>) -> String {
+        let children: Vec<Value> = names
+            .iter()
+            .map(|n| serde_json::json!({"kind": "t3", "data": {"name": n}}))
+            .collect();
+        serde_json::json!({"kind": "Listing", "data": {"after": after, "children": children}})
+            .to_string()
+    }
+
+    const MALFORMED_PAGES: &[&str] = &[
+        "not json",
+        "null",
+        r#"{"kind": "Listing"}"#,
+        r#"{"kind": "Listing", "data": {"children": []}}"#,
+        r#"{"kind": "Listing", "data": {"after": null}}"#,
+        r#"{"kind": "Listing", "data": {"after": null, "children": {}}}"#,
+        r#"{"kind": "Listing", "data": {"after": "", "children": []}}"#,
+        r#"{"kind": "Listing", "data": {"after": null, "children": [{"data": {}}]}}"#,
+        r#"{"data": {"after": null, "children": []}}"#,
+    ];
+
+    #[test]
+    fn walk_a_malformed_first_page_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        for bad in MALFORMED_PAGES {
+            assert_eq!(walk_fixture(py, &[bad], 5), (0, false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn walk_a_malformed_page_after_a_valid_one_keeps_its_children_and_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a", "t3_b"], Some("t3_b"));
+        for bad in MALFORMED_PAGES {
+            assert_eq!(walk_fixture(py, &[&first, bad], 5), (2, false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn walk_reaching_an_explicit_null_cursor_is_complete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a", "t3_b"], Some("t3_b"));
+        let last = listing_page(&["t1_c"], None);
+        assert_eq!(walk_fixture(py, &[&first, &last], 5), (3, true));
+    }
+
+    #[test]
+    fn walk_a_well_formed_empty_terminal_listing_is_complete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let empty = listing_page(&[], None);
+        assert_eq!(walk_fixture(py, &[&empty], 5), (0, true));
+    }
+
+    #[test]
+    fn walk_stopped_by_max_pages_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a"], Some("t3_a"));
+        assert_eq!(walk_fixture(py, &[&first], 1), (1, false));
+    }
+
+    #[test]
+    fn walk_an_empty_page_with_a_cursor_is_incomplete() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = listing_page(&["t3_a"], Some("t3_a"));
+        let empty = listing_page(&[], Some("t3_x"));
+        assert_eq!(walk_fixture(py, &[&first, &empty], 5), (1, false));
     }
 
     #[cfg(unix)]

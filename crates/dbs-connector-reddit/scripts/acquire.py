@@ -23,10 +23,11 @@ be confused by, say, Playwright's own startup chatter:
 
 Exit code mirrors `ok`: 0 on success, 1 on failure.
 
-`complete` is true only when the walk reached the listing's end (Reddit
-returned no `after` cursor). A walk that stopped at `max_pages`, or on
-a page with no children but a cursor, is incomplete, and Rust then
-withholds its reconcile marker so unseen saves are not soft-deleted.
+`complete` is true only when the walk reached the listing's end: a
+well-formed Listing page with an explicitly null `after`. A walk that
+stopped at `max_pages`, on a malformed page, or on a page with no
+children but a cursor, is incomplete, and Rust then withholds its
+reconcile marker so unseen saves are not soft-deleted.
 """
 
 from __future__ import annotations
@@ -157,11 +158,46 @@ def _verify_login(page: Any) -> str:
     return str(name)
 
 
+def _parse_listing(text: str) -> tuple[list[dict[str, Any]], str | None] | None:
+    """Parse one saved-listing page into (children, after), or None when
+    the page is not a well-formed Listing: not JSON, no `data` object, no
+    `children` list, no `after` key, an `after` that is neither null nor
+    a non-empty string, or a child without a `data.name` fullname."""
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("kind") != "Listing":
+        return None
+    data = body.get("data")
+    if not isinstance(data, dict) or "after" not in data:
+        return None
+    children = data.get("children")
+    after = data["after"]
+    if not isinstance(children, list):
+        return None
+    if after is not None and not (isinstance(after, str) and after):
+        return None
+    for child in children:
+        if not isinstance(child, dict) or not isinstance(child.get("data"), dict):
+            return None
+        name = child["data"].get("name")
+        if not isinstance(name, str) or not name:
+            return None
+    return children, after
+
+
 def _walk_saved_json(
     page: Any, name: str, max_pages: int, delay: float
 ) -> tuple[list[dict[str, Any]], bool]:
     """Walk the saved listing; return its children and whether the walk
-    reached the listing's end."""
+    reached the listing's end.
+
+    Completion needs positive evidence: a well-formed page whose `after`
+    is explicitly null. A malformed page, a page with a cursor but no
+    children, or running out of `max_pages` ends the walk as incomplete,
+    keeping the children already seen.
+    """
     seen_ids: set[str] = set()
     children: list[dict[str, Any]] = []
     after: str | None = None
@@ -172,21 +208,21 @@ def _walk_saved_json(
             url += f"&after={after}"
         status, text = _page_get(page, url)
         _check_status(status, url)
-        try:
-            data = (json.loads(text) or {}).get("data") or {}
-        except ValueError:
-            _fail("transient", f"reddit: {url} returned a non-JSON body")
+        listing = _parse_listing(text)
+        if listing is None:
+            print(f"reddit: {url} returned a malformed listing", file=sys.stderr)
+            return children, False
+        page_children, after = listing
 
-        for child in data.get("children") or []:
-            fullname = (child.get("data") or {}).get("name") or ""
-            if fullname and fullname not in seen_ids:  # listings can repeat across pages
+        for child in page_children:
+            fullname = child["data"]["name"]
+            if fullname not in seen_ids:  # listings can repeat across pages
                 seen_ids.add(fullname)
                 children.append(child)
 
-        after = data.get("after")
-        if not after:
+        if after is None:
             return children, True
-        if not data.get("children"):
+        if not page_children:
             return children, False
         if delay:
             time.sleep(delay)
