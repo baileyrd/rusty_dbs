@@ -387,3 +387,45 @@ fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_stops_there() {
         .all(|l| serde_json::from_str::<Value>(l).expect("line")["status"] == "done"));
     fs::remove_dir_all(&root).expect("cleanup");
 }
+
+/// A saved comment repeats its saved post's text; both are written, not
+/// one deduped as a near copy of the other (#1661 applies to pages).
+#[test]
+fn a_saved_post_and_a_saved_comment_in_its_thread_are_both_kept() {
+    let mut post = fixture("self_post");
+    let long: String = (0..400).map(|i| format!("word{i} ")).collect();
+    post["thread"][0]["data"]["children"][0]["data"]["selftext"] = long.clone().into();
+    post["data"]["selftext"] = long.into();
+    let top = post["thread"][1]["data"]["children"][11].clone();
+    let mut comment = top.clone();
+    comment["data"]["replies"] = "".into();
+    comment["thread"] = post["thread"].clone();
+    comment["thread"][1]["data"]["children"] = serde_json::json!([top]);
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(vec![comment, post], &walks), vec![], clipped());
+    let listing = source.newest(10).expect("listing");
+
+    let root =
+        std::env::temp_dir().join(format!("dbs-pipeline-reddit-both-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (ledger, _) = Ledger::open(&root.join("raindrop/ledger.jsonl")).expect("ledger");
+    let batch = Batch {
+        out_dir: root.clone(),
+        clipped: clipped(),
+        concurrency: 1,
+        wayback_base: Url::parse("http://127.0.0.1:9/").expect("url"),
+    };
+    let summary = run(
+        listing.items,
+        &Mutex::new(ledger),
+        &NoCopies,
+        &pages,
+        &batch,
+        &CancelToken::new(),
+    )
+    .expect("run");
+    assert_eq!((summary.done, summary.skipped), (2, 0), "{summary:?}");
+    assert!(root.join("reddit/t3_1h2self.md").exists());
+    assert!(root.join("reddit/t1_c11.md").exists());
+    fs::remove_dir_all(&root).expect("cleanup");
+}

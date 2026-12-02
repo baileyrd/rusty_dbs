@@ -53,6 +53,12 @@ the session from `REDDIT_SESSION_DIR` (`--session-env`, `--headed`). The
 ledger stays `<out>/raindrop/ledger.jsonl` for every source, which is
 what dedupes across them.
 
+**Near copies (#304).** The near-copy check now applies only to fetched
+pages. A rendered document is keyed by its source's own id, and a saved
+Reddit comment repeats its saved post's text by design (J = 0.61 on a
+long self post), so both are written. Link targets, Reddit's included,
+are still checked within their source.
+
 No new third-party dependency: `dbs-pipeline` now depends on the
 in-repo `dbs-connector-reddit`.
 
