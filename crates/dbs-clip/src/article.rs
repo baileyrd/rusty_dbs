@@ -61,7 +61,7 @@ pub(crate) fn final_clean(dom: &mut Dom, roots: &[NodeId]) {
 }
 
 /// Live, unprotected elements under `roots` that match `doomed`.
-fn collect(
+pub(crate) fn collect(
     dom: &Dom,
     roots: &[NodeId],
     doomed: impl Fn(&Dom, ElementRef<'_>) -> bool,

@@ -41,10 +41,46 @@ detection is its own card (#1661).
 
 ### Fixed
 - Empty live pages fall back to the stored copy and Wayback.
-- Notes cite the resolved page without tracking parameters.
+- Notes cite the resolved page, without tracking parameters, when the
+  live page itself was clipped.
 
 ### Security
 - None.
+
+---
+
+## Clip quality fixes from knowledge batch 1 (Mill Board #1660)
+**2026-12-01**
+
+Batch 1 (#1310) clipped 18 pages. These are the clip-core faults its
+review found, each with a fixture modeled on the page, named by its
+Raindrop id.
+
+- **Boilerplate inside the article** (1903167596, 1908342527,
+  1902093857). Class patterns only catch boilerplate beside the
+  article; these sat inside it. A new pass (`boilerplate.rs`) runs after
+  the article is chosen and drops: a short link to the site's home that
+  stands alone ("← Home"); a block titled by, or short and holding, a
+  phrase ("looking for work", "preferred source on google", "about the
+  author"); and any link to Google's preferred-source page. InfoQ's
+  `author-section-full` is also caught by new class fragments. It runs
+  after selection on purpose: a scoring penalty could not remove a block
+  that sits inside the winning one.
+- **Highlights capped** (1683537766): 100 words each, 300 in all. A cut
+  highlight, or the last one kept when later ones are dropped, ends in
+  `[…]`. Highlights that fit stay verbatim.
+- **Code inside list items** (1912448825): a `pre`, or a block wrapping
+  one (GitHub's `div.highlight`), renders as a fenced block indented
+  under its item instead of being flattened into the item's line.
+- **`quality:` frontmatter** (1903071288): `thin` below
+  `THIN_WORD_FLOOR` (150) words, else `ok`; also on `Clipped::quality`.
+  Thin pages are kept, not failed.
+- **`published`** (1911036731): dbs-clip never fell back to the clip
+  date; the date came from the page itself, a daily feed's "today". A
+  page cannot be published after it was bookmarked, so a `published`
+  later than `saved` (or `clipped`) is now left empty.
+
+The volatile home feed itself is left alone, as the card asks.
 
 ---
 
