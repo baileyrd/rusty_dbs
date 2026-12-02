@@ -8,6 +8,70 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: YouTube source (Mill Board #1667, #1668)
+**2026-12-02**
+
+The third knowledge-pipeline source, as designed in
+`docs/design/knowledge-pipeline-reddit-youtube.md` §3.2 and built on
+the generalised source port (#1663). Nano's scope answers of
+2026-12-01 apply: transcripts only for allowlisted subscriptions, and
+caption-less videos are skipped and recorded (no speech-to-text).
+
+**Renderer** (`dbs_clip::youtube`, pure). `parse_json3` reads yt-dlp's
+json3 caption files; `render(video, transcript, clipped)` writes one
+note: frontmatter (`source_kind: youtube`, channel, channel_id,
+duration, `lists:`, chapters, `transcript: manual | auto | none`,
+language, `distill:`), the description, then the transcript in
+paragraphs that each open with a `[mm:ss](https://youtu.be/<id>?t=<s>)`
+anchor about once a minute, under a heading per chapter. Auto-captions
+lose the words each line repeats from the one before (a run of at least
+two words, or the whole line); manual captions are kept as written.
+
+**Liked and Watch Later** (`dbs_pipeline::youtube::YouTubeSource`).
+Lists come from `dbs-connector-youtube`'s flat extraction with the
+account's cookies (its `dump_list` is now public). A video in both is
+one note whose `lists:` names both. For each video the ledger has not
+settled, yt-dlp reads the full metadata (mapped through `dbs-research`'s
+`VideoMeta`), and the adapter picks a manual track in the video's
+language, else the `<lang>-orig` auto track; translated tracks are never
+used. A video with neither is written with `transcript: none` and
+recorded as `skipped`, reason `no_captions`, with the new ledger flag
+`incomplete`: incomplete entries are not settled, so the next run tries
+again. A failed yt-dlp call (a 429 on a track) records nothing and is
+reported, so it is never mistaken for "no captions".
+
+**Subscriptions** (`--allowlist FILE`). The channel list comes from the
+same flat extraction (`feed/channels`), each channel's latest uploads
+from `feeds/videos.xml?channel_id=…` (no Data API quota). The allowlist
+is one channel id a line, `#` comments, and every line is validated at
+load. Allowlisted channels' uploads take the transcript path; the rest
+are written once as metadata-only notes (`distill: false`, an incomplete
+skip `metadata_only`) without any yt-dlp call. A metadata-only video
+that later shows up in Liked or Watch Later gets its transcript then.
+
+**CLI.** `dbs-pipeline --source youtube --out RAW --newest N
+(--cookies FILE | --cookies-from-browser NAME) [--allowlist FILE]`
+writes `RAW/youtube/<id>.md` with its ledger at
+`RAW/youtube/ledger.jsonl`; `--ids` takes video ids (a research run's
+picks). Raindrop runs are unchanged.
+
+Known limits: a settled note's `lists:` is not updated when the video is
+later added to another list; a video without captions costs one yt-dlp
+call a run until captions appear. No new third-party dependencies:
+`roxmltree` (feeds) and `serde_json` (json3) were already in the lock.
+
+### Added
+- YouTube source for the knowledge pipeline: Liked, Watch Later and
+  allowlisted subscriptions with transcripts; other subscriptions as
+  metadata-only notes.
+- Ledger entries can be `incomplete`, which keeps them retryable.
+
+### Security
+- Cookies stay in the file or browser profile yt-dlp reads; nothing is
+  logged or written to notes or the ledger.
+
+---
+
 ## Knowledge pipeline: fall back on empty pages, record resolved URLs (Mill Board #1658, #1659)
 **2026-12-01**
 

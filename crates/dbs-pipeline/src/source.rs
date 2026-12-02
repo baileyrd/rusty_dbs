@@ -44,6 +44,11 @@ pub enum Body {
     /// Already rendered by a pure renderer in `dbs-clip`; written as is.
     /// Its `content_hash` dedupes it like a clipped page.
     Document(Clipped),
+    /// Rendered without its main content, for a reason that may pass (a
+    /// video with no captions yet) or by design (a metadata-only video).
+    /// Written, recorded as an incomplete skip with `reason`, and never
+    /// deduped or counted as done (#1667, #1668).
+    Incomplete { document: Clipped, reason: String },
 }
 
 /// A page to fetch, with what the saver added to it.
@@ -61,7 +66,7 @@ impl Item {
     pub fn link(&self) -> Option<&Link> {
         match &self.body {
             Body::Link(link) => Some(link),
-            Body::Document(_) => None,
+            Body::Document(_) | Body::Incomplete { .. } => None,
         }
     }
 }

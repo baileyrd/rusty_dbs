@@ -7,7 +7,7 @@
 //! and skip fetch and clip (#1663).
 //!
 //! Ports and adapters: [`source::Source`] (Raindrop adapter
-//! [`source::RaindropApi`]), the fetch chain [`fetch::Fetcher`] over a
+//! [`source::RaindropApi`], YouTube adapter [`youtube::YouTubeSource`]), the fetch chain [`fetch::Fetcher`] over a
 //! [`fetch::CopyStore`], the [`ledger::Ledger`], and [`runner::run`]
 //! which composes them.
 
@@ -16,3 +16,4 @@ pub mod ledger;
 pub mod plan;
 pub mod runner;
 pub mod source;
+pub mod youtube;

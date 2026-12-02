@@ -11,6 +11,12 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **YouTube knowledge source** (`dbs-pipeline --source youtube`, #1667,
+  #1668): Liked and Watch Later as one note per video with its caption
+  transcript (manual, else original-language auto), and, with
+  `--allowlist`, subscribed channels' uploads from their feeds:
+  allowlisted channels get transcripts, the rest metadata-only notes.
+  Videos without captions are recorded and retried.
 - **Source filter panel:** each source's page lists its playlists,
   subreddits, communities and tags with counts. Pick one to filter the
   tiles.

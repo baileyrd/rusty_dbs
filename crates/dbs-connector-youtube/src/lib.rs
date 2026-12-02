@@ -57,8 +57,10 @@ use dbs_core::{
 };
 use serde_json::Value;
 
-const WATCH_LATER: (&str, &str) = ("watch-later", "https://www.youtube.com/playlist?list=WL");
-const LIKED: (&str, &str) = ("liked", "https://www.youtube.com/playlist?list=LL");
+/// The Watch Later list's `(label, url)`.
+pub const WATCH_LATER: (&str, &str) = ("watch-later", "https://www.youtube.com/playlist?list=WL");
+/// The Liked list's `(label, url)`.
+pub const LIKED: (&str, &str) = ("liked", "https://www.youtube.com/playlist?list=LL");
 const HISTORY: (&str, &str) = ("watch-history", ":ythistory");
 
 const ENTRY_FIELDS: &[&str] = &[
@@ -211,8 +213,13 @@ impl YouTubeConnector {
         serde_json::from_str(stdout.trim()).map_err(|e| format!("invalid JSON output: {e}"))
     }
 
-    /// One list's (title, non-null entries).
-    fn dump_list(
+    /// One list's (title, non-null entries), from a flat extraction:
+    /// metadata only (`id`, `title`, `channel`, ...), no media. Also used
+    /// by the knowledge pipeline's YouTube source (`dbs-pipeline`, #1667).
+    ///
+    /// # Errors
+    /// yt-dlp could not run, failed, timed out, or printed bad JSON.
+    pub fn dump_list(
         &self,
         label: &str,
         source_url: &str,

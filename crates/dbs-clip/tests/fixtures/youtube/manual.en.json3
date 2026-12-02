@@ -1,0 +1,8 @@
+{"wireMagic":"pb3","pens":[{}],"wsWinStyles":[{}],"wpWinPositions":[{}],"events":[
+{"tStartMs":0,"dDurationMs":2500,"segs":[{"utf8":"Welcome back."}]},
+{"tStartMs":2500,"dDurationMs":3000,"segs":[{"utf8":"Today: why cron\nstill wins."}]},
+{"tStartMs":5500,"dDurationMs":1000,"segs":[{"utf8":"Go."}]},
+{"tStartMs":6500,"dDurationMs":1000,"segs":[{"utf8":"Go."}]},
+{"tStartMs":61000,"dDurationMs":4000,"segs":[{"utf8":"A cron line is easy to read."}]},
+{"tStartMs":3725000,"dDurationMs":4000,"segs":[{"utf8":"Thanks for watching."}]}
+]}

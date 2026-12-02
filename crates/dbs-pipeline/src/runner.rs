@@ -143,6 +143,17 @@ fn process<C: CopyStore + ?Sized>(
             let base = entry(item, Status::Skipped);
             settle_clipped(item, doc, base, &mut *lock(ledger)?, batch)
         }
+        Body::Incomplete { document, reason } => {
+            write_note(&batch.out_dir, &item.key, &document.markdown())?;
+            let skipped = Entry {
+                incomplete: true,
+                ..entry(item, Status::Skipped)
+            };
+            let skipped = skipped
+                .reason(reason.clone())
+                .hash(document.content_hash.clone());
+            record(&mut *lock(ledger)?, skipped)
+        }
     }
 }
 
@@ -283,6 +294,7 @@ fn entry(item: &Item, status: Status) -> Entry {
         at: Utc::now(),
         reason: None,
         duplicate_of: None,
+        incomplete: false,
     }
 }
 

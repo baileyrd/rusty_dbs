@@ -53,7 +53,7 @@ pub fn plan(ledger: &mut Ledger, listing: &Listing) -> Vec<Planned> {
         .map(|item| {
             let link = match &item.body {
                 Body::Link(link) => Some(&link.url),
-                Body::Document(_) => None,
+                Body::Document(_) | Body::Incomplete { .. } => None,
             };
             let action = if ledger.is_settled(&item.key) {
                 Action::AlreadySettled

@@ -9,7 +9,7 @@
 //! A crash can leave at most one torn last line; loading skips it (and
 //! reports it), and the next append starts on a fresh line.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -27,7 +27,8 @@ pub enum Status {
     Done,
     /// Every fetch path failed, or clipping failed; retried next run.
     Failed,
-    /// Deliberately not clipped (duplicate, PDF, invalid link); final.
+    /// Deliberately not clipped (duplicate, PDF, invalid link); final,
+    /// unless the entry is [`Entry::incomplete`].
     Skipped,
 }
 
@@ -62,6 +63,11 @@ pub struct Entry {
         skip_serializing_if = "Option::is_none"
     )]
     pub duplicate_of: Option<ItemKey>,
+    /// A skipped item whose note was written without its main content
+    /// (a video with no captions yet, a metadata-only video; #1667,
+    /// #1668): not settled, so a later run that can do better retries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// What loading found.
@@ -77,6 +83,8 @@ pub struct Ledger {
     /// `None` for a read-only (dry-run) ledger.
     file: Option<File>,
     settled: HashMap<ItemKey, Status>,
+    /// Keys whose latest entry is [`Entry::incomplete`].
+    incomplete: HashSet<ItemKey>,
     /// Normalised URL to the key that owns it (done, or claimed this run).
     url_owner: HashMap<String, ItemKey>,
     /// Body hash to the done key that has it.
@@ -119,6 +127,7 @@ impl Ledger {
         let mut ledger = Ledger {
             file: None,
             settled: HashMap::new(),
+            incomplete: HashSet::new(),
             url_owner: HashMap::new(),
             hash_owner: HashMap::new(),
         };
@@ -140,6 +149,11 @@ impl Ledger {
     /// can still be tried.
     fn apply(&mut self, entry: &Entry) {
         self.settled.insert(entry.key.clone(), entry.status);
+        if entry.incomplete {
+            self.incomplete.insert(entry.key.clone());
+        } else {
+            self.incomplete.remove(&entry.key);
+        }
         if entry.status == Status::Failed {
             self.url_owner.retain(|_, owner| *owner != entry.key);
         }
@@ -165,9 +179,18 @@ impl Ledger {
         }
     }
 
-    /// Done and skipped keys are final; failed ones are retried.
+    /// Done and skipped keys are final; failed and incomplete ones are
+    /// retried.
     pub fn is_settled(&self, key: &ItemKey) -> bool {
-        matches!(self.settled.get(key), Some(Status::Done | Status::Skipped))
+        let done_or_skipped = matches!(self.settled.get(key), Some(Status::Done | Status::Skipped));
+        done_or_skipped && !self.incomplete.contains(key)
+    }
+
+    /// Whether any entry names `key`: enough for an item that can only
+    /// ever be written incomplete (a metadata-only video), which is
+    /// therefore written once.
+    pub fn is_known(&self, key: &ItemKey) -> bool {
+        self.settled.contains_key(key)
     }
 
     /// The key that already owns this URL (done earlier, or claimed this
@@ -448,6 +471,7 @@ mod tests {
                 .to_utc(),
             reason: None,
             duplicate_of: None,
+            incomplete: false,
         };
         let line = serde_json::to_string(&entry).expect("json");
         assert_eq!(
@@ -481,6 +505,20 @@ mod tests {
             let line = format!(r#"{{"key":{bad},"status":"done","at":"2026-11-24T08:00:00Z"}}"#);
             assert!(serde_json::from_str::<Entry>(&line).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_incomplete_skip_is_known_but_not_settled_until_done() {
+        let video: ItemKey = "youtube/dQw4w9WgXcQ".parse().expect("key");
+        let skipped = r#"{"key":"youtube/dQw4w9WgXcQ","status":"skipped","content_hash":"a","at":"2026-12-02T08:00:00Z","reason":"no_captions","incomplete":true}"#;
+        let (ledger, _) = Ledger::replay(skipped);
+        assert!(ledger.is_known(&video));
+        assert!(!ledger.is_settled(&video));
+        assert_eq!(ledger.hash_owner(&k(1), "a"), None);
+        let done = r#"{"key":"youtube/dQw4w9WgXcQ","status":"done","content_hash":"b","at":"2026-12-02T09:00:00Z"}"#;
+        let (ledger, _) = Ledger::replay(&format!("{skipped}\n{done}"));
+        assert!(ledger.is_settled(&video));
+        assert!(!Ledger::replay("").0.is_known(&video));
     }
 
     #[test]

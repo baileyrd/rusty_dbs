@@ -25,6 +25,9 @@
 //! * Frontmatter strings are quoted YAML and tags are a list; heading
 //!   permalinks (`#`, `¶`) and `data:` images are dropped.
 //!
+//! [`youtube`] renders a video and its captions (#1667); it shares the
+//! frontmatter helpers and content hash with [`clip`].
+//!
 //! # Batch 1 fixes (Mill Board #1660)
 //!
 //! * Boilerplate that sits inside the article (a home link, a job-search
@@ -45,6 +48,7 @@ mod markdown;
 mod metadata;
 mod patterns;
 mod score;
+pub mod youtube;
 
 use std::fmt;
 
