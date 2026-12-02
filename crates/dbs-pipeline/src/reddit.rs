@@ -27,11 +27,12 @@
 //! * A save whose thread could not be read for a reason that may pass
 //!   (a malformed answer) holds the frontier: it and everything newer is
 //!   left for the next run. A thread Reddit will not serve (404, or 403
-//!   for a private subreddit) is rejected and passed over, or one such
-//!   save would stop the walk for good.
+//!   for a private subreddit) is rendered from the saved listing alone
+//!   (the post or comment, no thread), so it settles like any save.
 //!
 //! A saved link post also yields its target page as a [`Body::Link`]
-//! item keyed `<fullname>-link`, which the runner fetches, clips and
+//! item keyed `<fullname>-link`, queued just before the thread so it is
+//! always settled when the thread is, which the runner fetches, clips and
 //! dedupes by URL against Raindrop like any bookmark. Reddit-hosted
 //! targets (images, videos, galleries, crossposts) are the thread itself
 //! and are not fetched.
@@ -206,19 +207,21 @@ fn items_from(child: &Value, clipped: NaiveDate) -> Result<Vec<Item>, Rejected> 
         key: Some(key.clone()),
         reason,
     };
-    if let Some(error) = child.get("thread_error").and_then(Value::as_str) {
-        return Err(reject(format!("thread not fetched: {error}")));
-    }
-    let raw = child
-        .get("thread")
-        .ok_or_else(|| reject("thread not fetched".to_string()))?;
-    let thread = parse_thread(child, raw).map_err(reject)?;
-    let mut items = vec![Item {
-        key: key.clone(),
-        saved: None,
-        tags: tags(&thread.post),
-        body: Body::Document(reddit::render(&thread, clipped)),
-    }];
+    let thread = match child.get("thread") {
+        Some(raw) => parse_thread(child, raw).map_err(reject)?,
+        None if thread_gone(child) => thread_from_saved(child).map_err(reject)?,
+        None => {
+            let error = child.get("thread_error").and_then(Value::as_str);
+            return Err(reject(format!(
+                "thread not fetched: {}",
+                error.unwrap_or("no thread in the walk")
+            )));
+        }
+    };
+    // The target first: the runner takes items in order and finishes
+    // every item it took, so whenever the thread is in the ledger (and
+    // so a stop point) its target is too.
+    let mut items = Vec::new();
     if let Some(link) = target_link(&thread) {
         let link_key = ItemKey::new(SourceKind::Reddit, &format!("{name}-link"))
             .map_err(|e| reject(e.to_string()))?;
@@ -233,6 +236,12 @@ fn items_from(child: &Value, clipped: NaiveDate) -> Result<Vec<Item>, Rejected> 
             }),
         });
     }
+    items.push(Item {
+        key,
+        saved: None,
+        tags: tags(&thread.post),
+        body: Body::Document(reddit::render(&thread, clipped)),
+    });
     Ok(items)
 }
 
@@ -262,7 +271,11 @@ pub fn parse_thread(saved: &Value, raw: &Value) -> Result<Thread, String> {
         .pointer("/0/data/children/0")
         .ok_or("thread has no post")?;
     let post = parse_post(post_child)?;
-    let comments = parse_comments(raw.pointer("/1/data/children"));
+    let listing = raw
+        .pointer("/1/data/children")
+        .filter(|children| children.is_array())
+        .ok_or("thread has no comment listing")?;
+    let comments = parse_comments(Some(listing));
     let name = saved
         .pointer("/data/name")
         .and_then(Value::as_str)
@@ -286,6 +299,44 @@ pub fn parse_thread(saved: &Value, raw: &Value) -> Result<Thread, String> {
         post,
         focus: Focus::Comment {
             ancestors: path,
+            comment,
+            permalink,
+        },
+    })
+}
+
+/// The thread of a save Reddit will not serve (deleted, private
+/// subreddit), built from the saved listing alone: the post, or the
+/// comment with what the listing says of its post. No other comments.
+fn thread_from_saved(saved: &Value) -> Result<Thread, String> {
+    let record = record_from_child(saved, "").ok_or("save has no fullname")?;
+    if text(&record, "item_type") == "post" {
+        return Ok(Thread {
+            post: parse_post(saved)?,
+            focus: Focus::Post {
+                comments: Vec::new(),
+            },
+        });
+    }
+    let comment = parse_comment(saved).ok_or("save is neither a post nor a comment")?;
+    let data = saved.get("data").unwrap_or(&Value::Null);
+    let post = Post {
+        id: text(data, "link_id"),
+        subreddit: text(&record, "subreddit"),
+        author: text(data, "link_author"),
+        title: text(data, "link_title"),
+        score: 0,
+        created: None,
+        permalink: url_field(data, "link_permalink").ok_or("saved comment has no post link")?,
+        link: None,
+        flair: String::new(),
+        selftext: String::new(),
+    };
+    let permalink = url_field(&record, "permalink").ok_or("saved comment has no permalink")?;
+    Ok(Thread {
+        post,
+        focus: Focus::Comment {
+            ancestors: Vec::new(),
             comment,
             permalink,
         },

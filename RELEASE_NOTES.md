@@ -38,9 +38,12 @@ recently settled thread keys, so unsaving one does not force a full walk.
 A walk that reached neither a known save nor the feed's end is refused
 whole. A save whose thread may come back (malformed answer) holds the
 frontier for the next run; one Reddit will not serve (404, or 403 for a
-private subreddit) is rejected and passed over. A link post's target that
-fails to fetch is recorded failed but is not retried once the frontier
-has passed it; its thread note is kept.
+private subreddit) is rendered from the saved listing alone and settles
+like any save. A malformed comment listing is refused, not read as no
+comments. A link post's target is queued before its thread, so it is
+always settled when the thread is; a target whose whole fetch chain
+fails is recorded failed and not retried once the frontier passes it
+(the thread note keeps its URL in `link:`).
 A link post's target is a second item (`t3_…-link`) fetched and clipped
 like a bookmark and deduped by URL against Raindrop; Reddit-hosted
 targets are not fetched. `by_ids` waits for R2 (the data export).

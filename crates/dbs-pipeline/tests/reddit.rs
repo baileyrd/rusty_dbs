@@ -110,6 +110,7 @@ fn keys(items: &[Item]) -> Vec<String> {
 fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
     let mut broken = fixture("self_post");
     broken["data"]["name"] = "t3_newest".into();
+    drop_thread(&mut broken);
     broken["thread_error"] = "HTTP 404".into();
     broken["thread_gone"] = true.into();
     let children = vec![
@@ -135,13 +136,15 @@ fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
         keys(&listing.items),
         [
             "reddit/t3_1h2self",
-            "reddit/t3_5link",
             "reddit/t3_5link-link",
+            "reddit/t3_5link",
             "reddit/t1_saved1",
         ]
     );
     assert!(matches!(listing.items[0].body, Body::Document(_)));
-    let link = listing.items[2].link().expect("the target is a link item");
+    let link = listing.items[1]
+        .link()
+        .expect("the target, queued before its thread");
     assert_eq!(
         link.url.as_str(),
         "https://example.com/rust-ownership?utm_source=reddit"
@@ -153,12 +156,61 @@ fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
     );
 
     let listing = source.newest(10).expect("listing");
-    assert_eq!(listing.rejected.len(), 1);
-    assert_eq!(
-        listing.rejected[0].key,
-        Some("reddit/t3_newest".parse().expect("key"))
+    assert!(listing.rejected.is_empty(), "{:?}", listing.rejected);
+    let gone = listing.items.last().expect("the gone save");
+    assert_eq!(gone.key.to_string(), "reddit/t3_newest");
+    let Body::Document(note) = &gone.body else {
+        panic!("a thread-less note");
+    };
+    assert!(
+        note.body.contains("push while iterating"),
+        "the post text is kept"
     );
-    assert!(listing.rejected[0].reason.contains("HTTP 404"));
+    assert!(!note.body.contains("## Top comments"));
+}
+
+fn drop_thread(child: &mut Value) {
+    child.as_object_mut().expect("object").remove("thread");
+}
+
+#[test]
+fn a_saved_comment_whose_thread_is_gone_keeps_the_comment() {
+    let mut comment = fixture("comment");
+    drop_thread(&mut comment);
+    comment["thread_gone"] = true.into();
+    comment["data"]["link_title"] = "Async runtimes compared".into();
+    comment["data"]["link_author"] = "ferris".into();
+    comment["data"]["link_permalink"] = "https://www.reddit.com/r/rust/comments/9qctx/slug/".into();
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(vec![comment], &walks), vec![], clipped());
+    let listing = source.newest(1).expect("listing");
+    let Body::Document(note) = &listing.items[0].body else {
+        panic!("a note");
+    };
+    assert!(note.title.contains("Async runtimes compared"));
+    assert!(note.body.contains("**pick by ecosystem**"));
+}
+
+#[test]
+fn a_malformed_comment_listing_is_not_read_as_no_comments() {
+    for bad in [
+        Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({"data": {"children": {}}}),
+    ] {
+        let mut child = fixture("self_post");
+        child["thread"][1] = bad.clone();
+        let thread = child["thread"].clone();
+        let err = parse_thread(&child, &thread).expect_err("malformed");
+        assert!(err.contains("comment listing"), "{bad}: {err}");
+    }
+    let mut empty = fixture("self_post");
+    empty["thread"][1]["data"]["children"] = serde_json::json!([]);
+    let thread = empty["thread"].clone();
+    assert!(
+        parse_thread(&empty, &thread).is_ok(),
+        "an empty listing is fine"
+    );
 }
 
 #[test]
@@ -185,6 +237,7 @@ fn a_thread_that_may_come_back_holds_the_frontier() {
         .expect("thread");
     flaky["thread_error"] = "malformed thread JSON".into();
     let mut gone = fixture("self_post");
+    drop_thread(&mut gone);
     gone["data"]["name"] = "t3_private".into();
     gone["thread_error"] = "HTTP 403".into();
     gone["thread_gone"] = true.into();
@@ -195,13 +248,16 @@ fn a_thread_that_may_come_back_holds_the_frontier() {
 
     let listing = source.newest(10).expect("listing");
 
-    assert_eq!(keys(&listing.items), ["reddit/t3_1h2self"]);
+    assert_eq!(
+        keys(&listing.items),
+        ["reddit/t3_1h2self", "reddit/t3_private"]
+    );
     let rejected: Vec<String> = listing
         .rejected
         .iter()
         .filter_map(|r| r.key.as_ref().map(ToString::to_string))
         .collect();
-    assert_eq!(rejected, ["reddit/t3_private", "reddit/t3_5link"]);
+    assert_eq!(rejected, ["reddit/t3_5link"]);
     assert_eq!(
         listing.warnings,
         [
