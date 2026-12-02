@@ -34,6 +34,12 @@ const NEGATIVE: &[&str] = &[
     "related",
     "recommended",
     "popular",
+    // Author boxes after the article (InfoQ's `author-section-full`, #1660).
+    "author-section",
+    "author-bio",
+    "author-box",
+    "authorbox",
+    "about-author",
 ];
 
 /// Class/id fragments that mark article content.
@@ -175,6 +181,8 @@ mod tests {
         assert!(!is_negative("article-body"));
         assert!(is_positive("entry-content"));
         assert!(!is_negative(""));
+        assert!(is_negative("author-section-full"));
+        assert!(!is_negative("author"));
     }
 
     #[test]

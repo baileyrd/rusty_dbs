@@ -93,6 +93,21 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Knowledge pipeline** (`dbs-pipeline`, #1658, #1659): a live page that
+  clips to nothing (a JS-only x.com post) now falls back to Raindrop's
+  stored copy, then Wayback. The ledger records where a redirected link
+  landed (`resolved_url`, without `shem`/`utm_*`). When the live page
+  itself was clipped, the note cites it and a second link that lands on
+  the same page settles as a duplicate.
+- **Reddit backup no longer soft-deletes old saves** (Mill Board #1662):
+  a saved walk withholds its reconcile marker unless it reached the end of
+  the listing (not stopped by `max_pages`) and returned fewer than 990
+  items, since Reddit's ~1,000-item listing cap may have hidden older saves.
+- **Clip quality from batch 1** (`dbs-clip`, #1660): in-article
+  boilerplate (home link, job banner, "preferred source" line, author
+  box) is dropped; highlights are capped with the cut marked `[…]`;
+  code inside list items stays fenced; short bodies get `quality: thin`;
+  a `published` date later than the bookmark is left empty.
 - Browser login capture works. The YouTube, Reddit and Skool login
   buttons open a browser, save the session when you close it, and set
   the connector's key. `dbs capture` does the same on a desktop for

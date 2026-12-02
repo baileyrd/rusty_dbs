@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<!-- Modeled on Raindrop 1903167596 (brennenputh.me, "Websites Should Be Printable"), trimmed. -->
+<html lang="en">
+<head>
+  <title>Websites Should Be Printable</title>
+  <meta property="og:site_name" content="Brennen Puth">
+</head>
+<body>
+<main>
+  <div class="container">
+<a href="/">← Home</a>
+<h2 class="title">
+  Websites Should Be Printable
+</h2>
+<p class="subtitle">2026-10-24</p>
+
+<details class="job-search">
+  <summary>I'm looking for work! (click to expand)</summary>
+  <div>
+    <p>
+      I'm currently looking for work in the northeastern US.
+      Email me if you need someone like me on your team, or you know someone who does.
+    </p>
+  </div>
+</details>
+
+<p>I read a lot of printed papers these days. While I enjoy reading on a laptop as much as the next guy, marking up a printed document engages me better.</p>
+<p>Luckily for me, printed documents were a major focus of web design a while ago. You can print any webpage you like, by hitting CTRL-P and hoping your printer driver decides to cooperate today.</p>
+<h3 id="making-things-printable">Making Things Printable</h3>
+<p>CSS has selectors to allow styling specifically printed content, and they can be useful. Here's my print-related snippet for this page now:</p>
+<pre><code data-lang="css">@media print {
+  .noPrint {
+    display: none;
+  }
+}</code></pre>
+  </div>
+</main>
+</body>
+</html>

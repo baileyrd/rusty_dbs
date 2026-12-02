@@ -134,6 +134,7 @@ mod tests {
             frontmatter: "---\n---\n".into(),
             body: "b".into(),
             content_hash: "h".into(),
+            quality: dbs_clip::Quality::Ok,
         };
         let listing = Listing {
             items: vec![Item {

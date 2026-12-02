@@ -8,6 +8,82 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: fall back on empty pages, record resolved URLs (Mill Board #1658, #1659)
+**2026-12-01**
+
+Knowledge batch 1 (#1310) showed two gaps in `dbs-pipeline`.
+
+**JS-only pages never reached the fallbacks.** 1911641090 (a share.google
+link to an x.com post) got a 200 with an empty shell, clipped to nothing
+and was recorded as failed. The fetch chain moved on only when a fetch
+errored. Now `Fetcher::fetch` takes an `accept` step, and the runner
+clips inside it: a page with no article counts as that path failing, so
+the chain goes on to Raindrop's stored copy, then Wayback. When every
+path is empty the reason names all three. PDF and duplicate handling are
+unchanged.
+
+**Redirected links kept their share link and tracking parameter.** The
+ledger now has an optional `resolved_url`: where the live link landed,
+with `utm_*`, `shem` (Google's share marker), `srsltid` and similar
+trackers removed by the same list URL dedupe uses. It is recorded even
+when the live page clipped to nothing and a fallback supplied the text,
+but then it is only a note: a redirect to a login or consent page is not
+the article. When the live page itself was clipped, the note's `source:`
+cites it and the done entry owns it next to its link, so a second link
+that lands on the same page settles as `duplicate: same resolved URL`.
+Only a done owner counts; an in-flight claim whose fetch may still fail
+does not. Old ledger lines without the field load as before.
+
+Known case, out of scope here: 1911641090 (x.com) and 1912172691
+(hermes-ai.net) report the same news. Once the x.com post clips they
+are near-duplicates that neither URL nor body-hash dedupe catches. That
+detection is its own card (#1661).
+
+### Fixed
+- Empty live pages fall back to the stored copy and Wayback.
+- Notes cite the resolved page, without tracking parameters, when the
+  live page itself was clipped.
+
+### Security
+- None.
+
+---
+
+## Clip quality fixes from knowledge batch 1 (Mill Board #1660)
+**2026-12-01**
+
+Batch 1 (#1310) clipped 18 pages. These are the clip-core faults its
+review found, each with a fixture modeled on the page, named by its
+Raindrop id.
+
+- **Boilerplate inside the article** (1903167596, 1908342527,
+  1902093857). Class patterns only catch boilerplate beside the
+  article; these sat inside it. A new pass (`boilerplate.rs`) runs after
+  the article is chosen and drops: a short link to the site's home that
+  stands alone ("← Home"); a block titled by, or short and holding, a
+  phrase ("looking for work", "preferred source on google", "about the
+  author"); and any link to Google's preferred-source page. InfoQ's
+  `author-section-full` is also caught by new class fragments. It runs
+  after selection on purpose: a scoring penalty could not remove a block
+  that sits inside the winning one.
+- **Highlights capped** (1683537766): 100 words each, 300 in all. A cut
+  highlight, or the last one kept when later ones are dropped, ends in
+  `[…]`. Highlights that fit stay verbatim.
+- **Code inside list items** (1912448825): a `pre`, or a block wrapping
+  one (GitHub's `div.highlight`), renders as a fenced block indented
+  under its item instead of being flattened into the item's line.
+- **`quality:` frontmatter** (1903071288): `thin` below
+  `THIN_WORD_FLOOR` (150) words, else `ok`; also on `Clipped::quality`.
+  Thin pages are kept, not failed.
+- **`published`** (1911036731): dbs-clip never fell back to the clip
+  date; the date came from the page itself, a daily feed's "today". A
+  page cannot be published after it was bookmarked, so a `published`
+  later than `saved` (or `clipped`) is now left empty.
+
+The volatile home feed itself is left alone, as the card asks.
+
+---
+
 ## Browser login capture works, and the server stops flashing windows
 **2026-11-27**
 

@@ -19,7 +19,7 @@ use dbs_core::{CancelToken, ManagedHttpClient};
 use url::Url;
 
 use crate::fetch::{Content, CopyStore, Fetched, Fetcher};
-use crate::ledger::{Entry, Ledger, Status};
+use crate::ledger::{clean_url, Entry, Ledger, Status};
 use crate::source::{Body, Item, ItemKey, Link};
 
 /// Settings for one batch.
@@ -50,6 +50,13 @@ pub struct Summary {
 enum Outcome {
     Recorded(Status),
     AlreadySettled,
+}
+
+/// What a fetch path's content became.
+enum Page {
+    /// Recorded as such, not clipped.
+    Pdf,
+    Clipped(Clipped),
 }
 
 /// Runs the batch. `pages` makes one page client per worker.
@@ -133,7 +140,8 @@ fn process<C: CopyStore + ?Sized>(
     match &item.body {
         Body::Link(link) => process_link(item, link, fetcher, ledger, batch),
         Body::Document(doc) => {
-            settle_clipped(item, doc, entry(item, Status::Skipped), ledger, batch)
+            let base = entry(item, Status::Skipped);
+            settle_clipped(item, doc, base, &mut *lock(ledger)?, batch)
         }
     }
 }
@@ -152,39 +160,62 @@ fn process_link<C: CopyStore + ?Sized>(
             return record(&mut ledger, entry);
         }
     }
-    let entry = match fetcher.fetch(&item.key, &link.url) {
-        Err(failure) => entry(item, Status::Failed).reason(failure.to_string()),
-        Ok(fetched) => return settle_fetched(item, link, fetched, ledger, batch),
-    };
-    record(&mut *lock(ledger)?, entry)
+    let fetched = fetcher.fetch(&item.key, &link.url, |path, resolved, content| {
+        prepare(item, link, path, resolved, content, batch.clipped)
+    });
+    match fetched {
+        Ok(fetched) => settle(item, fetched, ledger, batch),
+        Err(failure) => {
+            let entry = entry(item, Status::Failed)
+                .resolved(failure.resolved.as_ref())
+                .reason(failure.to_string());
+            record(&mut *lock(ledger)?, entry)
+        }
+    }
 }
 
-fn settle_fetched(
+/// Clips one path's content. A page with no article is refused, so the
+/// fetch chain tries the next path.
+fn prepare(
     item: &Item,
     link: &Link,
-    fetched: Fetched,
-    ledger: &Mutex<Ledger>,
-    batch: &Batch,
-) -> io::Result<Outcome> {
-    let base = entry(item, Status::Skipped).path(fetched.path);
-    let html = match fetched.content {
-        Content::Pdf => return record(&mut *lock(ledger)?, base.reason("pdf".to_string())),
+    path: FetchPath,
+    resolved: Option<&Url>,
+    content: Content,
+    clipped: NaiveDate,
+) -> Result<Page, String> {
+    let html = match content {
+        Content::Pdf => return Ok(Page::Pdf),
         Content::Html(html) => html,
         Content::Text(text) => text_to_html(&text),
     };
-    let meta = source_meta(item, link, &fetched.url, fetched.path, batch.clipped);
-    let clipped = match clip(&html, &meta) {
-        Ok(c) => c,
-        Err(ClipError::NoContent) => {
-            let failed = Entry {
-                status: Status::Failed,
-                ..base
-            };
-            let reason = format!("{} page had no article content", fetched.path);
-            return record(&mut *lock(ledger)?, failed.reason(reason));
-        }
+    let meta = source_meta(item, link, resolved, path, clipped);
+    match clip(&html, &meta) {
+        Ok(c) => Ok(Page::Clipped(c)),
+        Err(ClipError::NoContent) => Err("page had no article content".to_string()),
+    }
+}
+
+fn settle(
+    item: &Item,
+    fetched: Fetched<Page>,
+    ledger: &Mutex<Ledger>,
+    batch: &Batch,
+) -> io::Result<Outcome> {
+    let resolved = fetched.resolved.as_ref();
+    let base = entry(item, Status::Skipped)
+        .path(fetched.path)
+        .resolved(resolved);
+    let clipped = match fetched.content {
+        Page::Pdf => return record(&mut *lock(ledger)?, base.reason("pdf".to_string())),
+        Page::Clipped(c) => c,
     };
-    settle_clipped(item, &clipped, base, ledger, batch)
+    let mut ledger = lock(ledger)?;
+    let landed = resolved.filter(|_| fetched.path == FetchPath::Live);
+    if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(&item.key, url)) {
+        return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
+    }
+    settle_clipped(item, &clipped, base, &mut ledger, batch)
 }
 
 /// Writes a clipped page or a rendered document unless another done
@@ -193,14 +224,12 @@ fn settle_clipped(
     item: &Item,
     clipped: &Clipped,
     base: Entry,
-    ledger: &Mutex<Ledger>,
+    ledger: &mut Ledger,
     batch: &Batch,
 ) -> io::Result<Outcome> {
     let hash = clipped.content_hash.clone();
-    let mut ledger = lock(ledger)?;
     if let Some(owner) = ledger.hash_owner(&item.key, &hash) {
-        let entry = base.duplicate(owner, "same content").hash(hash);
-        return record(&mut ledger, entry);
+        return record(ledger, base.duplicate(owner, "same content").hash(hash));
     }
     write_note(&batch.out_dir, &item.key, &clipped.markdown())?;
     let done = Entry {
@@ -208,25 +237,25 @@ fn settle_clipped(
         ..base
     }
     .hash(hash);
-    record(&mut ledger, done)
+    record(ledger, done)
 }
 
-/// The note's `source:` is the saved link, except after a live redirect
-/// (share.google), where the page actually read is the useful link.
+/// The note's `source:` is where the live link landed when that page was
+/// clipped (share.google resolves to the real post), else the saved link: a
+/// fallback after a login or consent redirect must not cite the redirect.
+/// Tracking parameters are removed either way.
 fn source_meta(
     item: &Item,
     link: &Link,
-    fetched_url: &Url,
+    resolved: Option<&Url>,
     path: FetchPath,
     clipped: NaiveDate,
 ) -> SourceMeta {
-    let source = if path == FetchPath::Live {
-        fetched_url
-    } else {
-        &link.url
-    };
     SourceMeta {
-        source: source.clone(),
+        source: clean_url(match (path, resolved) {
+            (FetchPath::Live, Some(url)) => url,
+            _ => &link.url,
+        }),
         clipped,
         fetch_path: path,
         key: Some(item.key.clone()),
@@ -248,6 +277,7 @@ fn entry(item: &Item, status: Status) -> Entry {
         key: item.key.clone(),
         status,
         url: item.link().map(|l| l.url.to_string()),
+        resolved_url: None,
         fetch_path: None,
         content_hash: None,
         at: Utc::now(),
@@ -260,6 +290,13 @@ impl Entry {
     fn reason(self, reason: String) -> Self {
         Entry {
             reason: Some(reason),
+            ..self
+        }
+    }
+
+    fn resolved(self, url: Option<&Url>) -> Self {
+        Entry {
+            resolved_url: url.map(|u| clean_url(u).to_string()),
             ..self
         }
     }

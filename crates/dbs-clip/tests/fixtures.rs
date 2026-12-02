@@ -6,9 +6,16 @@
 //! The fixtures are hand-made, modeled on the real pages' structure, so
 //! the expected output is stable and the files stay small. The batch's
 //! own fetched pages are captured by the first batch run (#1310).
+//!
+//! The batch-1 fixtures (#1660) are modeled on the pages batch 1 got
+//! wrong, named by Raindrop id. The brennenputh.me and InfoQ ones keep
+//! those sites' markup; MarkTechPost refuses automated fetches, so its
+//! "preferred source" line is shown in both forms such sites use.
 
 use chrono::NaiveDate;
-use dbs_clip::{clip, ClipError, Clipped, FetchPath, ItemKey, SourceKind, SourceMeta, Url};
+use dbs_clip::{
+    clip, ClipError, Clipped, FetchPath, ItemKey, Quality, SourceKind, SourceMeta, Url,
+};
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}.html", env!("CARGO_MANIFEST_DIR"));
@@ -68,6 +75,7 @@ highlights:
   - \"the owner decides when the value is dropped\"
 fetch_path: live
 content_hash: {}
+quality: thin
 ---
 ",
         clipped.content_hash
@@ -263,5 +271,118 @@ fn frontmatter_names_the_source_and_keeps_raindrop_id_for_raindrop_only() {
     assert!(
         fm.contains("source_kind:\nsource_id:\nraindrop_id:\n"),
         "{fm}"
+    );
+}
+
+#[test]
+fn home_link_and_job_banner_are_dropped_1903167596() {
+    let body = clip_fixture(
+        "printable_job_banner",
+        "https://brennenputh.me/blog/printable-websites/",
+    )
+    .body;
+    assert!(
+        body.starts_with("## Websites Should Be Printable\n\n2026-10-24\n\nI read"),
+        "{body}"
+    );
+    assert_contains_all(
+        &body,
+        &["### Making Things Printable", "```\n@media print {"],
+    );
+    assert_contains_none(&body, &["Home", "looking for work", "Email me"]);
+}
+
+#[test]
+fn preferred_source_line_is_dropped_1908342527() {
+    let body = clip_fixture(
+        "preferred_source",
+        "https://www.marktechpost.com/2026/11/meet-leann/",
+    )
+    .body;
+    assert_contains_all(
+        &body,
+        &[
+            "LEANN is a vector index",
+            "latency low enough for a laptop.",
+        ],
+    );
+    assert_contains_none(
+        &body,
+        &[
+            "preferred source",
+            "google.com/preferences",
+            "Google preferred",
+        ],
+    );
+}
+
+#[test]
+fn author_box_footer_is_dropped_1902093857() {
+    let body = clip_fixture(
+        "infoq_author_box",
+        "https://www.infoq.com/news/2026/10/google-argon-optimizes-adk/",
+    )
+    .body;
+    assert!(body.ends_with("those copies compound.\n"), "{body}");
+    assert_contains_none(&body, &["About the Author", "Sergio", "Show more"]);
+}
+
+#[test]
+fn code_in_list_items_stays_fenced_1912448825() {
+    let body = clip_fixture(
+        "github_list_code",
+        "https://github.com/example/ontology-kit",
+    )
+    .body;
+    assert_contains_all(
+        &body,
+        &[
+            "1. Install the package:\n    ```\n    pip install ontology-kit\n    ontology-kit --version\n    ```\n",
+            "2. Point it at your documents:\n    ```\n    ontology-kit build ./docs \\\n        --out ontology.ttl\n    ```\n",
+        ],
+    );
+}
+
+#[test]
+fn landing_copy_is_kept_but_flagged_thin_1903071288() {
+    let clipped = clip_fixture("thin_landing", "https://plurilog.example/");
+    assert_eq!(clipped.quality, Quality::Thin);
+    assert!(clipped.frontmatter.contains("\nquality: thin\n"));
+    assert!(clipped.body.contains("One chat, every model."));
+}
+
+#[test]
+fn a_feed_date_after_the_bookmark_is_not_published_1911036731() {
+    // The feed shows the day it is fetched; the bookmark is older.
+    let mut feed = meta("https://lacuna.example/");
+    feed.clipped = NaiveDate::from_ymd_opt(2026, 12, 1).expect("date");
+    let clipped = clip(&fixture("daily_feed"), &feed).expect("clips");
+    assert!(
+        clipped.frontmatter.contains("\npublished:\n"),
+        "{}",
+        clipped.frontmatter
+    );
+    assert!(clipped.frontmatter.contains("\nclipped: 2026-12-01\n"));
+}
+
+#[test]
+fn bloated_highlights_are_capped_and_marked_1683537766() {
+    let gist = "knowledge accumulates in the wiki as the model reads ".repeat(170);
+    let mut bloated = meta("https://gist.github.com/example/abc123");
+    bloated.highlights = vec![gist; 4];
+    let clipped = clip(&fixture("gist_with_comments"), &bloated).expect("clips");
+    let highlights = clipped
+        .frontmatter
+        .split("highlights:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("fetch_path:").next())
+        .expect("highlights block");
+    let words = highlights.split_whitespace().filter(|w| *w != "-").count();
+    assert!(words <= 310, "{words} words kept:\n{highlights}");
+    // Each is cut to 100 words; the fourth no longer fits the total.
+    assert_eq!(highlights.lines().count(), 3, "{highlights}");
+    assert!(
+        highlights.lines().all(|h| h.ends_with("[…]\"")),
+        "{highlights}"
     );
 }
