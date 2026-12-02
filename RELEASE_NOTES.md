@@ -8,6 +8,40 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Skip pages that copy another site's article
+**2026-12-02**
+
+Knowledge batch 1 found hermes-ai.net reprinting an alphasignal.ai article
+under its own URL, with its own boilerplate around it. The URL dedupe and
+the content-hash dedupe both miss that, so at batches of 500 such copies
+would land as separate notes (Mill Board #1661).
+
+- **How a copy is found.** Each clipped body becomes a 64-slot MinHash
+  sketch of its word 5-shingles (`dbs_pipeline::similar`). Link targets,
+  code spans and bare URLs are left out, because tracking parameters
+  differ between a page and its copy. The hash is a hand-written FNV-1a
+  with a splitmix64 mix per slot, not `DefaultHasher`, so sketches are
+  stable across Rust releases.
+- **Threshold 0.40.** On real pages the copy pair scored 0.53 to 0.58, and
+  every other pair, including two sites retelling the same Cursor launch,
+  scored 0.08 or less. Bodies under 50 words get no sketch.
+- **What a match does (Nano, D204).** The item settles as `Skipped` with
+  `duplicate_of` set to the closest earlier note and reason
+  `duplicate: similar content (J=0.53)`. No note is written. The exact
+  content-hash check still runs first.
+- **Within one source.** A note is only compared with notes of its own
+  source under the raw root (`raindrop/`, `reddit/`, `youtube/`), so an
+  equal id in another source can neither alias nor suppress it.
+- **Nothing new is stored.** A run sketches the notes already under the
+  raw root when it starts, so the ledger format is unchanged.
+  Comparing against every sketch is 64 integer compares per note.
+- **Out of scope:** retellings in different words (a tweet against an
+  article). Word overlap can't separate them from unrelated pages. That
+  check belongs after distill in remind-me, once batch 2's summaries
+  have been measured.
+
+---
+
 ## Knowledge pipeline: fall back on empty pages, record resolved URLs (Mill Board #1658, #1659)
 **2026-12-01**
 

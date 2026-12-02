@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::fetch::{Content, CopyStore, Fetched, Fetcher};
 use crate::ledger::{clean_url, Entry, Ledger, Status};
+use crate::similar::{Sketch, SketchIndex};
 use crate::source::{Body, Item, ItemKey, Link};
 
 /// Settings for one batch.
@@ -76,12 +77,17 @@ where
     C: CopyStore + Sync + ?Sized,
 {
     fs::create_dir_all(&batch.out_dir)?;
+    let sketches = Mutex::new(SketchIndex::load(&batch.out_dir)?);
+    let shared = Shared {
+        ledger,
+        sketches: &sketches,
+    };
     let queue = Mutex::new(VecDeque::from(items));
     let summary = Mutex::new(Summary::default());
     let workers = batch.concurrency.max(1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| worker(&queue, ledger, copies, pages, batch, cancel, &summary)))
+            .map(|_| scope.spawn(|| worker(&queue, shared, copies, pages, batch, cancel, &summary)))
             .collect();
         handles
             .into_iter()
@@ -96,9 +102,17 @@ where
     Ok(summary)
 }
 
+/// What every worker settles against. Lock order: ledger, then sketches.
+#[derive(Clone, Copy)]
+struct Shared<'a> {
+    ledger: &'a Mutex<Ledger>,
+    /// Sketches of the notes written so far (#1661).
+    sketches: &'a Mutex<SketchIndex>,
+}
+
 fn worker<C: CopyStore + Sync + ?Sized>(
     queue: &Mutex<VecDeque<Item>>,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     copies: &C,
     pages: &(dyn Fn() -> Result<ManagedHttpClient, String> + Sync),
     batch: &Batch,
@@ -114,7 +128,7 @@ fn worker<C: CopyStore + Sync + ?Sized>(
         let Some(item) = lock(queue)?.pop_front() else {
             return Ok(());
         };
-        let outcome = process(&item, &mut fetcher, ledger, batch)?;
+        let outcome = process(&item, &mut fetcher, shared, batch)?;
         count(&mut *lock(summary)?, outcome);
     }
 }
@@ -131,17 +145,17 @@ fn count(summary: &mut Summary, outcome: Outcome) {
 fn process<C: CopyStore + ?Sized>(
     item: &Item,
     fetcher: &mut Fetcher<'_, C>,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
-    if lock(ledger)?.is_settled(&item.key) {
+    if lock(shared.ledger)?.is_settled(&item.key) {
         return Ok(Outcome::AlreadySettled);
     }
     match &item.body {
-        Body::Link(link) => process_link(item, link, fetcher, ledger, batch),
+        Body::Link(link) => process_link(item, link, fetcher, shared, batch),
         Body::Document(doc) => {
             let base = entry(item, Status::Skipped);
-            settle_clipped(item, doc, base, &mut *lock(ledger)?, batch)
+            settle_clipped(item, doc, base, &mut *lock(shared.ledger)?, shared, batch)
         }
     }
 }
@@ -150,9 +164,10 @@ fn process_link<C: CopyStore + ?Sized>(
     item: &Item,
     link: &Link,
     fetcher: &mut Fetcher<'_, C>,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
+    let ledger = shared.ledger;
     {
         let mut ledger = lock(ledger)?;
         if let Some(owner) = ledger.claim_url(&item.key, &link.url) {
@@ -164,7 +179,7 @@ fn process_link<C: CopyStore + ?Sized>(
         prepare(item, link, path, resolved, content, batch.clipped)
     });
     match fetched {
-        Ok(fetched) => settle(item, fetched, ledger, batch),
+        Ok(fetched) => settle(item, fetched, shared, batch),
         Err(failure) => {
             let entry = entry(item, Status::Failed)
                 .resolved(failure.resolved.as_ref())
@@ -199,9 +214,10 @@ fn prepare(
 fn settle(
     item: &Item,
     fetched: Fetched<Page>,
-    ledger: &Mutex<Ledger>,
+    shared: Shared<'_>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
+    let ledger = shared.ledger;
     let resolved = fetched.resolved.as_ref();
     let base = entry(item, Status::Skipped)
         .path(fetched.path)
@@ -215,23 +231,36 @@ fn settle(
     if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(&item.key, url)) {
         return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
     }
-    settle_clipped(item, &clipped, base, &mut ledger, batch)
+    settle_clipped(item, &clipped, base, &mut ledger, shared, batch)
 }
 
 /// Writes a clipped page or a rendered document unless another done
-/// item already has its content; `base` is the entry to complete.
+/// item already has its content, or a note of the same source is a near
+/// copy of it (#1661, D204); `base` is the entry to complete. The caller
+/// holds the ledger lock.
 fn settle_clipped(
     item: &Item,
     clipped: &Clipped,
     base: Entry,
     ledger: &mut Ledger,
+    shared: Shared<'_>,
     batch: &Batch,
 ) -> io::Result<Outcome> {
     let hash = clipped.content_hash.clone();
     if let Some(owner) = ledger.hash_owner(&item.key, &hash) {
         return record(ledger, base.duplicate(owner, "same content").hash(hash));
     }
+    let sketch = Sketch::of(&clipped.body);
+    let mut sketches = lock(shared.sketches)?;
+    if let Some(copy) = sketch
+        .as_ref()
+        .and_then(|s| sketches.near_copy(&item.key, s))
+    {
+        let why = format!("similar content (J={:.2})", copy.similarity);
+        return record(ledger, base.duplicate(copy.key, &why).hash(hash));
+    }
     write_note(&batch.out_dir, &item.key, &clipped.markdown())?;
+    sketches.set(&item.key, sketch);
     let done = Entry {
         status: Status::Done,
         ..base

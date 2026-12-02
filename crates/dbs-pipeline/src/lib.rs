@@ -15,4 +15,5 @@ pub mod fetch;
 pub mod ledger;
 pub mod plan;
 pub mod runner;
+pub mod similar;
 pub mod source;
