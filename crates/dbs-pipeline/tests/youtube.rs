@@ -440,8 +440,7 @@ fn entry_for(dir: &Dir, key: &str) -> String {
     let text = fs::read_to_string(dir.ledger()).expect("ledger");
     let needle = format!(r#""key":"{key}""#);
     text.lines()
-        .filter(|l| l.contains(&needle))
-        .last()
+        .rfind(|l| l.contains(&needle))
         .unwrap_or_else(|| panic!("no ledger line for {key}: {text}"))
         .to_string()
 }
