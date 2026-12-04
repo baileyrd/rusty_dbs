@@ -266,6 +266,91 @@ fn every_path_failing_records_the_whole_chain_and_is_retried_later() {
     );
 }
 
+/// #1678: a shortened link whose live page clips to nothing and that
+/// Wayback has only under the URL it lands on (share.google to x.com).
+#[test]
+fn wayback_also_asks_for_where_a_short_link_landed() {
+    let mut site = Server::new();
+    site.mock("GET", "/share/9")
+        .with_status(302)
+        .with_header("location", "/status/9")
+        .create();
+    site.mock("GET", "/status/9")
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let saved = format!("{}/share/9", site.url());
+    let landed = format!("{}/status/9", site.url());
+    let mut wayback = Server::new();
+    let none = wayback
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::UrlEncoded("url".into(), saved.clone()))
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .create();
+    let snapshot = format!("{}/web/20261201000000/{landed}", wayback.url());
+    wayback
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::UrlEncoded("url".into(), landed.clone()))
+        .with_body(format!(r#"{{"archived_snapshots":{{"closest":{{"available":true,"status":"200","url":"{snapshot}"}}}}}}"#))
+        .create();
+    let raw = wayback
+        .mock("GET", format!("/web/20261201000000id_/{landed}").as_str())
+        .with_header("content-type", "text/html")
+        .with_body(ARTICLE)
+        .create();
+    let dir = Dir::new("wayback-landed");
+    let summary = run_with(
+        &dir,
+        vec![bookmark(91, &saved)],
+        &NoCopies,
+        &format!("{}/", wayback.url()),
+        &CancelToken::new(),
+    );
+    none.assert();
+    raw.assert();
+    assert_eq!(summary.done, 1);
+    let e = &entries(&dir.ledger_path())[0];
+    assert_eq!(e.fetch_path.map(|p| p.as_str()), Some("wayback"));
+}
+
+#[test]
+fn wayback_names_both_urls_when_neither_has_a_snapshot() {
+    let mut site = Server::new();
+    site.mock("GET", "/share/8")
+        .with_status(302)
+        .with_header("location", "/status/8")
+        .create();
+    site.mock("GET", "/status/8")
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let mut wayback = Server::new();
+    let asked = wayback
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .expect(2)
+        .create();
+    let dir = Dir::new("wayback-neither");
+    let summary = run_with(
+        &dir,
+        vec![bookmark(92, &format!("{}/share/8", site.url()))],
+        &NoCopies,
+        &format!("{}/", wayback.url()),
+        &CancelToken::new(),
+    );
+    asked.assert();
+    assert_eq!(summary.failed, 1);
+    let reason = entries(&dir.ledger_path())[0]
+        .reason
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        reason.ends_with("wayback: no Wayback snapshot of the link or where it landed"),
+        "{reason}"
+    );
+}
+
 /// What a JS-only page (x.com, an SPA) serves: a 200 with an empty shell.
 const JS_SHELL: &str = "<html><head><title>X</title></head><body><div id=\"root\"></div>\
 <script>boot()</script></body></html>";

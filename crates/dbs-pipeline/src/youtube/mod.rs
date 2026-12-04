@@ -269,23 +269,8 @@ impl<'a> YouTubeSource<'a> {
     /// tries again.
     fn transcript_item(&self, candidate: Candidate) -> Result<Item, Rejected> {
         let id = candidate.id;
-        let fail = |reason: String| rejected(Some(&id), reason);
-        let info = self.videos.info(&id).map_err(fail)?;
-        let video = video_from_info(&info, candidate.lists)
-            .filter(|v| v.id == id)
-            .ok_or_else(|| fail("yt-dlp returned another or no video id".to_string()))?;
-        let transcript = match choose_track(&info) {
-            None => Transcript::Missing,
-            Some(track) => self.transcript(&id, &track).map_err(fail)?,
-        };
-        let document = render(&video, &transcript, self.clipped);
-        let body = match transcript {
-            Transcript::Missing => Body::Incomplete {
-                document,
-                reason: NO_CAPTIONS.to_string(),
-            },
-            _ => Body::Document(document),
-        };
+        let body = video_body(&self.videos, &id, candidate.lists, self.clipped)
+            .map_err(|reason| rejected(Some(&id), reason))?;
         Ok(Item {
             key: id.key().clone(),
             saved: None,
@@ -293,18 +278,115 @@ impl<'a> YouTubeSource<'a> {
             body,
         })
     }
+}
 
-    fn transcript(&self, id: &VideoId, track: &Track) -> Result<Transcript, String> {
-        let json3 = self.videos.captions(id, track)?;
-        let cues = parse_json3(&json3).map_err(|e| e.to_string())?;
-        if cues.is_empty() {
-            return Ok(Transcript::Missing);
+/// A video's note body: its metadata, then its caption track, or an
+/// incomplete `no_captions` document when it has none.
+///
+/// # Errors
+/// A yt-dlp call failed (a private or removed video, a 429).
+fn video_body(
+    videos: &YtDlp,
+    id: &VideoId,
+    lists: Vec<String>,
+    clipped: NaiveDate,
+) -> Result<Body, String> {
+    let info = videos.info(id)?;
+    let video = video_from_info(&info, lists)
+        .filter(|v| &v.id == id)
+        .ok_or_else(|| "yt-dlp returned another or no video id".to_string())?;
+    let transcript = match choose_track(&info) {
+        None => Transcript::Missing,
+        Some(track) => transcript(videos, id, &track)?,
+    };
+    let document = render(&video, &transcript, clipped);
+    Ok(match transcript {
+        Transcript::Missing => Body::Incomplete {
+            document,
+            reason: NO_CAPTIONS.to_string(),
+        },
+        _ => Body::Document(document),
+    })
+}
+
+fn transcript(videos: &YtDlp, id: &VideoId, track: &Track) -> Result<Transcript, String> {
+    let json3 = videos.captions(id, track)?;
+    let cues = parse_json3(&json3).map_err(|e| e.to_string())?;
+    if cues.is_empty() {
+        return Ok(Transcript::Missing);
+    }
+    Ok(Transcript::Captions(Captions {
+        kind: track.kind,
+        language: track.language.clone(),
+        cues,
+    }))
+}
+
+/// Routes another source's links to YouTube videos through the caption
+/// path (#1677): a Raindrop bookmark of a video becomes the note the
+/// YouTube source writes, with the source's name (`raindrop`) in
+/// `lists:`, but keyed and ledgered as the bookmark so batches resume.
+///
+/// A video saved both here and in Liked is written once: both notes have
+/// the same body, so the runner records the later one as a `same content`
+/// duplicate. Items that are not video links, and links the ledger has
+/// settled, pass through untouched. A failed yt-dlp call is a rejection,
+/// as in [`YouTubeSource`], so the next run tries again.
+pub struct VideoLinks<'a, S: Source + ?Sized> {
+    inner: &'a mut S,
+    videos: YtDlp,
+    ledger: &'a Ledger,
+    clipped: NaiveDate,
+}
+
+impl<'a, S: Source + ?Sized> VideoLinks<'a, S> {
+    /// `clipped` is the run's date.
+    pub fn new(inner: &'a mut S, videos: YtDlp, ledger: &'a Ledger, clipped: NaiveDate) -> Self {
+        VideoLinks {
+            inner,
+            videos,
+            ledger,
+            clipped,
         }
-        Ok(Transcript::Captions(Captions {
-            kind: track.kind,
-            language: track.language.clone(),
-            cues,
-        }))
+    }
+
+    fn route(&self, mut listing: Listing) -> Listing {
+        for item in std::mem::take(&mut listing.items) {
+            match self.video_item(item) {
+                Ok(item) => listing.items.push(item),
+                Err(r) => listing.rejected.push(r),
+            }
+        }
+        listing
+    }
+
+    fn video_item(&self, item: Item) -> Result<Item, Rejected> {
+        let Some(id) = item.link().and_then(|l| VideoId::from_url(&l.url)) else {
+            return Ok(item);
+        };
+        if self.ledger.is_settled(&item.key) {
+            return Ok(item);
+        }
+        let lists = vec![item.key.source().as_str().to_string()];
+        match video_body(&self.videos, &id, lists, self.clipped) {
+            Ok(body) => Ok(Item { body, ..item }),
+            Err(reason) => Err(Rejected {
+                reason: format!("youtube {id}: {reason}"),
+                key: Some(item.key),
+            }),
+        }
+    }
+}
+
+impl<S: Source + ?Sized> Source for VideoLinks<'_, S> {
+    fn newest(&mut self, n: usize) -> Result<Listing, SourceError> {
+        let listing = self.inner.newest(n)?;
+        Ok(self.route(listing))
+    }
+
+    fn by_ids(&mut self, ids: &[String]) -> Result<Listing, SourceError> {
+        let listing = self.inner.by_ids(ids)?;
+        Ok(self.route(listing))
     }
 }
 

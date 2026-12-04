@@ -15,6 +15,7 @@
 use std::fmt::{self, Write as _};
 
 use chrono::NaiveDate;
+use url::Url;
 
 use crate::frontmatter::{list, quote, scalar};
 use crate::{sha256_hex, Clipped, ItemKey, Quality, SourceKind};
@@ -38,6 +39,27 @@ impl VideoId {
             return None;
         }
         ItemKey::new(SourceKind::YouTube, text).ok().map(VideoId)
+    }
+
+    /// The video a link points at: `youtube.com/watch?v=`, `youtu.be/`
+    /// or `/shorts/` (#1677). Playlists, channels and other hosts are not
+    /// videos, so they give `None`.
+    pub fn from_url(url: &Url) -> Option<VideoId> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = url.host_str()?.to_ascii_lowercase();
+        let mut segments = url.path_segments()?.filter(|s| !s.is_empty());
+        let id = match host.as_str() {
+            "youtu.be" => segments.next()?.to_string(),
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" => match segments.next()? {
+                "watch" => url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned(),
+                "shorts" => segments.next()?.to_string(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        VideoId::parse(&id)
     }
 
     pub fn as_str(&self) -> &str {
@@ -390,6 +412,32 @@ fn overlap(tail: &[String], words: &[String]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_in(link: &str) -> Option<String> {
+        let url = Url::parse(link).expect("url");
+        VideoId::from_url(&url).map(|id| id.to_string())
+    }
+
+    #[test]
+    fn video_ids_come_from_watch_short_and_shorts_links_only() {
+        let id = Some("dQw4w9WgXcQ".to_string());
+        assert_eq!(video_in("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), id);
+        assert_eq!(
+            video_in("https://m.youtube.com/watch?feature=share&v=dQw4w9WgXcQ&t=42"),
+            id
+        );
+        assert_eq!(video_in("https://youtu.be/dQw4w9WgXcQ?si=abc"), id);
+        assert_eq!(video_in("http://YouTube.com/shorts/dQw4w9WgXcQ"), id);
+        assert_eq!(
+            video_in("https://www.youtube.com/playlist?list=PL123"),
+            None
+        );
+        assert_eq!(video_in("https://www.youtube.com/@channel/videos"), None);
+        assert_eq!(video_in("https://www.youtube.com/watch?v=short"), None);
+        assert_eq!(video_in("https://vimeo.com/123456789"), None);
+        assert_eq!(video_in("https://notyoutube.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(video_in("ftp://youtu.be/dQw4w9WgXcQ"), None);
+    }
 
     fn cue(start_ms: u64, text: &str) -> Cue {
         Cue {

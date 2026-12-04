@@ -11,6 +11,7 @@ use dbs_core::ManagedHttpClient;
 use serde_json::Value;
 use url::Url;
 
+use crate::ledger::normalize_url;
 use crate::source::{ItemKey, RaindropApi};
 
 /// Pages larger than this are refused before the body is read.
@@ -133,12 +134,14 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
             FetchPath::RaindropCache,
             FetchPath::Wayback,
         ] {
-            let taken = self.try_path(path, key, link).and_then(|(url, content)| {
-                if path == FetchPath::Live {
-                    resolved = Some(url);
-                }
-                accept(path, resolved.as_ref(), content)
-            });
+            let taken =
+                self.try_path(path, key, link, resolved.as_ref())
+                    .and_then(|(url, content)| {
+                        if path == FetchPath::Live {
+                            resolved = Some(url);
+                        }
+                        accept(path, resolved.as_ref(), content)
+                    });
             match taken {
                 Ok(content) => {
                     return Ok(Fetched {
@@ -159,6 +162,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         path: FetchPath,
         key: &ItemKey,
         link: &Url,
+        resolved: Option<&Url>,
     ) -> Result<(Url, Content), String> {
         match path {
             FetchPath::Live => self.get_page(link),
@@ -166,7 +170,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
                 let id = key.raindrop_id().ok_or("not a Raindrop item")?;
                 self.stored_copy(id)
             }
-            FetchPath::Wayback => self.wayback(link),
+            FetchPath::Wayback => self.wayback(link, resolved),
         }
     }
 
@@ -179,7 +183,23 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         self.get_page(&location)
     }
 
-    fn wayback(&mut self, link: &Url) -> Result<(Url, Content), String> {
+    /// The saved link's snapshot, else the one of where it landed (#1678):
+    /// Wayback files a shortened link's page (share.google, t.co) under
+    /// the real URL. The saved link goes first because the landing page
+    /// may be a login or consent redirect.
+    fn wayback(&mut self, link: &Url, resolved: Option<&Url>) -> Result<(Url, Content), String> {
+        let landed = resolved.filter(|r| normalize_url(r) != normalize_url(link));
+        let snapshot = match (self.closest_snapshot(link)?, landed) {
+            (Some(snapshot), _) => snapshot,
+            (None, Some(landed)) => self
+                .closest_snapshot(landed)?
+                .ok_or_else(|| "no Wayback snapshot of the link or where it landed".to_string())?,
+            (None, None) => return Err("no Wayback snapshot".to_string()),
+        };
+        self.get_page(&raw_snapshot_url(&snapshot))
+    }
+
+    fn closest_snapshot(&mut self, link: &Url) -> Result<Option<Url>, String> {
         let mut api = self
             .wayback_base
             .join("wayback/available")
@@ -191,8 +211,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
             .map_err(|e| e.to_string())?
             .json()
             .map_err(|e| format!("invalid Wayback availability JSON: {e}"))?;
-        let snapshot = closest_snapshot(&body).ok_or_else(|| "no Wayback snapshot".to_string())?;
-        self.get_page(&raw_snapshot_url(&snapshot))
+        Ok(closest_snapshot(&body))
     }
 
     fn get_page(&mut self, url: &Url) -> Result<(Url, Content), String> {
