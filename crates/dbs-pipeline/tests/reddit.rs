@@ -75,21 +75,20 @@ fn a_link_post_renders_the_thread_and_links_the_target() {
 }
 
 /// A fake acquisition: records each walk asked for and answers with
-/// `children` (newest first), stopped at a known save.
+/// `children` (newest first), the listing's end reached.
 fn stub(
     children: Vec<Value>,
     walks: &RefCell<Vec<Request>>,
 ) -> impl FnMut(&Request) -> Result<AcquireOutput, ConnectorError> + '_ {
-    walk_ending(children, walks, false, true)
+    walk_ending(children, walks, true)
 }
 
-/// A fake acquisition whose walk reached the feed's end (`complete`) or
-/// a known save (`stopped`), or neither.
+/// A fake acquisition whose walk did (`complete`) or did not reach the
+/// listing's end.
 fn walk_ending(
     children: Vec<Value>,
     walks: &RefCell<Vec<Request>>,
     complete: bool,
-    stopped: bool,
 ) -> impl FnMut(&Request) -> Result<AcquireOutput, ConnectorError> + '_ {
     move |walk| {
         walks.borrow_mut().push(walk.clone());
@@ -97,7 +96,6 @@ fn walk_ending(
             account: "me".to_string(),
             children: children.clone(),
             complete,
-            stopped,
             ..AcquireOutput::default()
         })
     }
@@ -108,7 +106,7 @@ fn keys(items: &[Item]) -> Vec<String> {
 }
 
 #[test]
-fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
+fn newest_takes_the_oldest_unsettled_saves_oldest_first() {
     let mut broken = fixture("self_post");
     broken["data"]["name"] = "t3_newest".into();
     drop_thread(&mut broken);
@@ -129,8 +127,7 @@ fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
     assert_eq!(
         walks.borrow().as_slice(),
         [Request::Saved(Walk {
-            stop_at: known,
-            skip: Vec::new(),
+            skip: known,
             threads: 3
         })]
     );
@@ -220,17 +217,13 @@ fn a_walk_that_reached_neither_a_known_save_nor_the_end_is_refused() {
     let walks = RefCell::new(Vec::new());
     let children = vec![fixture("comment"), fixture("self_post")];
     let known = vec!["t3_known".to_string()];
-    let mut source = RedditSaved::new(
-        walk_ending(children, &walks, false, false),
-        known,
-        clipped(),
-    );
+    let mut source = RedditSaved::new(walk_ending(children, &walks, false), known, clipped());
     let err = source.newest(10).expect_err("a gap is never ingested");
     assert!(err.to_string().contains("nothing was taken"), "{err}");
 }
 
 #[test]
-fn a_thread_that_may_come_back_holds_the_frontier() {
+fn a_thread_that_may_come_back_is_rejected_and_left_unsettled() {
     let mut flaky = fixture("link_post");
     flaky
         .as_object_mut()
@@ -252,7 +245,8 @@ fn a_thread_that_may_come_back_holds_the_frontier() {
 
     assert_eq!(
         keys(&listing.items),
-        ["reddit/t3_1h2self", "reddit/t3_private"]
+        ["reddit/t3_1h2self", "reddit/t3_private", "reddit/t1_saved1"],
+        "nothing holds: the flaky save is simply walked again next run"
     );
     let rejected: Vec<String> = listing
         .rejected
@@ -260,13 +254,7 @@ fn a_thread_that_may_come_back_holds_the_frontier() {
         .filter_map(|r| r.key.as_ref().map(ToString::to_string))
         .collect();
     assert_eq!(rejected, ["reddit/t3_5link"]);
-    assert_eq!(
-        listing.warnings,
-        [
-            "held at reddit/t3_5link: it and newer saves are left for the next run",
-            "2 newer saves are left for the next run",
-        ]
-    );
+    assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
 }
 
 #[test]
@@ -398,20 +386,25 @@ fn by_ids_asks_a_hundred_at_a_time_and_keeps_what_came_before_a_failure() {
     );
 }
 
+/// The review case of #309: newest-first feed `[new, imported, old]`
+/// with only `imported` settled (a partial import). The walk has no stop
+/// point, so `old` is still taken.
 #[test]
-fn a_walk_skips_saves_already_settled_by_an_import() {
+fn a_save_older_than_an_imported_one_is_still_taken() {
+    let mut new = fixture("self_post");
+    new["thread"][0]["data"]["children"][0]["data"]["name"] = "t3_new".into();
+    new["data"]["name"] = "t3_new".into();
+    let old = fixture("comment");
+    // The acquisition leaves `imported` out, as acquire.py does with `skip`.
+    let children = vec![new, old];
     let requests = RefCell::new(Vec::new());
     let skip = vec!["t3_imported".to_string()];
-    let mut source = RedditSaved::new(stub(vec![], &requests), vec!["t3_k".to_string()], clipped())
-        .skipping(skip.clone());
-    source.newest(5).expect("listing");
+    let mut source = RedditSaved::new(stub(children, &requests), skip.clone(), clipped());
+    let listing = source.newest(5).expect("listing");
+    assert_eq!(keys(&listing.items), ["reddit/t1_saved1", "reddit/t3_new"]);
     assert_eq!(
         requests.borrow().as_slice(),
-        [Request::Saved(Walk {
-            stop_at: vec!["t3_k".to_string()],
-            skip,
-            threads: 5
-        })]
+        [Request::Saved(Walk { skip, threads: 5 })]
     );
 }
 
@@ -425,9 +418,9 @@ fn pages() -> Result<ManagedHttpClient, String> {
 
 /// The daily walk end to end: one file per t3_/t1_ id under
 /// `raw/reddit/`, the link post's target clipped beside them, and the
-/// next walk asked to stop at what this one settled.
+/// next walk asked to skip what this one settled.
 #[test]
-fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_stops_there() {
+fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_skips_them() {
     let mut server = Server::new();
     let _page = server
         .mock("GET", "/rust-ownership")
@@ -485,18 +478,12 @@ fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_stops_there() {
     assert!(target_note.contains("Ownership is the rule"));
 
     let (ledger, _) = Ledger::read_only(&ledger_path).expect("ledger");
-    let mut next = reddit::stop_at(&ledger);
-    next.sort();
-    assert_eq!(
-        next,
-        ["t1_saved1", "t3_1h2self", "t3_5link"],
-        "never the -link page"
-    );
     let mut known = reddit::known_saves(&ledger);
     known.sort();
     assert_eq!(
-        known, next,
-        "every settled save is skipped by the next walk"
+        known,
+        ["t1_saved1", "t3_1h2self", "t3_5link"],
+        "every settled save is skipped by the next walk, never the -link page"
     );
     let lines = fs::read_to_string(&ledger_path).expect("ledger text");
     assert!(lines

@@ -143,8 +143,8 @@ fn a_weekly_run_writes_top_notes_and_the_next_week_skips_them() {
     let (ledger, _) = Ledger::read_only(&ledger_path).expect("ledger");
     assert_eq!(reddit_followed::known_posts(&ledger), ["t3_1h2self"]);
     assert!(
-        dbs_pipeline::reddit::stop_at(&ledger).is_empty(),
-        "never a saved walk's stop"
+        dbs_pipeline::reddit::known_saves(&ledger).is_empty(),
+        "not a save"
     );
     assert_eq!(
         requests.borrow().as_slice(),

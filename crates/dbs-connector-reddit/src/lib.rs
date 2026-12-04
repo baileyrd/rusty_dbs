@@ -434,7 +434,6 @@ impl Request {
             Request::Saved(walk) if *walk == Walk::default() => None,
             Request::Saved(walk) => Some(serde_json::json!({
                 "mode": "saved",
-                "stop_at": walk.stop_at,
                 "skip": walk.skip,
                 "threads": walk.threads,
             })),
@@ -469,10 +468,10 @@ const MAX_FOLLOWED_SUBREDDITS: usize = 200;
 /// feed, no threads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Walk {
-    /// Fullnames already ingested: the walk ends at the first of them.
-    pub stop_at: Vec<String>,
-    /// Fullnames already ingested that are not stop points: left out of
-    /// the walk's children, but the walk goes on past them.
+    /// Fullnames already ingested: left out of the walk's children. The
+    /// walk always goes on to the listing's end (at most ~1,000 saves),
+    /// because ingestion order is not save order once a backlog is
+    /// imported by id (#1665), so no settled save marks a frontier.
     pub skip: Vec<String>,
     /// Fetch the thread around each of the oldest `threads` children
     /// kept (each child then holds `thread` or `thread_error`).
@@ -491,8 +490,6 @@ pub struct AcquireOutput {
     /// The walk reached the listing's end. False when it stopped at
     /// `max_pages`, or when the script did not say (fail safe).
     pub complete: bool,
-    /// The walk ended at one of [`Walk::stop_at`].
-    pub stopped: bool,
     /// An ids request's ids that Reddit did not return.
     pub missing: Vec<String>,
     /// A followed request's subscribed subreddits.
@@ -572,10 +569,6 @@ fn acquire_using(
         children,
         complete: parsed
             .get("complete")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        stopped: parsed
-            .get("stopped")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         missing: strings_field(&parsed, "missing"),
@@ -1691,9 +1684,9 @@ acq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acq)
 pages = iter(json.loads(sys.argv[3]))
 acq._page_get = lambda page, url: (200, next(pages))
-stop_at = frozenset(n for n in sys.argv[4].split(",") if n)
-children, complete, stopped = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0, stop_at)
-print(json.dumps([[c["data"]["name"] for c in children], complete, stopped]))
+skip = frozenset(n for n in sys.argv[4].split(",") if n)
+children, complete = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0, skip)
+print(json.dumps([[c["data"]["name"] for c in children], complete]))
 "#;
 
     // -- The real `_attach_threads`, answering each thread URL from a
@@ -1728,18 +1721,17 @@ print(json.dumps(children))
 
     /// Runs the walk over `pages` (raw response bodies) with `max_pages`.
     fn walk_fixture(python: &str, pages: &[&str], max_pages: u32) -> (usize, bool) {
-        let (names, complete, stopped) = walk_until(python, pages, max_pages, &[]);
-        assert!(!stopped, "no stop_at, so never stopped");
+        let (names, complete) = walk_skipping(python, pages, max_pages, &[]);
         (names.len(), complete)
     }
 
-    /// Runs the walk with a `stop_at` set: (names kept, complete, stopped).
-    fn walk_until(
+    /// Runs the walk with a `skip` set: (names kept, complete).
+    fn walk_skipping(
         python: &str,
         pages: &[&str],
         max_pages: u32,
-        stop_at: &[&str],
-    ) -> (Vec<String>, bool, bool) {
+        skip: &[&str],
+    ) -> (Vec<String>, bool) {
         let dir = temp_dir("walk");
         let script = dir.join("acquire.py");
         let driver = dir.join("driver.py");
@@ -1751,7 +1743,7 @@ print(json.dumps(children))
             .arg(&script)
             .arg(max_pages.to_string())
             .arg(serde_json::to_string(pages).unwrap())
-            .arg(stop_at.join(","))
+            .arg(skip.join(","))
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -1781,27 +1773,15 @@ print(json.dumps(children))
     }
 
     #[test]
-    fn walk_ends_at_the_first_already_ingested_fullname() {
+    fn walk_leaves_out_ingested_saves_and_goes_on_to_the_end() {
         let Some(py) = python_for_walk_tests() else {
             return;
         };
         let first = listing_page(&["t3_new", "t1_newer"], Some("t1_newer"));
-        let second = listing_page(&["t3_more", "t3_seen", "t3_old"], Some("t3_old"));
-        let (names, complete, stopped) =
-            walk_until(py, &[&first, &second], 5, &["t3_seen", "t3_gone"]);
-        assert_eq!(names, ["t3_new", "t1_newer", "t3_more"]);
-        assert!(stopped && !complete);
-    }
-
-    #[test]
-    fn walk_with_no_ingested_fullname_in_the_feed_runs_to_the_end() {
-        let Some(py) = python_for_walk_tests() else {
-            return;
-        };
-        let only = listing_page(&["t3_a", "t3_b"], None);
-        let (names, complete, stopped) = walk_until(py, &[&only], 5, &["t3_unsaved"]);
-        assert_eq!(names.len(), 2);
-        assert!(complete && !stopped);
+        let second = listing_page(&["t3_more", "t3_seen", "t3_old"], None);
+        let (names, complete) = walk_skipping(py, &[&first, &second], 5, &["t3_seen", "t3_gone"]);
+        assert_eq!(names, ["t3_new", "t1_newer", "t3_more", "t3_old"]);
+        assert!(complete);
     }
 
     const POST_THREAD: &str =
@@ -2232,15 +2212,12 @@ print(json.dumps(result))
     fn only_the_backups_default_walk_goes_without_a_request_file() {
         assert_eq!(Request::Saved(Walk::default()).to_json(), None);
         let walk = Request::Saved(Walk {
-            stop_at: vec!["t3_a".to_string()],
             skip: vec!["t1_b".to_string()],
             threads: 7,
         });
         assert_eq!(
             walk.to_json(),
-            Some(serde_json::json!({
-                "mode": "saved", "stop_at": ["t3_a"], "skip": ["t1_b"], "threads": 7
-            }))
+            Some(serde_json::json!({"mode": "saved", "skip": ["t1_b"], "threads": 7}))
         );
         assert_eq!(
             Request::Ids(vec!["t3_a".to_string()]).to_json(),

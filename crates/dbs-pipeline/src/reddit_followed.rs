@@ -6,7 +6,7 @@
 //! key, because it is kept only [`crate::retention::RAW_TTL_DAYS`] days
 //! while a save is kept forever: saving the post later writes the save's
 //! own note and promotes the followed one (see [`crate::retention`]). The
-//! suffix also keeps followed threads out of the saved walk's stop points.
+//! suffix also keeps followed threads out of the saves a walk skips.
 //!
 //! A followed link post's target page is not fetched (the note keeps it
 //! in `link:`): only saves bring in outside pages.

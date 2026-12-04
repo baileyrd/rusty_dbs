@@ -15,10 +15,9 @@ Invocation: `python3 acquire.py <session_dir> <headless: true|false>
 passes no request file and gets the whole saved feed. The knowledge
 pipeline (Mill Board #1664, #1665, #1666) passes a JSON request file:
 
-  {"mode": "saved", "stop_at": [...], "skip": [...], "threads": N}
-           walk the saved feed; end at the first `stop_at` fullname
-           (left out); leave out children named in `skip` but walk on;
-           fetch the thread around each of the oldest N children kept
+  {"mode": "saved", "skip": [...], "threads": N}
+           walk the whole saved feed; leave out children named in `skip`
+           (already ingested); fetch the thread around each of the oldest N children kept
            and attach it as `thread` (the raw two-listing JSON array) or,
            when Reddit has no such thread (404) or answers malformed
            JSON, `thread_error`.
@@ -36,8 +35,8 @@ doesn't parse them) so the caller's line-oriented result parsing can't
 be confused by, say, Playwright's own startup chatter:
 
   success: {"ok": true, "account": "<name>", "children": [...],
-            "complete": true|false, "stopped": true|false,
-            "missing": [...], "subreddits": [...]}
+            "complete": true|false, "missing": [...],
+            "subreddits": [...]}
   failure: {"ok": false, "kind": "config"|"auth"|"transient"|
             "rate_limited", "message": "..."}
 
@@ -47,8 +46,7 @@ Exit code mirrors `ok`: 0 on success, 1 on failure.
 well-formed Listing page with an explicitly null `after`. A walk that
 stopped at `max_pages`, on a malformed page, or on a page with no
 children but a cursor, is incomplete, and Rust then withholds its
-reconcile marker so unseen saves are not soft-deleted. `stopped` is true
-when the walk ended at a `stop_at` fullname.
+reconcile marker so unseen saves are not soft-deleted.
 """
 
 from __future__ import annotations
@@ -214,13 +212,11 @@ def _walk_saved_json(
     name: str,
     max_pages: int,
     delay: float,
-    stop_at: frozenset[str] = frozenset(),
     skip: frozenset[str] = frozenset(),
-) -> tuple[list[dict[str, Any]], bool, bool]:
-    """Walk the saved listing; return its children, whether the walk
-    reached the listing's end, and whether it stopped at a `stop_at`
-    fullname (the saved feed is newest first, so everything after that
-    one was walked by an earlier run).
+) -> tuple[list[dict[str, Any]], bool]:
+    """Walk the saved listing; return its children, leaving out those
+    named in `skip` (already ingested), and whether the walk reached the
+    listing's end.
 
     Completion needs positive evidence: a well-formed page whose `after`
     is explicitly null. A malformed page, a page with a cursor but no
@@ -240,26 +236,24 @@ def _walk_saved_json(
         listing = _parse_listing(text)
         if listing is None:
             print(f"reddit: {url} returned a malformed listing", file=sys.stderr)
-            return children, False, False
+            return children, False
         page_children, after = listing
 
         for child in page_children:
             fullname = child["data"]["name"]
-            if fullname in stop_at:
-                return children, False, True
             if fullname not in seen_ids:  # listings can repeat across pages
                 seen_ids.add(fullname)
                 if fullname not in skip:
                     children.append(child)
 
         if after is None:
-            return children, True, False
+            return children, True
         if not page_children:
-            return children, False, False
+            return children, False
         if delay:
             time.sleep(delay)
 
-    return children, False, False
+    return children, False
 
 
 # Reddit ids are base-36; anything else is not put in a URL.
@@ -450,7 +444,7 @@ def _count(request: dict[str, Any], key: str) -> int:
 def _run(page: Any, name: str, request: dict[str, Any], max_pages: int, delay: float) -> dict[str, Any]:
     """Carries out one request in a logged-in page; returns the result's
     fields besides ok and account."""
-    result: dict[str, Any] = {"complete": False, "stopped": False, "missing": [], "subreddits": []}
+    result: dict[str, Any] = {"complete": False, "missing": [], "subreddits": []}
     mode = request["mode"]
     if mode == "ids":
         children, result["missing"] = _fetch_by_ids(page, _strings(request, "ids"), delay)
@@ -466,13 +460,8 @@ def _run(page: Any, name: str, request: dict[str, Any], max_pages: int, delay: f
         )
         _attach_threads(page, children, len(children), delay)
     else:
-        children, result["complete"], result["stopped"] = _walk_saved_json(
-            page,
-            name,
-            max_pages,
-            delay,
-            frozenset(_strings(request, "stop_at")),
-            frozenset(_strings(request, "skip")),
+        children, result["complete"] = _walk_saved_json(
+            page, name, max_pages, delay, frozenset(_strings(request, "skip"))
         )
         threads = _count(request, "threads")
         _attach_threads(page, children, min(threads, len(children)), delay)

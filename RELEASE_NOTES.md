@@ -23,7 +23,8 @@ now also with `skip`), `ids` (fullnames through `/api/info`, 100 a call,
 each with its thread; ids not returned come back as `missing`) and
 `followed` (subscribed subreddits, each one's `top.json?t=week`, threads
 attached). Rust's `Request` enum builds it; the backup still passes no
-file and walks the whole feed. `acquire_saved` is now `acquire`.
+file and walks the whole feed. `acquire_saved` is now `acquire`, and the
+walk's `stop_at` / `stopped` are gone (below).
 
 **Backlog import** (`--source reddit --export DIR`, #1665). The unzipped
 export's `saved_posts.csv` and `saved_comments.csv` are parsed in
@@ -35,20 +36,23 @@ resumes. `--dry-run` counts what is left and walks the whole saved feed
 once: `CapReport` prints exported vs walked saves and the verdict on
 Reddit's ~1,000 listing cap.
 
-**Imports and the daily walk.** An import settles saves in no particular
-order, so the most recently written keys are no longer the newest saves.
-The daily walk therefore also passes every settled save as `skip`: those
-are left out but the walk goes on, so the oldest saves it takes are always
-unsettled ones and an import can never stall it.
+**The daily walk has no frontier any more.** #1664 stopped the walk at
+one of the 25 most recently settled saves. An import settles saves in no
+particular order, so a partly imported save could be a stop point with an
+older unsettled save behind it, which no walk would then reach (found in
+review of this PR). The walk now always runs to the end of the listing
+(at most ~1,000 saves, ten pages) and leaves out every settled save
+(`skip`); it takes the oldest unsettled ones. A save whose thread came
+back malformed is rejected and simply walked again next run, so nothing
+needs to "hold" any more.
 
 **Followed subreddits** (`--source reddit --followed`, #1666). Run
 weekly. Each subscribed subreddit's top 5 posts of the week become
 `reddit/<fullname>-top.md`, same thread shape as a saved post; link
 targets are not fetched. `select_weekly` re-validates the acquisition's
 answer (posts only, at most 5 a subreddit, each once, none already
-known). The `-top` key keeps followed threads out of the saved walk's
-stop points and apart from the post's own key, so saving it later writes
-the save's own note.
+known). The `-top` key keeps followed threads apart from the post's own
+key, so saving it later writes the save's own note.
 
 **Retention** (`--source reddit --expire-followed [--cited FILE]`).
 `retention::plan` lists every followed thread written more than 90 days

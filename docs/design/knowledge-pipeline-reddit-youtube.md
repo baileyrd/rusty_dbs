@@ -96,7 +96,10 @@ pub trait Source {
 - Acquisition: the existing Playwright session and `scripts/acquire.py`,
   extended with a `stop_at` id so an incremental walk ends at the first
   already-ledgered id instead of paging the whole feed. `saved.json` is
-  ordered by save time, newest first.
+  ordered by save time, newest first. *Changed with R2 (#1665):* the
+  walk now pages the whole listing (at most ~1,000 saves) and skips every
+  settled id, because a backlog imported by id leaves no settled id that
+  marks where unsettled saves end.
 - Cadence: **daily**. Nano saves far fewer than 1,000 items a day, so a
   daily walk never loses anything to the cap; a weekly one is also safe
   unless a week holds 1,000 saves.

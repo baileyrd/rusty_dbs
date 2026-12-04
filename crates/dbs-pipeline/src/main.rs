@@ -17,8 +17,8 @@
 //! names a source folder is refused, so notes never land in
 //! `raindrop/raindrop/`.
 //!
-//! `--source reddit --newest N` ingests up to N saves made since the
-//! newest one in the ledger, oldest first, through the logged-in browser
+//! `--source reddit --newest N` ingests up to N saves the ledger has not
+//! settled, oldest first, through the logged-in browser
 //! session the Reddit backup connector captured (`REDDIT_SESSION_DIR`).
 //! Run it daily: Reddit lists only the newest ~1,000 saves.
 //!
@@ -199,8 +199,7 @@ fn execute_reddit(args: &Args) -> Result<(), String> {
             finish(args, listing, &NoCopies)
         }
         _ => {
-            let mut source = RedditSaved::new(acquire, reddit::stop_at(&ledger), today())
-                .skipping(reddit::known_saves(&ledger));
+            let mut source = RedditSaved::new(acquire, reddit::known_saves(&ledger), today());
             let listing = select(&mut source, &args.selection)?;
             finish(args, listing, &NoCopies)
         }
@@ -318,7 +317,7 @@ fn print_verdicts(verdicts: &[retention::Verdict]) {
 }
 
 /// YouTube lists only the videos the ledger has not settled, so it reads
-/// the ledger before listing, as Reddit does for its stop point.
+/// the ledger before listing, as Reddit does for the saves it skips.
 fn execute_youtube(args: &Args, youtube: &YouTubeArgs) -> Result<(), String> {
     let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
     let listing = {
