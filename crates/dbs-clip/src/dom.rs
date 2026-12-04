@@ -40,6 +40,18 @@ impl Dom {
         dom
     }
 
+    /// Parses `html` without pruning: for markup whose shape is known,
+    /// such as an oEmbed answer, where boilerplate rules would misfire
+    /// (`twitter-tweet` reads as a share widget).
+    pub(crate) fn parse(html: &str) -> Self {
+        Dom {
+            doc: Html::parse_document(html),
+            removed: HashSet::new(),
+            preserved: HashSet::new(),
+            guarding: HashSet::new(),
+        }
+    }
+
     fn mark_preserved(&mut self) {
         let keep: Vec<NodeId> = self
             .elements()

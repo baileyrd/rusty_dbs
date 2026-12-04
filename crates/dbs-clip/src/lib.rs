@@ -43,6 +43,8 @@
 //!
 //! Sources that already hold their content skip the HTML path and use a
 //! pure renderer of their own: [`reddit::render`] (Mill Board #1664).
+//! An x.com post, whose page is a JS shell, renders from X's oEmbed
+//! answer with [`x::render`] (#1670).
 
 mod article;
 mod boilerplate;
@@ -54,6 +56,7 @@ mod metadata;
 mod patterns;
 pub mod reddit;
 mod score;
+pub mod x;
 pub mod youtube;
 
 use std::fmt;
@@ -73,6 +76,8 @@ pub enum FetchPath {
     RaindropCache,
     /// A Wayback Machine snapshot.
     Wayback,
+    /// X's oEmbed answer for an x.com status, rendered by [`x::render`].
+    XOembed,
 }
 
 impl FetchPath {
@@ -82,6 +87,7 @@ impl FetchPath {
             FetchPath::Live => "live",
             FetchPath::RaindropCache => "raindrop_cache",
             FetchPath::Wayback => "wayback",
+            FetchPath::XOembed => "x_oembed",
         }
     }
 }
