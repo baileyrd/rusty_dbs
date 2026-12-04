@@ -2,33 +2,35 @@
 //! `docs/design/knowledge-pipeline-reddit-youtube.md`, Mill Board #1664).
 //!
 //! Acquisition is `dbs-connector-reddit`'s: its `acquire.py` walks the
-//! saved feed in Nano's logged-in browser session, ends the walk at the
-//! first save already in the ledger (`stop_at`), and fetches the thread
-//! around each new one. This module validates that JSON at the boundary
+//! whole saved feed in Nano's logged-in browser session, leaving out the
+//! saves the ledger has settled, and fetches the thread around each of the
+//! oldest new ones. This module validates that JSON at the boundary
 //! (`record_from_child`, the backup's own mapping, reads every post and
 //! comment) and hands the thread to the pure renderer
 //! [`dbs_clip::reddit::render`].
 //!
-//! # Order, and why it matters
+//! # No frontier
 //!
-//! The walk stops at the newest save already settled, so the settled
-//! saves must always be the oldest ones walked. [`RedditSaved::newest`]
-//! therefore returns the `n` saves just after the ledger's frontier,
-//! oldest first, not the newest `n`: a run that is cut short (Ctrl-C,
-//! `--newest` smaller than the backlog) leaves only newer saves behind,
-//! and the next walk reaches them again.
+//! The walk always runs to the end of the listing (Reddit lists at most
+//! ~1,000 saves, ten pages) and leaves out every settled save
+//! ([`known_saves`]); it never stops at a "newest settled" save. A backlog
+//! imported by id (#1665) settles saves in no particular order, so no
+//! settled save can mark where unsettled ones end: a stop there would hide
+//! an older save that is still waiting. [`RedditSaved::newest`] takes the
+//! oldest `n` unsettled saves, oldest first, so a run cut short leaves the
+//! newest ones for the next.
 //!
-//! Two more rules keep the frontier from passing a save that was not
-//! ingested:
+//! A walk that did not reach the end of the listing (a malformed page,
+//! `max_pages`) is refused as a whole. A save whose thread could not be
+//! read for a reason that may pass (a malformed answer) is rejected and,
+//! being unsettled, walked again next run. A thread Reddit will not serve
+//! (404, or 403 for a private subreddit) is rendered from the saved
+//! listing alone (the post or comment, no thread), so it settles like any
+//! save.
 //!
-//! * A walk that ended neither at a known save nor at the end of the
-//!   feed (a malformed page, `max_pages`) is refused as a whole: its
-//!   oldest saves need not be the ones just after the frontier.
-//! * A save whose thread could not be read for a reason that may pass
-//!   (a malformed answer) holds the frontier: it and everything newer is
-//!   left for the next run. A thread Reddit will not serve (404, or 403
-//!   for a private subreddit) is rendered from the saved listing alone
-//!   (the post or comment, no thread), so it settles like any save.
+//! [`RedditSaved::by_ids`] fetches saves by fullname through `/api/info`
+//! (the data-export backlog, #1665), [`IDS_PER_CALL`] a browser run, and
+//! stops at the first run that fails, keeping what came before.
 //!
 //! A saved link post also yields its target page as a [`Body::Link`]
 //! item keyed `<fullname>-link`, queued just before the thread so it is
@@ -39,7 +41,7 @@
 
 use chrono::{DateTime, NaiveDate};
 use dbs_clip::reddit::{self, Comment, Focus, Post, Thread};
-use dbs_connector_reddit::{record_from_child, AcquireOutput, Walk};
+use dbs_connector_reddit::{record_from_child, AcquireOutput, Request, Walk};
 use dbs_core::ConnectorError;
 use serde_json::Value;
 use url::Url;
@@ -53,109 +55,147 @@ use crate::source::{
 /// this long that did not reach a known save may have lost older ones.
 pub const LISTING_CAP_GUARD: usize = 990;
 
-/// Settled saves a walk may stop at; several, so unsaving the newest
-/// one does not send the walk through the whole feed.
-pub const STOP_SET: usize = 25;
+/// Saves fetched by id in one browser run: `/api/info`'s batch size.
+pub const IDS_PER_CALL: usize = 100;
 
-/// The fullnames a walk may stop at: the most recently settled thread
-/// keys, not a link post's `-link` page.
-pub fn stop_at(ledger: &Ledger) -> Vec<String> {
+/// Every settled save's fullname: what a walk leaves out, and what a
+/// backlog import need not fetch again.
+pub fn known_saves(ledger: &Ledger) -> Vec<String> {
     ledger
-        .recent_settled(SourceKind::Reddit, STOP_SET * 2)
+        .recent_settled(SourceKind::Reddit, usize::MAX)
         .iter()
         .map(ItemKey::id)
-        .filter(|id| !id.contains('-'))
-        .take(STOP_SET)
+        .filter(|id| is_save_id(id))
         .map(str::to_string)
         .collect()
 }
 
+/// A saved thread's own id, not a derived key (a link post's `-link`
+/// page, a followed thread's `-top`).
+fn is_save_id(id: &str) -> bool {
+    !id.contains('-')
+}
+
 /// The saved-items source over an acquisition function (in production
-/// `dbs_connector_reddit::acquire_saved`, in tests a stub).
+/// `dbs_connector_reddit::acquire`, in tests a stub).
 pub struct RedditSaved<A> {
     acquire: A,
-    stop_at: Vec<String>,
+    skip: Vec<String>,
     clipped: NaiveDate,
 }
 
 impl<A> RedditSaved<A>
 where
-    A: FnMut(&Walk) -> Result<AcquireOutput, ConnectorError>,
+    A: FnMut(&Request) -> Result<AcquireOutput, ConnectorError>,
 {
-    /// `stop_at` holds fullnames already settled in the ledger, the most
-    /// recent first; `clipped` dates the rendered notes.
-    pub fn new(acquire: A, stop_at: Vec<String>, clipped: NaiveDate) -> Self {
+    /// `skip` holds the saves the ledger has settled ([`known_saves`]),
+    /// left out of the walk; `clipped` dates the rendered notes.
+    pub fn new(acquire: A, skip: Vec<String>, clipped: NaiveDate) -> Self {
         Self {
             acquire,
-            stop_at,
+            skip,
             clipped,
         }
+    }
+
+    /// One browser run of up to [`IDS_PER_CALL`] fullnames: their items,
+    /// and a rejection for each Reddit did not return or could not render.
+    fn fetch_ids(&mut self, ids: &[String], listing: &mut Listing) -> Result<(), SourceError> {
+        let acquired = (self.acquire)(&Request::Ids(ids.to_vec())).map_err(source_error)?;
+        for child in &acquired.children {
+            match items_from(child, self.clipped) {
+                Ok(items) => listing.items.extend(items),
+                Err(rejected) => listing.rejected.push(rejected),
+            }
+        }
+        listing
+            .rejected
+            .extend(acquired.missing.iter().map(|id| Rejected {
+                key: ItemKey::new(SourceKind::Reddit, id).ok(),
+                reason: "Reddit did not return it (deleted, or in a private subreddit)".to_string(),
+            }));
+        Ok(())
     }
 }
 
 impl<A> Source for RedditSaved<A>
 where
-    A: FnMut(&Walk) -> Result<AcquireOutput, ConnectorError>,
+    A: FnMut(&Request) -> Result<AcquireOutput, ConnectorError>,
 {
-    /// Up to `n` saves made since the ledger's newest one, **oldest
-    /// first** (see the module docs).
+    /// Up to `n` saves the ledger has not settled, **oldest first** (see
+    /// the module docs).
     fn newest(&mut self, n: usize) -> Result<Listing, SourceError> {
         let walk = Walk {
-            stop_at: self.stop_at.clone(),
+            skip: self.skip.clone(),
             threads: n,
         };
-        let acquired = (self.acquire)(&walk).map_err(source_error)?;
+        let acquired = (self.acquire)(&Request::Saved(walk)).map_err(source_error)?;
         let walked = acquired.children.len();
-        if !acquired.stopped && !acquired.complete {
+        if !acquired.complete {
             return Err(SourceError::Http(format!(
-                "the Reddit walk ended after {walked} saves without reaching a save already \
-                 ingested or the end of the feed; nothing was taken, so no save is skipped. \
-                 Run again; if it repeats, the saved feed is answering malformed pages"
+                "the Reddit walk ended after {walked} new saves without reaching the end of the \
+                 saved listing; nothing was taken. Run again; if it repeats, the saved feed is \
+                 answering malformed pages"
             )));
         }
         let take = walked.min(n);
         let mut listing = Listing::default();
-        let mut taken = 0;
         for child in acquired.children[walked - take..].iter().rev() {
             match items_from(child, self.clipped) {
                 Ok(items) => listing.items.extend(items),
-                Err(rejected) if thread_gone(child) => listing.rejected.push(rejected),
-                Err(rejected) => {
-                    listing.warnings.push(format!(
-                        "held at {}: it and newer saves are left for the next run",
-                        rejected
-                            .key
-                            .as_ref()
-                            .map_or("-".to_string(), ToString::to_string)
-                    ));
-                    listing.rejected.push(rejected);
-                    break;
-                }
+                Err(rejected) => listing.rejected.push(rejected),
             }
-            taken += 1;
         }
         listing
             .warnings
-            .extend(walk_warnings(&acquired, &self.stop_at, taken));
+            .extend(walk_warnings(walked, !self.skip.is_empty(), take));
         Ok(listing)
     }
 
-    /// Not built yet: fetching saves by id is R2's backlog import from
-    /// Reddit's data export.
+    /// The given saves (fullnames, `t3_…` or `t1_…`), in the order asked,
+    /// [`IDS_PER_CALL`] a browser run. A run that fails ends the listing
+    /// with a warning, keeping the saves of the runs before it; a failure
+    /// in the first run, or a refused login, is an error.
     fn by_ids(&mut self, ids: &[String]) -> Result<Listing, SourceError> {
-        let rejected = ids
-            .iter()
-            .map(|id| Rejected {
-                key: ItemKey::new(SourceKind::Reddit, id).ok(),
-                reason: "Reddit saves by id come with the backlog import (R2), not built yet"
-                    .to_string(),
-            })
-            .collect();
-        Ok(Listing {
-            rejected,
-            ..Listing::default()
-        })
+        let mut listing = Listing::default();
+        let (valid, invalid): (Vec<&String>, Vec<&String>) =
+            ids.iter().partition(|id| is_fullname(id));
+        listing
+            .rejected
+            .extend(invalid.into_iter().map(|id| Rejected {
+                key: None,
+                reason: format!("not a post or comment fullname: {id:?}"),
+            }));
+        let valid: Vec<String> = valid.into_iter().cloned().collect();
+        for (n, chunk) in valid.chunks(IDS_PER_CALL).enumerate() {
+            match self.fetch_ids(chunk, &mut listing) {
+                Ok(()) => {}
+                Err(e) if n == 0 || matches!(e, SourceError::Auth(_)) => return Err(e),
+                Err(e) => {
+                    let left = valid.len() - n * IDS_PER_CALL;
+                    listing.warnings.push(format!(
+                        "stopped with {left} saves not fetched: {e}; run again to continue"
+                    ));
+                    break;
+                }
+            }
+        }
+        Ok(listing)
     }
+}
+
+/// `t3_<id>` or `t1_<id>`, the id base-36 as Reddit writes it.
+pub fn is_fullname(text: &str) -> bool {
+    let Some(id) = text
+        .strip_prefix("t3_")
+        .or_else(|| text.strip_prefix("t1_"))
+    else {
+        return false;
+    };
+    (1..=13).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 fn source_error(e: ConnectorError) -> SourceError {
@@ -171,13 +211,13 @@ fn thread_gone(child: &Value) -> bool {
     child.get("thread_gone").and_then(Value::as_bool) == Some(true)
 }
 
-/// What the caller should know about a complete or stopped walk: the
-/// listing cap, and saves left for the next run.
-fn walk_warnings(acquired: &AcquireOutput, stop_at: &[String], taken: usize) -> Vec<String> {
-    let walked = acquired.children.len();
+/// What the caller should know about a complete walk that found
+/// `walked` new saves (`ingested_before`: the ledger already held saves)
+/// and took `taken` of them: the listing cap, and saves left for the next
+/// run.
+fn walk_warnings(walked: usize, ingested_before: bool, taken: usize) -> Vec<String> {
     let mut warnings = Vec::new();
-    let past_cap = walked >= LISTING_CAP_GUARD && !acquired.stopped;
-    if past_cap && !stop_at.is_empty() {
+    if walked >= LISTING_CAP_GUARD && ingested_before {
         warnings.push(format!(
             "{walked} new saves since the last run is near Reddit's ~1,000 listing cap; \
              saves older than the listing are only in Reddit's data export"
@@ -220,7 +260,7 @@ fn items_from(child: &Value, clipped: NaiveDate) -> Result<Vec<Item>, Rejected> 
     };
     // The target first: the runner takes items in order and finishes
     // every item it took, so whenever the thread is in the ledger (and
-    // so a stop point) its target is too.
+    // so skipped by later walks) its target is too.
     let mut items = Vec::new();
     if let Some(link) = target_link(&thread) {
         let link_key = ItemKey::new(SourceKind::Reddit, &format!("{name}-link"))
@@ -489,21 +529,11 @@ mod tests {
         }
     }
 
-    fn acquired(n: usize, complete: bool, stopped: bool) -> AcquireOutput {
-        AcquireOutput {
-            account: "me".to_string(),
-            children: vec![Value::Null; n],
-            complete,
-            stopped,
-        }
-    }
-
     #[test]
     fn warnings_name_the_cap_and_what_was_left() {
-        let known = vec!["t3_k".to_string()];
-        assert!(walk_warnings(&acquired(3, false, true), &known, 3).is_empty());
-        assert!(walk_warnings(&acquired(3, true, false), &[], 3).is_empty());
-        let cap = walk_warnings(&acquired(LISTING_CAP_GUARD, true, false), &known, 5);
+        assert!(walk_warnings(3, true, 3).is_empty());
+        assert!(walk_warnings(LISTING_CAP_GUARD, false, LISTING_CAP_GUARD).is_empty());
+        let cap = walk_warnings(LISTING_CAP_GUARD, true, 5);
         assert!(cap[0].contains("listing cap"), "{cap:?}");
         assert!(cap[1].contains("985 newer saves"), "{cap:?}");
     }

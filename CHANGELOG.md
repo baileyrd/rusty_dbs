@@ -11,6 +11,12 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **Reddit backlog and followed subreddits** (`dbs-pipeline --source
+  reddit`, #1665, #1666): `--export DIR` imports a Reddit data export's
+  saves by id (its `--dry-run` measures the ~1,000 listing cap);
+  `--followed` ingests each subscribed subreddit's top 5 posts of the
+  week; `--expire-followed` deletes those raw notes after 90 days unless
+  saved later or cited, recording each as `expired` in the ledger.
 - **Raindrop YouTube bookmarks** (`dbs-pipeline`, #1677): a bookmark of
   a YouTube video (watch, `youtu.be`, Shorts) is written from its captions
   like a liked video, under the bookmark's key, instead of failing as a

@@ -96,7 +96,10 @@ pub trait Source {
 - Acquisition: the existing Playwright session and `scripts/acquire.py`,
   extended with a `stop_at` id so an incremental walk ends at the first
   already-ledgered id instead of paging the whole feed. `saved.json` is
-  ordered by save time, newest first.
+  ordered by save time, newest first. *Changed with R2 (#1665):* the
+  walk now pages the whole listing (at most ~1,000 saves) and skips every
+  settled id, because a backlog imported by id leaves no settled id that
+  marks where unsettled saves end.
 - Cadence: **daily**. Nano saves far fewer than 1,000 items a day, so a
   daily walk never loses anything to the cap; a weekly one is also safe
   unless a week holds 1,000 saves.
@@ -202,9 +205,9 @@ Order assumes batch 1 (#1310) has proven the Raindrop path.
 | R0 | Reddit backup: withhold the reconcile marker when the saved walk returns ≥ 990 items (stops old saves being soft-deleted). Small fix, can go now. | — |
 | P1 | Generalise the port: `ItemKey`, `Body`, ledger keyed by `ItemKey` (reads old lines), sink `raw/<source>/<id>.md`, frontmatter `source_kind`/`source_id`. No behaviour change for Raindrop. | #1310 |
 | R1 | Reddit thread renderer (pure, fixtures) + saved-items adapter with `stop_at` incremental walk and thread fetch. | P1 |
-| R2 | Reddit backlog: import the data export's id lists through `by_ids`; report the cap measurement. Needs Nano's export. | R1 |
+| R2 | Reddit backlog: import the data export's id lists through `by_ids`; report the cap measurement. Needs Nano's export. Built (#1665): `--export DIR`, cap in its `--dry-run`. | R1 |
 | Y1 | YouTube transcript renderer (pure, json3 fixtures, rolling-dupe collapse) + Liked/Watch Later adapter with yt-dlp subtitles; no-caption → skip and record. | P1 |
-| R3 | Followed subreddits: top-N weekly + 90-day raw expiry. Per Nano's Q1. | R1 |
+| R3 | Followed subreddits: top-N weekly + 90-day raw expiry. Per Nano's Q1. Built (#1666): `--followed`, `--expire-followed`. | R1 |
 | Y2 | Subscriptions: RSS poll + allowlist (or Nano's Q2 choice). | Y1 |
 | ~~Y3~~ | ~~Optional local STT~~ (dropped: Nano chose skip and record, 2026-12-01). | — |
 

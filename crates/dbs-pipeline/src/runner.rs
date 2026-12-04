@@ -145,7 +145,8 @@ fn count(summary: &mut Summary, outcome: Outcome) {
         Outcome::AlreadySettled => summary.already_settled += 1,
         Outcome::Recorded(Status::Done) => summary.done += 1,
         Outcome::Recorded(Status::Failed) => summary.failed += 1,
-        Outcome::Recorded(Status::Skipped) => summary.skipped += 1,
+        // The runner never expires an item; retention does (#1666).
+        Outcome::Recorded(Status::Skipped | Status::Expired) => summary.skipped += 1,
     }
 }
 

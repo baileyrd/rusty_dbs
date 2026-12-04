@@ -407,31 +407,93 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(900);
 /// requests.
 const THREAD_FETCH_ALLOWANCE: Duration = Duration::from_secs(10);
 
-/// What the knowledge pipeline asks of a walk besides the backup's
-/// (Mill Board #1664). The default is the backup's walk: the whole
+/// What the knowledge pipeline asks of the acquisition script (Mill Board
+/// #1664, #1665, #1666). The backup asks for `Request::Saved(Walk::default())`:
+/// the whole saved feed, no threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Walk the saved feed, newest first.
+    Saved(Walk),
+    /// Fetch these saves by fullname (`/api/info`, 100 a call), each with
+    /// its thread. Ids Reddit does not return come back in
+    /// [`AcquireOutput::missing`].
+    Ids(Vec<String>),
+    /// The week's top `per_subreddit` posts of every subscribed
+    /// subreddit, each with its thread; posts named in `skip` are left out.
+    Followed {
+        per_subreddit: usize,
+        skip: Vec<String>,
+    },
+}
+
+impl Request {
+    /// The request as the script reads it, or `None` for the backup's
+    /// default walk, which needs no request file.
+    pub fn to_json(&self) -> Option<Value> {
+        match self {
+            Request::Saved(walk) if *walk == Walk::default() => None,
+            Request::Saved(walk) => Some(serde_json::json!({
+                "mode": "saved",
+                "skip": walk.skip,
+                "threads": walk.threads,
+            })),
+            Request::Ids(ids) => Some(serde_json::json!({"mode": "ids", "ids": ids})),
+            Request::Followed {
+                per_subreddit,
+                skip,
+            } => Some(serde_json::json!({
+                "mode": "followed",
+                "per_subreddit": per_subreddit,
+                "skip": skip,
+            })),
+        }
+    }
+
+    /// Threads the request may fetch at most, for the run's time limit.
+    fn thread_bound(&self) -> usize {
+        match self {
+            Request::Saved(walk) => walk.threads,
+            Request::Ids(ids) => ids.len(),
+            Request::Followed { per_subreddit, .. } => {
+                per_subreddit.saturating_mul(MAX_FOLLOWED_SUBREDDITS)
+            }
+        }
+    }
+}
+
+/// Subscribed subreddits `acquire.py` lists at most (its `_MAX_SUBREDDITS`).
+const MAX_FOLLOWED_SUBREDDITS: usize = 200;
+
+/// A walk of the saved feed. The default is the backup's walk: the whole
 /// feed, no threads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Walk {
-    /// Fullnames already ingested: the walk ends at the first of them.
-    pub stop_at: Vec<String>,
+    /// Fullnames already ingested: left out of the walk's children. The
+    /// walk always goes on to the listing's end (at most ~1,000 saves),
+    /// because ingestion order is not save order once a backlog is
+    /// imported by id (#1665), so no settled save marks a frontier.
+    pub skip: Vec<String>,
     /// Fetch the thread around each of the oldest `threads` children
-    /// walked (each child then holds `thread` or `thread_error`).
+    /// kept (each child then holds `thread` or `thread_error`).
     pub threads: usize,
 }
 
-/// The logged-in account name and every raw saved-listing `children`
-/// entry the script paged through, undecoded — [`record_from_child`]
-/// does the actual mapping.
-#[derive(Debug)]
+/// The logged-in account name and every raw listing `children` entry the
+/// script returned, undecoded — [`record_from_child`] does the actual
+/// mapping.
+#[derive(Debug, Default)]
 pub struct AcquireOutput {
     pub account: String,
-    /// Newest first, as the saved listing orders them.
+    /// A saved walk's children are newest first, as the saved listing
+    /// orders them; an ids request's are in the order asked.
     pub children: Vec<Value>,
     /// The walk reached the listing's end. False when it stopped at
     /// `max_pages`, or when the script did not say (fail safe).
     pub complete: bool,
-    /// The walk ended at one of [`Walk::stop_at`].
-    pub stopped: bool,
+    /// An ids request's ids that Reddit did not return.
+    pub missing: Vec<String>,
+    /// A followed request's subscribed subreddits.
+    pub subreddits: Vec<String>,
 }
 
 fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorError {
@@ -509,44 +571,57 @@ fn acquire_using(
             .get("complete")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        stopped: parsed
-            .get("stopped")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        missing: strings_field(&parsed, "missing"),
+        subreddits: strings_field(&parsed, "subreddits"),
     })
 }
 
-/// The script's positional arguments, in its documented order.
+/// A list of strings in the script's result; absent means empty.
+fn strings_field(parsed: &Value, key: &str) -> Vec<String> {
+    parsed
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The script's positional arguments, in its documented order; the
+/// request file is left out for the backup's default walk.
 fn script_args(
     session_dir: &str,
     headless: bool,
     max_pages: u32,
     delay: f64,
-    walk: &Walk,
+    request_file: Option<&Path>,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         session_dir.to_string(),
         headless.to_string(),
         max_pages.to_string(),
         delay.to_string(),
-        walk.stop_at.join(","),
-        walk.threads.to_string(),
-    ]
+    ];
+    args.extend(request_file.map(|p| p.to_string_lossy().into_owned()));
+    args
 }
 
-/// Walks the saved feed of the session in `session_dir`: stages
-/// [`ACQUIRE_SCRIPT`] to a temp file and runs it through whichever
-/// interpreter [`find_python`] resolves.
+/// Runs `request` in the session in `session_dir`: stages
+/// [`ACQUIRE_SCRIPT`] (and the request, when it has one) to temp files and
+/// runs it through whichever interpreter [`find_python`] resolves.
 ///
 /// # Errors
 /// The script's own failure kinds (auth, rate limit, config), or a
 /// transient error when it cannot run or answers garbage.
-pub fn acquire_saved(
+pub fn acquire(
     session_dir: &str,
     headless: bool,
     max_pages: u32,
     delay: f64,
-    walk: &Walk,
+    request: &Request,
 ) -> Result<AcquireOutput, ConnectorError> {
     let interpreter = find_python().ok_or_else(|| {
         ConnectorError::Config(
@@ -556,30 +631,42 @@ pub fn acquire_saved(
                 .to_string(),
         )
     })?;
-    let script_path = std::env::temp_dir().join(format!(
-        "dbs-connector-reddit-acquire-{}-{:?}.py",
+    let stem = std::env::temp_dir().join(format!(
+        "dbs-connector-reddit-acquire-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
-    std::fs::write(&script_path, ACQUIRE_SCRIPT).map_err(|e| {
-        ConnectorError::Transient(format!(
-            "reddit: failed to stage the acquisition script: {e}"
-        ))
-    })?;
-    let result = acquire_using(
-        interpreter,
-        &script_path,
-        &script_args(session_dir, headless, max_pages, delay, walk),
-        acquire_timeout(walk, delay),
-    );
+    let script_path = stem.with_extension("py");
+    let request_path = stem.with_extension("json");
+    let staged = stage(&script_path, ACQUIRE_SCRIPT).and_then(|()| match request.to_json() {
+        Some(json) => {
+            stage(&request_path, &json.to_string()).map(|()| Some(request_path.as_path()))
+        }
+        None => Ok(None),
+    });
+    let result = staged.and_then(|request_file| {
+        acquire_using(
+            interpreter,
+            &script_path,
+            &script_args(session_dir, headless, max_pages, delay, request_file),
+            acquire_timeout(request, delay),
+        )
+    });
     let _ = std::fs::remove_file(&script_path);
+    let _ = std::fs::remove_file(&request_path);
     result
 }
 
-/// [`ACQUIRE_TIMEOUT`] plus time for each thread fetched.
-fn acquire_timeout(walk: &Walk, delay: f64) -> Duration {
+fn stage(path: &Path, text: &str) -> Result<(), ConnectorError> {
+    std::fs::write(path, text).map_err(|e| {
+        ConnectorError::Transient(format!("reddit: failed to stage {}: {e}", path.display()))
+    })
+}
+
+/// [`ACQUIRE_TIMEOUT`] plus time for each thread the request may fetch.
+fn acquire_timeout(request: &Request, delay: f64) -> Duration {
     let per_thread = Duration::from_secs_f64(delay.max(0.0)) + THREAD_FETCH_ALLOWANCE;
-    let threads = u32::try_from(walk.threads).unwrap_or(u32::MAX);
+    let threads = u32::try_from(request.thread_bound()).unwrap_or(u32::MAX);
     per_thread
         .checked_mul(threads)
         .and_then(|t| ACQUIRE_TIMEOUT.checked_add(t))
@@ -869,7 +956,13 @@ impl Connector for RedditConnector {
         }
 
         self.fetch_with_acquire(ctx, session_dir, |dir, headless, pages, delay| {
-            acquire_saved(dir, headless, pages, delay, &Walk::default())
+            acquire(
+                dir,
+                headless,
+                pages,
+                delay,
+                &Request::Saved(Walk::default()),
+            )
         })
     }
 }
@@ -1251,7 +1344,7 @@ mod tests {
                 account: "me".to_string(),
                 children: children.clone(),
                 complete,
-                stopped: false,
+                ..AcquireOutput::default()
             })
         }
     }
@@ -1529,7 +1622,7 @@ mod tests {
         let result = acquire_using(
             "/bin/sh",
             &script,
-            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
+            &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1551,7 +1644,7 @@ mod tests {
         acquire_using(
             "/bin/sh",
             &script,
-            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
+            &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
         )
         .unwrap()
@@ -1570,7 +1663,7 @@ mod tests {
             let result = acquire_using(
                 "/bin/sh",
                 &script,
-                &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
+                &script_args("/some/dir", true, 10, 0.0, None),
                 Duration::from_secs(5),
             );
             assert!(
@@ -1591,9 +1684,9 @@ acq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acq)
 pages = iter(json.loads(sys.argv[3]))
 acq._page_get = lambda page, url: (200, next(pages))
-stop_at = frozenset(n for n in sys.argv[4].split(",") if n)
-children, complete, stopped = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0, stop_at)
-print(json.dumps([[c["data"]["name"] for c in children], complete, stopped]))
+skip = frozenset(n for n in sys.argv[4].split(",") if n)
+children, complete = acq._walk_saved_json(None, "me", int(sys.argv[2]), 0, skip)
+print(json.dumps([[c["data"]["name"] for c in children], complete]))
 "#;
 
     // -- The real `_attach_threads`, answering each thread URL from a
@@ -1628,18 +1721,17 @@ print(json.dumps(children))
 
     /// Runs the walk over `pages` (raw response bodies) with `max_pages`.
     fn walk_fixture(python: &str, pages: &[&str], max_pages: u32) -> (usize, bool) {
-        let (names, complete, stopped) = walk_until(python, pages, max_pages, &[]);
-        assert!(!stopped, "no stop_at, so never stopped");
+        let (names, complete) = walk_skipping(python, pages, max_pages, &[]);
         (names.len(), complete)
     }
 
-    /// Runs the walk with a `stop_at` set: (names kept, complete, stopped).
-    fn walk_until(
+    /// Runs the walk with a `skip` set: (names kept, complete).
+    fn walk_skipping(
         python: &str,
         pages: &[&str],
         max_pages: u32,
-        stop_at: &[&str],
-    ) -> (Vec<String>, bool, bool) {
+        skip: &[&str],
+    ) -> (Vec<String>, bool) {
         let dir = temp_dir("walk");
         let script = dir.join("acquire.py");
         let driver = dir.join("driver.py");
@@ -1651,7 +1743,7 @@ print(json.dumps(children))
             .arg(&script)
             .arg(max_pages.to_string())
             .arg(serde_json::to_string(pages).unwrap())
-            .arg(stop_at.join(","))
+            .arg(skip.join(","))
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -1681,27 +1773,15 @@ print(json.dumps(children))
     }
 
     #[test]
-    fn walk_ends_at_the_first_already_ingested_fullname() {
+    fn walk_leaves_out_ingested_saves_and_goes_on_to_the_end() {
         let Some(py) = python_for_walk_tests() else {
             return;
         };
         let first = listing_page(&["t3_new", "t1_newer"], Some("t1_newer"));
-        let second = listing_page(&["t3_more", "t3_seen", "t3_old"], Some("t3_old"));
-        let (names, complete, stopped) =
-            walk_until(py, &[&first, &second], 5, &["t3_seen", "t3_gone"]);
-        assert_eq!(names, ["t3_new", "t1_newer", "t3_more"]);
-        assert!(stopped && !complete);
-    }
-
-    #[test]
-    fn walk_with_no_ingested_fullname_in_the_feed_runs_to_the_end() {
-        let Some(py) = python_for_walk_tests() else {
-            return;
-        };
-        let only = listing_page(&["t3_a", "t3_b"], None);
-        let (names, complete, stopped) = walk_until(py, &[&only], 5, &["t3_unsaved"]);
-        assert_eq!(names.len(), 2);
-        assert!(complete && !stopped);
+        let second = listing_page(&["t3_more", "t3_seen", "t3_old"], None);
+        let (names, complete) = walk_skipping(py, &[&first, &second], 5, &["t3_seen", "t3_gone"]);
+        assert_eq!(names, ["t3_new", "t1_newer", "t3_more", "t3_old"]);
+        assert!(complete);
     }
 
     const POST_THREAD: &str =
@@ -1810,6 +1890,129 @@ print(json.dumps(children))
             .to_string()
     }
 
+    // -- The real `_run` for one request, answering each URL from a map
+    // (URL -> [status, body]; any other URL is a 404). Prints the result
+    // fields, or the failure line when the script exits. ----------------
+
+    const RUN_DRIVER: &str = r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("acquire", sys.argv[1])
+acq = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acq)
+request = json.loads(sys.argv[2])
+answers = json.loads(sys.argv[3])
+acq._page_get = lambda page, url: tuple(answers.get(url, [404, ""]))
+try:
+    result = acq._run(None, "me", request, 5, 0)
+except SystemExit:
+    sys.exit(0)
+print(json.dumps(result))
+"#;
+
+    fn run_request(python: &str, request: &Value, answers: &Value) -> Value {
+        let dir = temp_dir("run");
+        let script = dir.join("acquire.py");
+        let driver = dir.join("driver.py");
+        std::fs::write(&script, ACQUIRE_SCRIPT).unwrap();
+        std::fs::write(&driver, RUN_DRIVER).unwrap();
+        let out = std::process::Command::new(python)
+            .arg("-I")
+            .arg(&driver)
+            .arg(&script)
+            .arg(request.to_string())
+            .arg(answers.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(stdout.lines().last().unwrap_or("null")).unwrap()
+    }
+
+    fn names_of(result: &Value) -> Vec<String> {
+        result["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["data"]["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    const THREAD_JSON: &str = r#"[{"kind": "Listing"}, {"kind": "Listing"}]"#;
+
+    fn thread_url(id: &str) -> String {
+        format!("https://www.reddit.com/comments/{id}.json?sort=top&limit=10&depth=2&raw_json=1")
+    }
+
+    #[test]
+    fn a_saved_walk_leaves_out_skipped_saves_but_walks_past_them() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = "https://www.reddit.com/user/me/saved.json?limit=100&raw_json=1";
+        let answers = serde_json::json!({
+            first: [200, listing_page(&["t3_new", "t3_known", "t3_older"], None)],
+            thread_url("older"): [200, THREAD_JSON],
+        });
+        let request = serde_json::json!({"mode": "saved", "skip": ["t3_known"], "threads": 1});
+        let result = run_request(py, &request, &answers);
+        assert_eq!(names_of(&result), ["t3_new", "t3_older"]);
+        assert_eq!(result["complete"], true);
+        assert!(result["children"][1]["thread"].is_array(), "{result}");
+        assert!(result["children"][0].get("thread").is_none());
+    }
+
+    #[test]
+    fn an_ids_request_keeps_the_asked_order_and_names_what_is_missing() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let info = "https://www.reddit.com/api/info.json?id=t3_b,t3_a,t3_gone&raw_json=1";
+        let answers = serde_json::json!({
+            info: [200, listing_page(&["t3_a", "t3_b"], None)],
+            thread_url("a"): [200, THREAD_JSON],
+            thread_url("b"): [200, THREAD_JSON],
+        });
+        let request =
+            serde_json::json!({"mode": "ids", "ids": ["t3_b", "t3_a", "t3_gone", "bad id"]});
+        let result = run_request(py, &request, &answers);
+        assert_eq!(names_of(&result), ["t3_b", "t3_a"]);
+        assert_eq!(result["missing"], serde_json::json!(["t3_gone", "bad id"]));
+        assert!(result["children"][0]["thread"].is_array());
+        assert!(result["children"][1]["thread"].is_array());
+    }
+
+    #[test]
+    fn a_followed_request_takes_each_subreddits_top_posts_but_skipped_ones() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let subs = serde_json::json!({"kind": "Listing", "data": {"after": null, "children": [
+            {"kind": "t5", "data": {"name": "t5_1", "display_name": "rust"}},
+            {"kind": "t5", "data": {"name": "t5_2", "display_name": "private_one"}},
+            {"kind": "t5", "data": {"name": "t5_3", "display_name": "bad/name"}},
+        ]}});
+        let answers = serde_json::json!({
+            "https://www.reddit.com/subreddits/mine/subscriber.json?limit=100&raw_json=1": [200, subs.to_string()],
+            "https://www.reddit.com/r/rust/top.json?t=week&limit=2&raw_json=1":
+                [200, listing_page(&["t3_one", "t3_seen", "t3_three"], None)],
+            "https://www.reddit.com/r/private_one/top.json?t=week&limit=2&raw_json=1": [403, ""],
+            thread_url("one"): [200, THREAD_JSON],
+        });
+        let request =
+            serde_json::json!({"mode": "followed", "per_subreddit": 2, "skip": ["t3_seen"]});
+        let result = run_request(py, &request, &answers);
+        assert_eq!(
+            result["subreddits"],
+            serde_json::json!(["rust", "private_one"])
+        );
+        assert_eq!(
+            names_of(&result),
+            ["t3_one"],
+            "top 2 asked, one of them skipped"
+        );
+        assert!(result["children"][0]["thread"].is_array());
+    }
+
     const MALFORMED_PAGES: &[&str] = &[
         "not json",
         "null",
@@ -1903,7 +2106,7 @@ print(json.dumps(children))
         acquire_using(
             "/bin/sh",
             &script,
-            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
+            &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
         )
     }
@@ -1938,7 +2141,7 @@ print(json.dumps(children))
         let result = acquire_using(
             "/bin/sh",
             &script,
-            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
+            &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
         );
         match result {
@@ -1961,7 +2164,7 @@ print(json.dumps(children))
         let result = acquire_using(
             "/bin/sh",
             &script,
-            &script_args("/some/dir", true, 10, 0.0, &Walk::default()),
+            &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
         );
         match result {
@@ -1976,12 +2179,12 @@ print(json.dumps(children))
         let dir = temp_dir("acquire-args");
         // Echo the argv it was given back as the "account" field, so
         // the assertion proves session_dir/headless/max_pages/delay
-        // all reach the script positionally in that order, then the walk's
-        // stop_at list and thread count.
+        // all reach the script positionally in that order, then the
+        // request file.
         let path = dir.join("echo_args.sh");
         std::fs::write(
             &path,
-            "#!/bin/sh\necho \"{\\\"ok\\\": true, \\\"account\\\": \\\"$1|$2|$3|$4|$5|$6\\\", \
+            "#!/bin/sh\necho \"{\\\"ok\\\": true, \\\"account\\\": \\\"$1|$2|$3|$4|$5\\\", \\
              \\\"children\\\": []}\"\n",
         )
         .unwrap();
@@ -1990,23 +2193,45 @@ print(json.dumps(children))
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let request = std::path::Path::new("/tmp/request.json");
         let result = acquire_using(
             "/bin/sh",
             &path,
-            &script_args(
-                "/my/session/dir",
-                false,
-                42,
-                1.5,
-                &Walk {
-                    stop_at: vec!["t3_a".to_string(), "t1_b".to_string()],
-                    threads: 7,
-                },
-            ),
+            &script_args("/my/session/dir", false, 42, 1.5, Some(request)),
             Duration::from_secs(5),
         )
         .unwrap();
-        assert_eq!(result.account, "/my/session/dir|false|42|1.5|t3_a,t1_b|7");
+        assert_eq!(
+            result.account,
+            "/my/session/dir|false|42|1.5|/tmp/request.json"
+        );
+        assert!(result.missing.is_empty() && result.subreddits.is_empty());
+    }
+
+    #[test]
+    fn only_the_backups_default_walk_goes_without_a_request_file() {
+        assert_eq!(Request::Saved(Walk::default()).to_json(), None);
+        let walk = Request::Saved(Walk {
+            skip: vec!["t1_b".to_string()],
+            threads: 7,
+        });
+        assert_eq!(
+            walk.to_json(),
+            Some(serde_json::json!({"mode": "saved", "skip": ["t1_b"], "threads": 7}))
+        );
+        assert_eq!(
+            Request::Ids(vec!["t3_a".to_string()]).to_json(),
+            Some(serde_json::json!({"mode": "ids", "ids": ["t3_a"]}))
+        );
+        let followed = Request::Followed {
+            per_subreddit: 5,
+            skip: Vec::new(),
+        };
+        assert_eq!(followed.thread_bound(), 5 * MAX_FOLLOWED_SUBREDDITS);
+        assert_eq!(
+            followed.to_json(),
+            Some(serde_json::json!({"mode": "followed", "per_subreddit": 5, "skip": []}))
+        );
     }
 
     #[test]
