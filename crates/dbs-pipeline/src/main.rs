@@ -58,7 +58,7 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use dbs_clip::youtube::VideoId;
-use dbs_connector_reddit::{acquire, Request, Walk};
+use dbs_connector_reddit::{acquire, Progress, Request, Walk};
 use dbs_connector_youtube::{YouTubeConfig, YouTubeConnector};
 use dbs_core::CancelToken;
 use dbs_pipeline::fetch::{page_http_client, CopyStore, NoCopies};
@@ -210,6 +210,7 @@ fn execute_reddit(args: &Args) -> Result<(), String> {
             REDDIT_MAX_PAGES,
             REDDIT_DELAY_SECS,
             request,
+            Progress::Echo,
         )
     };
     match &args.selection {

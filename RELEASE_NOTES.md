@@ -8,6 +8,31 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: live progress for Reddit runs (Mill Board #1666)
+**2026-12-04**
+
+Nano's first `--followed` run after #311 looked stuck: the acquisition
+script's progress went to a piped stderr that was read only when the
+run ended, so a 15-minute run printed nothing.
+
+- `dbs_connector_support::run_python_script_echoing`: like
+  `run_python_script_using`, but a thread copies each stderr line to this
+  process's stderr as it arrives and still keeps all of it in
+  `Output::stderr`.
+- `dbs_connector_reddit::acquire` takes a `Progress` (`Quiet` or
+  `Echo`). The pipeline passes `Echo`; the backup's connector passes
+  `Quiet`, because its parent pipes the connector's stderr without
+  reading it while it runs.
+- `acquire.py` `_progress` lines: `saved page N: K items`,
+  `ids N/M looked up`, `N subscribed subreddits`,
+  `r/<sub> (i/N): K new posts`, `thread i/N`, and the 429 retry and
+  passed-over lines, each flushed.
+
+Tests: the echoing launcher keeps stdout, stderr and the exit code; the
+followed driver test checks the progress lines. No new dependencies.
+
+---
+
 ## Knowledge pipeline: wait out Reddit's rate limit (Mill Board #1666)
 **2026-12-04**
 

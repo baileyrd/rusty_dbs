@@ -43,7 +43,8 @@ pub mod tiptap;
 pub mod watchdog;
 
 pub use python_launch::{
-    find_python, run_python_script, run_python_script_using, PythonLaunchError,
+    find_python, run_python_script, run_python_script_echoing, run_python_script_using,
+    PythonLaunchError,
 };
 pub use spawn::spawn_retrying_busy;
 pub use step_fetch::{step_fetch, EventQueue, Step};

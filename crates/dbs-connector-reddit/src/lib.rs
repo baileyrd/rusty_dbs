@@ -58,7 +58,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use dbs_connector_support::{find_python, run_python_script_using, step_fetch, EventQueue, Step};
+use dbs_connector_support::{
+    find_python, run_python_script_echoing, run_python_script_using, step_fetch, EventQueue, Step,
+};
 use dbs_core::export_profile::ExportProfile;
 use dbs_core::parse_iso;
 use dbs_core::{
@@ -504,6 +506,17 @@ pub struct AcquireOutput {
     pub stopped: Option<String>,
 }
 
+/// Whether the acquisition script's progress lines (its stderr) are
+/// shown while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Kept for an error message only: the backup's connector run,
+    /// whose stderr pipe nobody reads while it works.
+    Quiet,
+    /// Echoed line by line as they come: the pipeline's long runs.
+    Echo,
+}
+
 fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorError {
     match kind {
         "auth" => ConnectorError::Auth(message),
@@ -524,8 +537,13 @@ fn acquire_using(
     script: &Path,
     args: &[String],
     timeout: Duration,
+    progress: Progress,
 ) -> Result<AcquireOutput, ConnectorError> {
-    let output = run_python_script_using(interpreter, script, args, timeout).map_err(|e| {
+    let run = match progress {
+        Progress::Quiet => run_python_script_using,
+        Progress::Echo => run_python_script_echoing,
+    };
+    let output = run(interpreter, script, args, timeout).map_err(|e| {
         ConnectorError::Transient(format!(
             "reddit: failed to run the saved-feed acquisition script: {e}"
         ))
@@ -634,6 +652,7 @@ pub fn acquire(
     max_pages: u32,
     delay: f64,
     request: &Request,
+    progress: Progress,
 ) -> Result<AcquireOutput, ConnectorError> {
     let interpreter = find_python().ok_or_else(|| {
         ConnectorError::Config(
@@ -662,6 +681,7 @@ pub fn acquire(
             &script_path,
             &script_args(session_dir, headless, max_pages, delay, request_file),
             acquire_timeout(request, delay),
+            progress,
         )
     });
     let _ = std::fs::remove_file(&script_path);
@@ -976,6 +996,7 @@ impl Connector for RedditConnector {
                 pages,
                 delay,
                 &Request::Saved(Walk::default()),
+                Progress::Quiet,
             )
         })
     }
@@ -1638,6 +1659,7 @@ mod tests {
             &script,
             &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
+            Progress::Quiet,
         )
         .unwrap();
         assert_eq!(result.account, "someone");
@@ -1660,6 +1682,7 @@ mod tests {
             &script,
             &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
+            Progress::Quiet,
         )
         .unwrap()
     }
@@ -1679,6 +1702,7 @@ mod tests {
                 &script,
                 &script_args("/some/dir", true, 10, 0.0, None),
                 Duration::from_secs(5),
+                Progress::Quiet,
             );
             assert!(
                 matches!(result, Err(ConnectorError::Transient(_))),
@@ -1933,6 +1957,11 @@ print(json.dumps(result))
 "#;
 
     fn run_request(python: &str, request: &Value, answers: &Value) -> Value {
+        run_request_logged(python, request, answers).0
+    }
+
+    /// [`run_request`] and the script's stderr (its progress lines).
+    fn run_request_logged(python: &str, request: &Value, answers: &Value) -> (Value, String) {
         let dir = temp_dir("run");
         let script = dir.join("acquire.py");
         let driver = dir.join("driver.py");
@@ -1948,7 +1977,8 @@ print(json.dumps(result))
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str(stdout.lines().last().unwrap_or("null")).unwrap()
+        let result = serde_json::from_str(stdout.lines().last().unwrap_or("null")).unwrap();
+        (result, String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
     fn names_of(result: &Value) -> Vec<String> {
@@ -2023,11 +2053,18 @@ print(json.dumps(result))
         });
         let request =
             serde_json::json!({"mode": "followed", "per_subreddit": 2, "skip": ["t3_seen"]});
-        let result = run_request(py, &request, &answers);
+        let (result, log) = run_request_logged(py, &request, &answers);
         assert_eq!(
             result["subreddits"],
             serde_json::json!(["rust", "private_one"])
         );
+        for line in [
+            "reddit: 2 subscribed subreddits",
+            "reddit: r/rust (1/2): 1 new posts",
+            "reddit: thread 1/1",
+        ] {
+            assert!(log.contains(line), "{line:?} not in {log}");
+        }
         assert_eq!(
             names_of(&result),
             ["t3_one"],
@@ -2225,6 +2262,7 @@ print(json.dumps(result))
             &script,
             &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
+            Progress::Quiet,
         )
     }
 
@@ -2260,6 +2298,7 @@ print(json.dumps(result))
             &script,
             &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
+            Progress::Quiet,
         );
         match result {
             Err(ConnectorError::Transient(msg)) => assert!(msg.contains("unparseable"), "{msg}"),
@@ -2283,6 +2322,7 @@ print(json.dumps(result))
             &script,
             &script_args("/some/dir", true, 10, 0.0, None),
             Duration::from_secs(5),
+            Progress::Quiet,
         );
         match result {
             Err(ConnectorError::Transient(msg)) => assert!(msg.contains("no output"), "{msg}"),
@@ -2316,6 +2356,7 @@ print(json.dumps(result))
             &path,
             &script_args("/my/session/dir", false, 42, 1.5, Some(request)),
             Duration::from_secs(5),
+            Progress::Quiet,
         )
         .unwrap();
         assert_eq!(

@@ -23,8 +23,10 @@
 //! Not part of `dbs-core`'s public contract, same as this crate's
 //! other helpers — free to change without a `CORE_API_VERSION` bump.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{ChildStderr, Command, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::watchdog::{run_with_watchdog, WatchdogError};
@@ -104,17 +106,59 @@ pub fn run_python_script_using(
     args: &[String],
     timeout: Duration,
 ) -> Result<Output, PythonLaunchError> {
+    run_script(interpreter, script, args, timeout, Stderr::Capture)
+}
+
+/// [`run_python_script_using`], but each line the script writes to
+/// stderr is also echoed to this process's stderr as it arrives, so a
+/// long run's progress is visible while it works. `Output::stderr` still
+/// holds every line.
+pub fn run_python_script_echoing(
+    interpreter: &str,
+    script: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<Output, PythonLaunchError> {
+    run_script(interpreter, script, args, timeout, Stderr::Echo)
+}
+
+/// What happens to the script's stderr.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stderr {
+    Capture,
+    Echo,
+}
+
+fn run_script(
+    interpreter: &str,
+    script: &Path,
+    args: &[String],
+    timeout: Duration,
+    stderr: Stderr,
+) -> Result<Output, PythonLaunchError> {
     let mut cmd = Command::new(interpreter);
     dbs_core::process::no_console_window(&mut cmd);
     cmd.arg(script).args(args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(PythonLaunchError::Spawn)?;
+    let mut child = cmd.spawn().map_err(PythonLaunchError::Spawn)?;
+    let echo = match stderr {
+        Stderr::Echo => child.stderr.take().map(echo_lines),
+        Stderr::Capture => None,
+    };
 
     let description = format!("python script {}", script.display());
     let result = run_with_watchdog(
-        move || child.wait_with_output(),
+        move || {
+            let mut output = child.wait_with_output()?;
+            if let Some(echo) = echo {
+                output.stderr = echo
+                    .join()
+                    .map_err(|_| std::io::Error::other("stderr echo thread panicked"))?;
+            }
+            Ok(output)
+        },
         timeout,
         &description,
         None,
@@ -125,6 +169,23 @@ pub fn run_python_script_using(
         Err(WatchdogError::Inner(e)) => Err(PythonLaunchError::Spawn(e)),
         Err(WatchdogError::WorkerPanicked) => Err(PythonLaunchError::WorkerPanicked),
     }
+}
+
+/// Copies `stderr` line by line to this process's stderr while keeping
+/// every byte; the handle yields what was read when the pipe closes.
+fn echo_lines(stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut reader = BufReader::new(stderr);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let mut out = std::io::stderr().lock();
+            let _ = out.write_all(&line);
+            let _ = out.flush();
+            kept.append(&mut line);
+        }
+        kept
+    })
 }
 
 #[cfg(test)]
@@ -205,6 +266,22 @@ mod tests {
             run_python_script_using("/bin/sh", &script, &[], Duration::from_secs(5)).unwrap();
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "boom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_python_script_echoing_still_keeps_stdout_stderr_and_the_exit_code() {
+        let dir = temp_dir("echo");
+        let script = write_stub_script(
+            &dir,
+            "stub.sh",
+            "echo step-1 >&2\necho result\necho step-2 >&2\nexit 3",
+        );
+        let output =
+            run_python_script_echoing("/bin/sh", &script, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "result");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "step-1\nstep-2\n");
     }
 
     #[cfg(unix)]

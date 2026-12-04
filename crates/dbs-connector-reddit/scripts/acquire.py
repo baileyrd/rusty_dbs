@@ -64,6 +64,12 @@ from pathlib import Path
 from typing import Any
 
 
+def _progress(message: str) -> None:
+    """One progress line on stderr, flushed so a caller echoing it shows
+    it at once."""
+    print(f"reddit: {message}", file=sys.stderr, flush=True)
+
+
 def _fail(kind: str, message: str) -> None:
     print(json.dumps({"ok": False, "kind": kind, "message": message}))
     sys.exit(1)
@@ -152,7 +158,7 @@ def _get(page: Any, url: str) -> tuple[int, str]:
     for wait in _RATE_LIMIT_WAITS:
         if status != 429 or _rate_limit_waited + wait > _RATE_LIMIT_BUDGET:
             break
-        print(f"reddit: HTTP 429 at {url}; retrying in {wait} s", file=sys.stderr)
+        _progress(f"HTTP 429 at {url}; retrying in {wait} s")
         time.sleep(wait)
         _rate_limit_waited += wait
         status, text = _page_get(page, url)
@@ -268,6 +274,7 @@ def _walk_saved_json(
             print(f"reddit: {url} returned a malformed listing", file=sys.stderr)
             return children, False
         page_children, after = listing
+        _progress(f"saved page {_page_num + 1}: {len(page_children)} items")
 
         for child in page_children:
             fullname = child["data"]["name"]
@@ -338,6 +345,7 @@ def _attach_threads(
         return None
     pending = children[len(children) - count :]
     for done, child in enumerate(pending):
+        _progress(f"thread {done + 1}/{len(pending)}")
         url = _thread_url(child)
         if url is None:
             child["thread_error"] = "no post or comment id to fetch the thread by"
@@ -394,6 +402,7 @@ def _fetch_by_ids(
             _fail("transient", f"reddit: {url} returned a malformed listing")
         for child in listing[0]:
             found[child["data"]["name"]] = child
+        _progress(f"ids {start + len(batch)}/{len(wanted)} looked up")
         if delay:
             time.sleep(delay)
     children = [found[i] for i in wanted if i in found]
@@ -423,7 +432,9 @@ def _subscriptions(page: Any, max_pages: int, delay: float) -> list[str]:
             break
         if delay:
             time.sleep(delay)
-    return names[:_MAX_SUBREDDITS]
+    names = names[:_MAX_SUBREDDITS]
+    _progress(f"{len(names)} subscribed subreddits")
+    return names
 
 
 def _followed_top(
@@ -444,7 +455,7 @@ def _followed_top(
         url = f"https://www.reddit.com/r/{sub}/top.json?t=week&limit={per_subreddit}&raw_json=1"
         status, text = _get(page, url)
         if status in (403, 404):
-            print(f"reddit: r/{sub} answered HTTP {status}; passed over", file=sys.stderr)
+            _progress(f"r/{sub} answered HTTP {status}; passed over")
             continue
         if status == 429:
             left = len(subreddits) - done
@@ -453,11 +464,14 @@ def _followed_top(
         listing = _parse_listing(text)
         if listing is None:
             _fail("transient", f"reddit: {url} returned a malformed listing")
+        taken = 0
         for child in listing[0][:per_subreddit]:
             name = child["data"]["name"]
             if child.get("kind") == "t3" and name not in skip and name not in seen:
                 seen.add(name)
                 kept.append(child)
+                taken += 1
+        _progress(f"r/{sub} ({done + 1}/{len(subreddits)}): {taken} new posts")
         if delay:
             time.sleep(delay)
     return kept, None

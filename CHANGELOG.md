@@ -121,6 +121,10 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Reddit run progress** (`dbs-pipeline --source reddit`, #1666): the
+  pipeline's Reddit runs show live progress on stderr (saved pages, ids
+  looked up, each followed subreddit, each thread, 429 waits) instead of
+  nothing until the end. The backup's connector run stays quiet.
 - **Reddit rate limit** (`dbs-connector-reddit`, `dbs-pipeline`, #1666):
   every Reddit request now waits out an HTTP 429 (60, 120, 240 s) before
   failing, and a `--followed` run that still hits the limit keeps the
