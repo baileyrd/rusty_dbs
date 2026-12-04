@@ -43,8 +43,8 @@ pub(crate) fn select_roots(dom: &Dom, scores: &Scores) -> Option<Vec<NodeId>> {
 /// `class="article-meta"` that survived the first clean would vanish).
 /// Roots are exempt, so a chosen article is never emptied by cleanup.
 /// So is a wrapper holding most of the article's text: freeCodeCamp's
-/// `post-and-sidebar` holds the whole post (#1678). A comment thread never
-/// gets that exemption, however long the replies run.
+/// `post-and-sidebar` holds the whole post (#1678). A comment thread or
+/// related-post list never gets that exemption, however long it runs.
 pub(crate) fn final_clean(dom: &mut Dom, roots: &[NodeId]) {
     let empty_paragraphs = collect(dom, roots, |dom, el| {
         el.value().name() == "p" && !dom.has_text(el)
@@ -61,7 +61,7 @@ pub(crate) fn final_clean(dom: &mut Dom, roots: &[NodeId]) {
         !roots.contains(&el.id())
             && patterns::is_negative(&attrs)
             && !patterns::is_code_element(el)
-            && (patterns::is_comments(&attrs)
+            && (patterns::is_off_post(&attrs)
                 || dom.stripped_text(el).chars().count() * 2 <= article_chars)
     });
     remove_all(dom, boilerplate);

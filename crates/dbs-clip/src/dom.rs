@@ -67,13 +67,14 @@ impl Dom {
     }
 
     /// Guards the wrappers of the page's longest `<article>`: the post
-    /// itself, not a comment or a related-post card. An article inside a
-    /// comment thread never counts, or a long reply could shield the
-    /// thread when the post itself is a `<div>`.
+    /// itself, not a comment or a related-post card. An article in a
+    /// comment thread, related-post list or `<aside>`-like tag never
+    /// counts, or it could shield that boilerplate when the post itself
+    /// is a `<div>`.
     fn guard_articles(&mut self) {
         let main = self
             .elements()
-            .filter(|el| el.value().name() == "article" && !in_comments(*el))
+            .filter(|el| el.value().name() == "article" && !off_post(*el))
             .max_by_key(|el| self.stripped_text(*el).chars().count())
             .map(|el| el.id());
         if let Some(id) = main {
@@ -190,11 +191,15 @@ fn should_preserve(el: ElementRef<'_>) -> bool {
     is_instruction_block || patterns::is_code_element(el)
 }
 
-/// Whether `el` or one of its ancestors is marked as a comment thread.
-fn in_comments(el: ElementRef<'_>) -> bool {
+/// Whether `el` sits in content that is never the post: an unlikely tag
+/// such as `<aside>`, or a comment thread or related-post list.
+fn off_post(el: ElementRef<'_>) -> bool {
     std::iter::once(el)
         .chain(el.ancestors().filter_map(ElementRef::wrap))
-        .any(|e| patterns::is_comments(&patterns::attr_string(e)))
+        .any(|e| {
+            patterns::is_unlikely_tag(e.value().name())
+                || patterns::is_off_post(&patterns::attr_string(e))
+        })
 }
 
 #[cfg(test)]
@@ -247,6 +252,18 @@ mod tests {
             r#"<body>
                 <div id="a" class="post"><p id="p">The post.</p></div>
                 <div id="c" class="comments"><article id="ca">A reply far longer than the post it answers.</article></div>
+            </body>"#,
+        );
+        assert_eq!(live_ids(&dom, "[id]"), ["a", "p"]);
+    }
+
+    #[test]
+    fn a_related_post_card_does_not_shield_its_list() {
+        let dom = Dom::parse_and_clean(
+            r#"<body>
+                <div id="a" class="post"><p id="p">The post.</p></div>
+                <aside id="s"><article id="sa">A related card longer than the post.</article></aside>
+                <div id="r" class="related"><article id="ra">Another card, longer still than the post.</article></div>
             </body>"#,
         );
         assert_eq!(live_ids(&dom, "[id]"), ["a", "p"]);
