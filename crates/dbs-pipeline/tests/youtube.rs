@@ -19,8 +19,8 @@ use dbs_core::{CancelToken, ManagedHttpClient};
 use dbs_pipeline::fetch::NoCopies;
 use dbs_pipeline::ledger::Ledger;
 use dbs_pipeline::runner::{run, Batch, Summary};
-use dbs_pipeline::source::{Body, Item, Listing, Source};
-use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, YouTubeSource, YtDlp};
+use dbs_pipeline::source::{Body, Item, ItemKey, Link, Listing, Source, SourceError};
+use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, VideoLinks, YouTubeSource, YtDlp};
 use mockito::{Matcher, Server, ServerGuard};
 use url::Url;
 
@@ -50,6 +50,7 @@ case "$all" in
     echo '{"events":[{"tStartMs":0,"segs":[{"utf8":"captions for '"$id"'"}]}]}' > "$dir/$id.en.json3" ;;
   *--dump-single-json*)
     case "$id" in
+      gone0000001) echo "ERROR: Video unavailable" >&2; exit 1 ;;
       nocaps00001) echo '{"id":"nocaps00001","title":"Silent","channel":"Ops Talks","channel_id":"UCabcdefghijklmnopqrstuv","language":"en"}' ;;
       *) echo '{"id":"'"$id"'","title":"Video '"$id"'","channel":"Ops Talks","channel_id":"UCabcdefghijklmnopqrstuv","upload_date":"20261120","duration":60,"language":"en","automatic_captions":{"en-orig":[],"de":[]}}' ;;
     esac ;;
@@ -126,7 +127,7 @@ fn source<'a>(dir: &Dir, ledger: &'a Ledger) -> YouTubeSource<'a> {
     let cookies = dir.0.join("cookies.txt");
     let videos = YtDlp::new(
         dir.bin(),
-        Cookies::File(cookies.clone()),
+        Some(Cookies::File(cookies.clone())),
         Duration::from_secs(30),
         dir.0.join("work"),
     );
@@ -163,6 +164,7 @@ fn summary(listing: &Listing) -> Vec<(String, &'static str)> {
                 Body::Document(_) => "document",
                 Body::Incomplete { reason, .. } if reason == "no_captions" => "no_captions",
                 Body::Incomplete { reason, .. } if reason == "metadata_only" => "metadata_only",
+                Body::Link(_) => "link",
                 _ => "other",
             };
             (i.key.id().to_string(), body)
@@ -395,4 +397,139 @@ fn a_failing_list_fails_the_listing() {
     let err = source(&dir, &ledger).newest(10).unwrap_err();
     assert!(err.to_string().contains("youtube liked"), "{err}");
     assert!(err.to_string().contains("cookies expired"), "{err}");
+}
+
+/// Raindrop bookmarks as a fake source: every item, whatever is asked.
+struct Bookmarks(Vec<Item>);
+
+impl Source for Bookmarks {
+    fn newest(&mut self, _n: usize) -> Result<Listing, SourceError> {
+        Ok(Listing {
+            items: self.0.clone(),
+            ..Listing::default()
+        })
+    }
+
+    fn by_ids(&mut self, _ids: &[String]) -> Result<Listing, SourceError> {
+        self.newest(0)
+    }
+}
+
+fn bookmark(id: u64, link: &str) -> Item {
+    Item {
+        key: ItemKey::raindrop(id),
+        saved: NaiveDate::from_ymd_opt(2026, 12, 1),
+        tags: vec!["talks".to_string()],
+        body: Body::Link(Link {
+            url: Url::parse(link).expect("link"),
+            title: "Saved".to_string(),
+            highlights: vec!["Cron is back".to_string()],
+        }),
+    }
+}
+
+/// Raindrop's videos go through yt-dlp signed out, like liked ones.
+fn bookmarked(dir: &Dir, ledger: &Ledger, items: Vec<Item>) -> Listing {
+    let videos = YtDlp::new(dir.bin(), None, Duration::from_secs(30), dir.0.join("work"));
+    let mut bookmarks = Bookmarks(items);
+    VideoLinks::new(&mut bookmarks, videos, ledger, clipped())
+        .newest(10)
+        .expect("listing")
+}
+
+fn entry_for(dir: &Dir, key: &str) -> String {
+    let text = fs::read_to_string(dir.ledger()).expect("ledger");
+    let needle = format!(r#""key":"{key}""#);
+    text.lines()
+        .rfind(|l| l.contains(&needle))
+        .unwrap_or_else(|| panic!("no ledger line for {key}: {text}"))
+        .to_string()
+}
+
+/// #1677: a Raindrop bookmark of a YouTube video is written from its
+/// captions under the bookmark's key, not clipped as a page; a video also
+/// in Liked is written once, whichever run sees it first.
+#[test]
+fn raindrop_video_bookmarks_take_the_caption_path_and_dedupe_with_liked() {
+    let dir = Dir::new("raindrop");
+    let ledger = reload(&dir);
+    let listing = bookmarked(
+        &dir,
+        &ledger,
+        vec![
+            bookmark(1, "https://www.youtube.com/watch?v=liked000001&t=30s"),
+            bookmark(2, "https://www.youtube.com/shorts/nocaps00001"),
+            bookmark(3, "https://example.com/article"),
+            bookmark(4, "https://youtu.be/gone0000001"),
+        ],
+    );
+    assert_eq!(
+        summary(&listing),
+        [
+            ("1".to_string(), "document"),
+            ("2".to_string(), "no_captions"),
+            ("3".to_string(), "link"),
+        ]
+    );
+    let gone = &listing.rejected[0];
+    assert_eq!(gone.key, Some(ItemKey::raindrop(4)));
+    assert!(
+        gone.reason.contains("youtube gone0000001"),
+        "{}",
+        gone.reason
+    );
+    assert!(gone.reason.contains("Video unavailable"), "{}", gone.reason);
+    assert!(!dir.calls().contains("--cookies"), "{}", dir.calls());
+
+    let videos: Vec<Item> = listing
+        .items
+        .into_iter()
+        .filter(|i| i.link().is_none())
+        .collect();
+    let first = write(&dir, videos);
+    assert_eq!((first.done, first.skipped, first.failed), (1, 1, 0));
+    let note = fs::read_to_string(dir.0.join("raw/raindrop/1.md")).expect("note");
+    assert!(note.contains("source_id: \"liked000001\"\n"), "{note}");
+    assert!(note.contains("lists:\n  - \"raindrop\"\n"), "{note}");
+    assert!(note.contains("captions for liked000001"), "{note}");
+    assert!(note.contains("saved: 2026-12-01\n"), "{note}");
+    assert!(note.contains("tags:\n  - \"talks\"\n"), "{note}");
+    assert!(
+        note.contains("highlights:\n  - \"Cron is back\"\n---\n"),
+        "{note}"
+    );
+    assert!(entry_for(&dir, "raindrop/2").contains(r#""reason":"no_captions","incomplete":true"#));
+
+    // Liked holds the same video: recorded as a duplicate, not written.
+    let ledger = reload(&dir);
+    let liked = source(&dir, &ledger).newest(10).expect("listing");
+    write(&dir, liked.items);
+    let line = entry_for(&dir, "youtube/liked000001");
+    assert!(line.contains(r#""duplicate_of":"raindrop/1""#), "{line}");
+    assert!(!dir.0.join("raw/youtube/liked000001.md").exists());
+
+    // And the other way round: a bookmark of a video Liked wrote first.
+    dir.clear_calls();
+    let ledger = reload(&dir);
+    let again = bookmarked(
+        &dir,
+        &ledger,
+        vec![
+            bookmark(1, "https://www.youtube.com/watch?v=liked000001"),
+            bookmark(5, "https://youtu.be/both0000001"),
+        ],
+    );
+    assert_eq!(
+        calls_for(&dir.calls(), "liked000001"),
+        0,
+        "a settled bookmark costs no yt-dlp call"
+    );
+    let second = write(&dir, again.items);
+    assert_eq!((second.already_settled, second.skipped), (1, 1));
+    let line = entry_for(&dir, "raindrop/5");
+    assert!(
+        line.contains(r#""duplicate_of":"youtube/both0000001""#),
+        "{line}"
+    );
+    assert!(!dir.0.join("raw/raindrop/5.md").exists());
 }

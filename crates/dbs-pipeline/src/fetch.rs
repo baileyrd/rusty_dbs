@@ -12,6 +12,7 @@ use dbs_core::ManagedHttpClient;
 use serde_json::Value;
 use url::Url;
 
+use crate::ledger::normalize_url;
 use crate::source::{ItemKey, RaindropApi};
 
 /// Pages larger than this are refused before the body is read.
@@ -184,7 +185,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
                 let id = key.raindrop_id().ok_or("not a Raindrop item")?;
                 self.stored_copy(id)
             }
-            FetchPath::Wayback => self.wayback(link),
+            FetchPath::Wayback => self.wayback(link, resolved),
             FetchPath::XOembed => {
                 let status = x_status(link, resolved).ok_or("not an X post")?;
                 self.x_oembed(&status)
@@ -221,7 +222,23 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         self.get_page(&location)
     }
 
-    fn wayback(&mut self, link: &Url) -> Result<(Url, Content), String> {
+    /// The saved link's snapshot, else the one of where it landed (#1678):
+    /// Wayback files a shortened link's page (share.google, t.co) under
+    /// the real URL. The saved link goes first because the landing page
+    /// may be a login or consent redirect.
+    fn wayback(&mut self, link: &Url, resolved: Option<&Url>) -> Result<(Url, Content), String> {
+        let landed = resolved.filter(|r| normalize_url(r) != normalize_url(link));
+        let snapshot = match (self.closest_snapshot(link)?, landed) {
+            (Some(snapshot), _) => snapshot,
+            (None, Some(landed)) => self
+                .closest_snapshot(landed)?
+                .ok_or_else(|| "no Wayback snapshot of the link or where it landed".to_string())?,
+            (None, None) => return Err("no Wayback snapshot".to_string()),
+        };
+        self.get_page(&raw_snapshot_url(&snapshot))
+    }
+
+    fn closest_snapshot(&mut self, link: &Url) -> Result<Option<Url>, String> {
         let mut api = self
             .wayback_base
             .join("wayback/available")
@@ -233,8 +250,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
             .map_err(|e| e.to_string())?
             .json()
             .map_err(|e| format!("invalid Wayback availability JSON: {e}"))?;
-        let snapshot = closest_snapshot(&body).ok_or_else(|| "no Wayback snapshot".to_string())?;
-        self.get_page(&raw_snapshot_url(&snapshot))
+        Ok(closest_snapshot(&body))
     }
 
     fn get_page(&mut self, url: &Url) -> Result<(Url, Content), String> {

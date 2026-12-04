@@ -26,6 +26,11 @@
 //! channels' uploads (#1668): allowlisted channels get transcripts, the
 //! rest metadata-only notes.
 //!
+//! A Raindrop bookmark of a YouTube video (#1677) goes through yt-dlp
+//! like a liked video instead of the page clipper; `--cookies` is
+//! optional there (public videos need none), and `--yt-dlp` names the
+//! binary for every source.
+//!
 //! The Raindrop token and the session path are read from the
 //! environment and never printed.
 
@@ -46,7 +51,7 @@ use dbs_pipeline::plan::plan;
 use dbs_pipeline::reddit::{self, RedditSaved};
 use dbs_pipeline::runner::{run, Batch};
 use dbs_pipeline::source::{api_http_client, ItemKey, Listing, RaindropApi, Source, SourceKind};
-use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, YouTubeSource, YtDlp};
+use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, VideoLinks, YouTubeSource, YtDlp};
 use url::Url;
 
 const RAINDROP_BASE: &str = "https://api.raindrop.io/";
@@ -83,13 +88,9 @@ struct Args {
     token_env: String,
     session_env: String,
     headed: bool,
-    /// Set exactly when `source` is YouTube.
-    youtube: Option<YouTubeArgs>,
-}
-
-#[derive(Debug)]
-struct YouTubeArgs {
-    cookies: Cookies,
+    /// Required for `--source youtube`, optional for Raindrop's videos.
+    cookies: Option<Cookies>,
+    /// Only `--source youtube` reads it.
     allowlist: Option<PathBuf>,
     yt_dlp: String,
 }
@@ -120,10 +121,7 @@ fn execute(args: &Args) -> Result<(), String> {
     match args.source {
         SourceKind::Raindrop => execute_raindrop(args),
         SourceKind::Reddit => execute_reddit(args),
-        SourceKind::YouTube => {
-            let youtube = args.youtube.as_ref().ok_or("youtube needs its arguments")?;
-            execute_youtube(args, youtube)
-        }
+        SourceKind::YouTube => execute_youtube(args),
     }
 }
 
@@ -135,10 +133,21 @@ fn execute_raindrop(args: &Args) -> Result<(), String> {
         base,
         token,
     );
-    let listing = select(&mut api, &args.selection)?;
     if args.dry_run {
+        // Planning lists bookmarks only: routing videos would run yt-dlp.
+        let listing = select(&mut api, &args.selection)?;
         return dry_run(args, &listing);
     }
+    let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
+    let listing = {
+        let mut source = VideoLinks::new(
+            &mut api,
+            yt_dlp(args, args.cookies.clone()),
+            &ledger,
+            today(),
+        );
+        select(&mut source, &args.selection)?
+    };
     run_batch(args, listing, &Mutex::new(api))
 }
 
@@ -173,10 +182,10 @@ fn execute_reddit(args: &Args) -> Result<(), String> {
 
 /// YouTube lists only the videos the ledger has not settled, so it reads
 /// the ledger before listing, as Reddit does for its stop point.
-fn execute_youtube(args: &Args, youtube: &YouTubeArgs) -> Result<(), String> {
+fn execute_youtube(args: &Args) -> Result<(), String> {
     let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
     let listing = {
-        let mut source = youtube_source(youtube, &ledger, today())?;
+        let mut source = youtube_source(args, &ledger, today())?;
         select(&mut source, &args.selection)?
     };
     if args.dry_run {
@@ -186,11 +195,12 @@ fn execute_youtube(args: &Args, youtube: &YouTubeArgs) -> Result<(), String> {
 }
 
 fn youtube_source<'a>(
-    youtube: &YouTubeArgs,
+    args: &Args,
     ledger: &'a Ledger,
     clipped: NaiveDate,
 ) -> Result<YouTubeSource<'a>, String> {
-    let (cookie_file, browser) = match &youtube.cookies {
+    let cookies = args.cookies.as_ref().ok_or("youtube needs its cookies")?;
+    let (cookie_file, browser) = match cookies {
         Cookies::File(path) => (Some(path.to_string_lossy().into_owned()), None),
         Cookies::Browser(name) => (None, Some(name.clone())),
     };
@@ -199,17 +209,10 @@ fn youtube_source<'a>(
         cookies_from_browser: browser,
         ..YouTubeConfig::default()
     })
-    .with_yt_dlp_bin(youtube.yt_dlp.clone());
-    let work_dir =
-        std::env::temp_dir().join(format!("dbs-pipeline-youtube-{}", std::process::id()));
-    let videos = YtDlp::new(
-        youtube.yt_dlp.clone(),
-        youtube.cookies.clone(),
-        YT_DLP_TIMEOUT,
-        work_dir,
-    );
+    .with_yt_dlp_bin(args.yt_dlp.clone());
+    let videos = yt_dlp(args, Some(cookies.clone()));
     let source = YouTubeSource::new(lists, cookie_file, videos, ledger, clipped);
-    let Some(path) = &youtube.allowlist else {
+    let Some(path) = &args.allowlist else {
         return Ok(source);
     };
     let subscriptions = Subscriptions {
@@ -218,6 +221,13 @@ fn youtube_source<'a>(
         feed_base: Url::parse(YOUTUBE_BASE).map_err(|e| e.to_string())?,
     };
     Ok(source.with_subscriptions(subscriptions))
+}
+
+/// The per-video yt-dlp runner, with its own transient folder.
+fn yt_dlp(args: &Args, cookies: Option<Cookies>) -> YtDlp {
+    let work_dir =
+        std::env::temp_dir().join(format!("dbs-pipeline-youtube-{}", std::process::id()));
+    YtDlp::new(args.yt_dlp.clone(), cookies, YT_DLP_TIMEOUT, work_dir)
 }
 
 fn env_value(name: &str, what: &str) -> Result<String, String> {
@@ -374,14 +384,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if let Some(text) = ids {
         selection = Some(Selection::Ids(parse_ids(&text, source)?));
     }
-    let youtube = match source {
-        SourceKind::YouTube => Some(YouTubeArgs {
-            cookies: cookies.ok_or("youtube needs --cookies or --cookies-from-browser")?,
-            allowlist,
-            yt_dlp,
-        }),
-        _ => None,
-    };
+    if source == SourceKind::YouTube && cookies.is_none() {
+        return Err("youtube needs --cookies or --cookies-from-browser".to_string());
+    }
     Ok(Args {
         ledger: ledger.unwrap_or_else(|| out.join(LEDGER_FOLDER.as_str()).join("ledger.jsonl")),
         source,
@@ -392,7 +397,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         token_env,
         session_env,
         headed,
-        youtube,
+        cookies,
+        allowlist,
+        yt_dlp,
     })
 }
 
@@ -486,10 +493,9 @@ mod tests {
         .expect("args");
         assert_eq!(a.ledger, PathBuf::from("o/raindrop/ledger.jsonl"));
         assert!(matches!(a.selection, Selection::Ids(ref ids) if ids == &["dQw4w9WgXcQ"]));
-        let youtube = a.youtube.expect("youtube args");
-        assert_eq!(youtube.cookies, Cookies::File(PathBuf::from("c.txt")));
-        assert_eq!(youtube.allowlist, Some(PathBuf::from("allow.txt")));
-        assert_eq!(youtube.yt_dlp, "yt-dlp");
+        assert_eq!(a.cookies, Some(Cookies::File(PathBuf::from("c.txt"))));
+        assert_eq!(a.allowlist, Some(PathBuf::from("allow.txt")));
+        assert_eq!(a.yt_dlp, "yt-dlp");
 
         let no_cookies = args(&["--out", "o", "--source", "youtube", "--newest", "5"]);
         assert!(no_cookies.unwrap_err().contains("--cookies"));
@@ -504,10 +510,10 @@ mod tests {
             "123",
         ]);
         assert!(numeric.is_err());
-        assert!(args(&["--out", "o", "--newest", "5"])
-            .expect("raindrop")
-            .youtube
-            .is_none());
+        let raindrop = args(&["--out", "o", "--newest", "5", "--yt-dlp", "/bin/yt"])
+            .expect("raindrop needs no cookies for its videos");
+        assert_eq!(raindrop.cookies, None);
+        assert_eq!(raindrop.yt_dlp, "/bin/yt");
     }
 
     #[test]
