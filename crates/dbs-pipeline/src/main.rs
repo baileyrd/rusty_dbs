@@ -83,10 +83,13 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(600);
 /// Upload feeds fetched a minute.
 const FEEDS_PER_MIN: u32 = 60;
-/// The Reddit backup's defaults: pages of the saved feed walked at most,
-/// and seconds between Reddit requests.
+/// Pages of the saved feed walked at most (the backup's default).
 const REDDIT_MAX_PAGES: u32 = 100;
-const REDDIT_DELAY_SECS: f64 = 2.0;
+/// Seconds between Reddit requests. The backup's 2 s held for its
+/// thread-free walk, but the first live `--followed` runs (#1666, about
+/// 350 requests, most of them threads) hit a 429 that outlasted every
+/// retry; 5 s keeps a run near 12 requests a minute.
+const REDDIT_DELAY_SECS: f64 = 5.0;
 /// Where every source's ledger lives by default (see the module docs).
 const LEDGER_FOLDER: SourceKind = SourceKind::Raindrop;
 

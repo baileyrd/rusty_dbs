@@ -8,7 +8,7 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
-## Knowledge pipeline: live progress for Reddit runs (Mill Board #1666)
+## Knowledge pipeline: live progress and slower pacing for Reddit runs (Mill Board #1666)
 **2026-12-04**
 
 Nano's first `--followed` run after #311 looked stuck: the acquisition
@@ -27,6 +27,13 @@ run ended, so a 15-minute run printed nothing.
   `ids N/M looked up`, `N subscribed subreddits`,
   `r/<sub> (i/N): K new posts`, `thread i/N`, and the 429 retry and
   passed-over lines, each flushed.
+
+Pacing: the pipeline's Reddit runs now wait 5 s between requests
+(`REDDIT_DELAY_SECS`, was 2 s; the backup keeps its own 2 s). Nano's first
+real `--followed` run, straight after a dry run, wrote 66 of 197 threads
+before a 429 outlasted the 420 s retry budget; the other 131 were left
+unsettled as designed. At 5 s a weekly run of about 240 requests takes
+about 20 minutes.
 
 Tests: the echoing launcher keeps stdout, stderr and the exit code; the
 followed driver test checks the progress lines. No new dependencies.
