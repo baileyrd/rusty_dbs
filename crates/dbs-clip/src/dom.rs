@@ -19,8 +19,10 @@ pub(crate) struct Dom {
     removed: HashSet<NodeId>,
     /// Code and instruction elements: never removed.
     preserved: HashSet<NodeId>,
-    /// Ancestors of preserved elements: never removed either, because
-    /// removing them would take the code with them.
+    /// Ancestors of preserved elements and of the main `<article>`: never
+    /// removed either, because removing them would take the code or the
+    /// article with them (freeCodeCamp wraps its article in
+    /// `ad-layout`, #1678).
     guarding: HashSet<NodeId>,
 }
 
@@ -36,6 +38,7 @@ impl Dom {
             guarding: HashSet::new(),
         };
         dom.mark_preserved();
+        dom.guard_articles();
         dom.prune();
         dom
     }
@@ -63,13 +66,30 @@ impl Dom {
         }
     }
 
-    fn preserve(&mut self, id: NodeId) {
-        self.preserved.insert(id);
+    /// Guards the wrappers of the page's longest `<article>`: the post
+    /// itself, not a comment or a related-post card.
+    fn guard_articles(&mut self) {
+        let main = self
+            .elements()
+            .filter(|el| el.value().name() == "article")
+            .max_by_key(|el| self.stripped_text(*el).chars().count())
+            .map(|el| el.id());
+        if let Some(id) = main {
+            self.guard_ancestors(id);
+        }
+    }
+
+    fn guard_ancestors(&mut self, id: NodeId) {
         let Some(node) = self.doc.tree.get(id) else {
             return;
         };
         let ancestors: Vec<NodeId> = node.ancestors().map(|a| a.id()).collect();
         self.guarding.extend(ancestors);
+    }
+
+    fn preserve(&mut self, id: NodeId) {
+        self.preserved.insert(id);
+        self.guard_ancestors(id);
     }
 
     fn prune(&mut self) {
@@ -196,6 +216,20 @@ mod tests {
             </body>"#,
         );
         assert_eq!(live_ids(&dom, "[id]"), ["d2", "d3", "d4", "d5"]);
+    }
+
+    #[test]
+    fn an_article_survives_a_boilerplate_looking_wrapper() {
+        let dom = Dom::parse_and_clean(
+            r#"<body>
+                <div id="w" class="inner ad-layout">
+                    <article id="a" class="post-full post"><p id="p">The post itself, longer than any reply.</p></article>
+                    <div id="ad" class="ad-slot">buy</div>
+                </div>
+                <div id="c" class="comments"><article id="ca">reply</article></div>
+            </body>"#,
+        );
+        assert_eq!(live_ids(&dom, "[id]"), ["w", "a", "p"]);
     }
 
     #[test]

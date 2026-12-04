@@ -140,12 +140,21 @@ fn execute_raindrop(args: &Args) -> Result<(), String> {
     }
     let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
     let listing = {
+        let pages = std::cell::RefCell::new(page_http_client(HTTP_TIMEOUT)?);
+        let resolve = move |link: &Url| -> Result<Url, String> {
+            let response = pages
+                .borrow_mut()
+                .get(link.as_str())
+                .map_err(|e| e.to_string())?;
+            Ok(response.url().clone())
+        };
         let mut source = VideoLinks::new(
             &mut api,
             yt_dlp(args, args.cookies.clone()),
             &ledger,
             today(),
-        );
+        )
+        .with_resolver(Box::new(resolve));
         select(&mut source, &args.selection)?
     };
     run_batch(args, listing, &Mutex::new(api))

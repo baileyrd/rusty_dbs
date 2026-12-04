@@ -115,6 +115,15 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Batch 2 re-run fixes** (`dbs-pipeline`, `dbs-clip`, #1677, #1678):
+  a Raindrop bookmark saved as a shortened link (share.google, t.co,
+  bit.ly, goo.gl) to a YouTube video now takes the caption path. A
+  Raindrop "copy" that only redirects back to the saved page is recorded
+  as no stored copy, instead of being fetched again. Pages are fetched as
+  `Mozilla/5.0 (compatible; rusty_dbs-pipeline/0.1)`, which Splunk's blog
+  accepts. The clipper keeps the main `<article>` when a wrapper class
+  looks like boilerplate (freeCodeCamp's `ad-layout`), and keeps a
+  wrapper that holds most of the article (`post-and-sidebar`).
 - **Wayback fallback** (`dbs-pipeline`, #1678): when the saved link has
   no snapshot, Wayback is also asked for where the link landed, since it
   files a shortened link's page (share.google, t.co) under the real URL.
