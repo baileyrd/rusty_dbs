@@ -11,6 +11,11 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **X post fetch path** (`dbs-pipeline`, #1670): an x.com or
+  twitter.com status that no page path can clip (the page, Raindrop's
+  copy and Wayback are all the JS shell) is fetched from X's public
+  oEmbed endpoint and rendered by `dbs_clip::x`; `fetch_path: x_oembed`.
+  Short posts are kept and flagged thin. No credentials.
 - **YouTube knowledge source** (`dbs-pipeline --source youtube`, #1667,
   #1668): Liked and Watch Later as one note per video with its caption
   transcript (manual, else original-language auto), and, with

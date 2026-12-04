@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{NaiveDate, Utc};
-use dbs_clip::{clip, ClipError, Clipped, FetchPath, SourceMeta};
+use dbs_clip::{clip, x, ClipError, Clipped, FetchPath, SourceMeta};
 use dbs_core::{CancelToken, ManagedHttpClient};
 use url::Url;
 
@@ -34,6 +34,8 @@ pub struct Batch {
     pub concurrency: usize,
     /// Where Wayback lives: `https://archive.org/` outside tests.
     pub wayback_base: Url,
+    /// Where X's oEmbed lives: `https://publish.x.com/` outside tests.
+    pub x_oembed_base: Url,
 }
 
 /// Counts for one run.
@@ -120,7 +122,12 @@ fn worker<C: CopyStore + Sync + ?Sized>(
     summary: &Mutex<Summary>,
 ) -> io::Result<()> {
     let client = pages().map_err(io::Error::other)?;
-    let mut fetcher = Fetcher::new(client, copies, batch.wayback_base.clone());
+    let mut fetcher = Fetcher::new(
+        client,
+        copies,
+        batch.wayback_base.clone(),
+        batch.x_oembed_base.clone(),
+    );
     loop {
         if cancel.cancelled() {
             return Ok(());
@@ -210,13 +217,14 @@ fn prepare(
     content: Content,
     clipped: NaiveDate,
 ) -> Result<Page, String> {
-    let html = match content {
-        Content::Pdf => return Ok(Page::Pdf),
-        Content::Html(html) => html,
-        Content::Text(text) => text_to_html(&text),
-    };
     let meta = source_meta(item, link, resolved, path, clipped);
-    match clip(&html, &meta) {
+    let clipped = match content {
+        Content::Pdf => return Ok(Page::Pdf),
+        Content::Html(html) => clip(&html, &meta),
+        Content::Text(text) => clip(&text_to_html(&text), &meta),
+        Content::XPost(post) => x::render(&post, &meta),
+    };
+    match clipped {
         Ok(c) => Ok(Page::Clipped(c)),
         Err(ClipError::NoContent) => Err("page had no article content".to_string()),
     }
@@ -290,7 +298,8 @@ fn settle_clipped(
 /// The note's `source:` is where the live link landed when that page was
 /// clipped (share.google resolves to the real post), else the saved link: a
 /// fallback after a login or consent redirect must not cite the redirect.
-/// Tracking parameters are removed either way.
+/// An X post from oEmbed cites the post it was asked for, when the link
+/// landed on it. Tracking parameters are removed either way.
 fn source_meta(
     item: &Item,
     link: &Link,
@@ -298,11 +307,15 @@ fn source_meta(
     path: FetchPath,
     clipped: NaiveDate,
 ) -> SourceMeta {
+    let post = (path == FetchPath::XOembed)
+        .then(|| resolved.and_then(x::status_url))
+        .flatten();
+    let source = match (path, resolved) {
+        (FetchPath::Live, Some(url)) => clean_url(url),
+        _ => post.unwrap_or_else(|| clean_url(&link.url)),
+    };
     SourceMeta {
-        source: clean_url(match (path, resolved) {
-            (FetchPath::Live, Some(url)) => url,
-            _ => &link.url,
-        }),
+        source,
         clipped,
         fetch_path: path,
         key: Some(item.key.clone()),

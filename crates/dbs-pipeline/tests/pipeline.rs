@@ -98,6 +98,7 @@ fn batch(dir: &Dir, wayback: &str, concurrency: usize) -> Batch {
         clipped: NaiveDate::from_ymd_opt(2026, 11, 24).expect("date"),
         concurrency,
         wayback_base: Url::parse(wayback).expect("wayback url"),
+        x_oembed_base: Url::parse(wayback).expect("oembed url"),
     }
 }
 
@@ -933,4 +934,115 @@ fn an_existing_raindrop_note_suppresses_a_near_copy_but_not_another_source() {
         note,
         "the raindrop note is untouched"
     );
+}
+
+/// What X's oEmbed endpoint answers for a post.
+const X_OEMBED: &str = r#"{"url":"https://x.com/DanKornas/status/2116646648952783046","author_name":"Dan Kornas","html":"<blockquote class=\"twitter-tweet\" data-dnt=\"true\"><p lang=\"en\" dir=\"ltr\">Give your coding agents a task board you can actually follow.<br><br>Kanzo is a local kanban board. <a href=\"https://t.co/HhuruQk51T\">pic.twitter.com/HhuruQk51T</a></p>&mdash; Dan Kornas (@DanKornas) <a href=\"https://x.com/DanKornas/status/2116646648952783046?ref_src=twsrc%5Etfw\">October 31, 2026</a></blockquote>\n\n","type":"rich","provider_name":"X","version":"1.0"}"#;
+
+#[test]
+fn x_post_no_page_path_can_clip_settles_through_oembed() {
+    // x.com is reached through `xsite`, acting as its HTTP proxy.
+    let mut xsite = Server::new();
+    let status = "http://x.com/DanKornas/status/2116646648952783046";
+    let live = xsite
+        .mock("GET", "/DanKornas/status/2116646648952783046")
+        .match_query(Matcher::Any)
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let mut site = Server::new();
+    site.mock("GET", "/share/1")
+        .with_status(302)
+        .with_header("location", &format!("{status}?s=20"))
+        .create();
+    let copy = site
+        .mock("GET", "/copies/1911641090")
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let mut api = Server::new();
+    let no_snapshot = api
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .create();
+    let oembed = api
+        .mock("GET", "/oembed")
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("url".into(), status.into()),
+            Matcher::UrlEncoded("omit_script".into(), "1".into()),
+        ]))
+        .with_header("content-type", "application/json")
+        .with_body(X_OEMBED)
+        .create();
+    let proxy = Url::parse(&xsite.url()).expect("proxy url");
+    let pages = move || {
+        let proxy = proxy.clone();
+        let client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::custom(move |url| {
+                (url.host_str() == Some("x.com")).then(|| proxy.clone())
+            }))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(ManagedHttpClient::with_sleep(client, |_| {}).max_attempts(2))
+    };
+    let dir = Dir::new("x-oembed");
+    let (ledger, _) = Ledger::open(&dir.ledger_path()).expect("ledger");
+    let store = CopyAt(Url::parse(&format!("{}/copies/1911641090", site.url())).expect("url"));
+    let summary = run(
+        vec![bookmark(1911641090, &format!("{}/share/1", site.url()))],
+        &Mutex::new(ledger),
+        &store,
+        &pages,
+        &batch(&dir, &format!("{}/", api.url()), 1),
+        &CancelToken::new(),
+    )
+    .expect("run");
+    live.assert();
+    copy.assert();
+    no_snapshot.assert();
+    oembed.assert();
+    assert_eq!(summary.done, 1);
+    let e = &entries(&dir.ledger_path())[0];
+    assert_eq!(
+        (e.status, e.fetch_path.map(|p| p.as_str())),
+        (Status::Done, Some("x_oembed"))
+    );
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/1911641090.md")).expect("note");
+    assert!(
+        note.contains("Give your coding agents a task board"),
+        "{note}"
+    );
+    assert!(note.contains("fetch_path: x_oembed"), "{note}");
+    assert!(note.contains("author: \"[[Dan Kornas]]\""), "{note}");
+    // The note cites the post, tracking parameter removed, not share.google.
+    assert!(note.contains(&format!("source: \"{status}\"")), "{note}");
+}
+
+#[test]
+fn x_oembed_is_not_tried_for_other_links() {
+    let mut site = Server::new();
+    site.mock("GET", "/spa")
+        .with_header("content-type", "text/html")
+        .with_body(JS_SHELL)
+        .create();
+    let mut api = Server::new();
+    api.mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .create();
+    let oembed = api.mock("GET", "/oembed").expect(0).create();
+    let dir = Dir::new("x-oembed-other");
+    let summary = run_with(
+        &dir,
+        vec![bookmark(5, &format!("{}/spa", site.url()))],
+        &NoCopies,
+        &format!("{}/", api.url()),
+        &CancelToken::new(),
+    );
+    oembed.assert();
+    assert_eq!(summary.failed, 1);
+    let e = &entries(&dir.ledger_path())[0];
+    assert!(!e.reason.as_deref().unwrap_or("").contains("x_oembed"));
 }
