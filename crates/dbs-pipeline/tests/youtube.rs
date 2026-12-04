@@ -179,6 +179,7 @@ fn write(dir: &Dir, items: Vec<Item>) -> Summary {
         clipped: clipped(),
         concurrency: 2,
         wayback_base: Url::parse("http://127.0.0.1:9/").expect("url"),
+        x_oembed_base: Url::parse("http://127.0.0.1:9/").expect("url"),
     };
     let pages = || -> Result<ManagedHttpClient, String> {
         Ok(ManagedHttpClient::new(reqwest::blocking::Client::new()))

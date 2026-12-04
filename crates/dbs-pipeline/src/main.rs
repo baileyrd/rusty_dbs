@@ -56,6 +56,8 @@ use url::Url;
 
 const RAINDROP_BASE: &str = "https://api.raindrop.io/";
 const WAYBACK_BASE: &str = "https://archive.org/";
+/// X's oEmbed host; publish.twitter.com redirects here.
+const X_OEMBED_BASE: &str = "https://publish.x.com/";
 const YOUTUBE_BASE: &str = "https://www.youtube.com/";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// One yt-dlp call: a list's flat extraction, or one video.
@@ -289,6 +291,7 @@ where
         clipped: today(),
         concurrency: args.concurrency,
         wayback_base: Url::parse(WAYBACK_BASE).map_err(|e| e.to_string())?,
+        x_oembed_base: Url::parse(X_OEMBED_BASE).map_err(|e| e.to_string())?,
     };
     let cancel = install_stop_handler();
     let pages = || page_http_client(HTTP_TIMEOUT);
