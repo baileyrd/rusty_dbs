@@ -67,11 +67,13 @@ impl Dom {
     }
 
     /// Guards the wrappers of the page's longest `<article>`: the post
-    /// itself, not a comment or a related-post card.
+    /// itself, not a comment or a related-post card. An article inside a
+    /// comment thread never counts, or a long reply could shield the
+    /// thread when the post itself is a `<div>`.
     fn guard_articles(&mut self) {
         let main = self
             .elements()
-            .filter(|el| el.value().name() == "article")
+            .filter(|el| el.value().name() == "article" && !in_comments(*el))
             .max_by_key(|el| self.stripped_text(*el).chars().count())
             .map(|el| el.id());
         if let Some(id) = main {
@@ -188,6 +190,13 @@ fn should_preserve(el: ElementRef<'_>) -> bool {
     is_instruction_block || patterns::is_code_element(el)
 }
 
+/// Whether `el` or one of its ancestors is marked as a comment thread.
+fn in_comments(el: ElementRef<'_>) -> bool {
+    std::iter::once(el)
+        .chain(el.ancestors().filter_map(ElementRef::wrap))
+        .any(|e| patterns::is_comments(&patterns::attr_string(e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +239,17 @@ mod tests {
             </body>"#,
         );
         assert_eq!(live_ids(&dom, "[id]"), ["w", "a", "p"]);
+    }
+
+    #[test]
+    fn a_long_reply_article_does_not_shield_its_comment_thread() {
+        let dom = Dom::parse_and_clean(
+            r#"<body>
+                <div id="a" class="post"><p id="p">The post.</p></div>
+                <div id="c" class="comments"><article id="ca">A reply far longer than the post it answers.</article></div>
+            </body>"#,
+        );
+        assert_eq!(live_ids(&dom, "[id]"), ["a", "p"]);
     }
 
     #[test]

@@ -42,6 +42,9 @@ const NEGATIVE: &[&str] = &[
     "about-author",
 ];
 
+/// Class/id fragments that mark a comment thread.
+const COMMENTS: &[&str] = &["comment", "disqus"];
+
 /// Class/id fragments that mark article content.
 const POSITIVE: &[&str] = &[
     "article", "body", "content", "entry", "main", "page", "post", "text", "blog", "story",
@@ -138,6 +141,10 @@ fn matches_any(attrs: &str, fragments: &[&str]) -> bool {
 
 pub(crate) fn is_negative(attrs: &str) -> bool {
     matches_any(attrs, NEGATIVE)
+}
+
+pub(crate) fn is_comments(attrs: &str) -> bool {
+    matches_any(attrs, COMMENTS)
 }
 
 pub(crate) fn is_positive(attrs: &str) -> bool {
