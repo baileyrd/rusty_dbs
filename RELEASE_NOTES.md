@@ -68,6 +68,37 @@ cite yet, so `--cited` is filled by hand until it does; a distilled
 memory keeps its own copy in remind-me's artifact store either way. No
 new dependencies.
 
+## Knowledge pipeline: X post fetch path (Mill Board #1670)
+**2026-12-04**
+
+Raindrop batch 2 lost 16 bookmarks to x.com, and 1911641090
+(share.google → x.com/DanKornas/status/2116646648952783046) still failed
+after #1658: the live page and Raindrop's copy are the empty JS shell and
+Wayback has no snapshot.
+
+**Fetch** (`dbs_pipeline::fetch`). A fourth path, `x_oembed`, runs after
+Wayback, and only when the saved link or where it landed is an x.com or
+twitter.com status (`dbs_clip::x::status_url`, which also drops share
+parameters and `/photo/1`). It asks `https://publish.x.com/oembed`
+(`omit_script=1`, `dnt=true`; no credentials, verified answering on
+2026-12-04) and passes the answer on as `Content::XPost`. Other links
+never try it, so their failure reasons are unchanged. `Batch` and
+`Fetcher::new` take the oEmbed base, like Wayback's, so tests point it
+at a fake server.
+
+**Renderer** (`dbs_clip::x`, pure). The embed's `<p>` is the body,
+through the shared markdown walk; the author goes to `author:`, the date
+link's text to `published:` (dropped if after the bookmark). The title
+reads `Name on X: "first 80 characters…"`. The markup is parsed without
+the boilerplate pruning (`twitter-tweet` reads as a share widget).
+A short post is the whole content, so it is kept and flagged
+`quality: thin`, never refused; an embed with no text is no content.
+The note's `source:` is the post's canonical URL, not share.google.
+
+**Limits.** oEmbed cuts long posts ("note tweets") with `…`; the note
+keeps what oEmbed gives. Deleted or private posts fail with oEmbed's
+error in the chain. Other SPAs stay out of scope.
+
 ---
 
 ## Knowledge pipeline: YouTube source (Mill Board #1667, #1668)

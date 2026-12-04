@@ -80,7 +80,7 @@ pub(crate) fn render(
 /// all together at most [`MAX_HIGHLIGHTS_WORDS`]. A shortened highlight
 /// ends in [`CUT_MARK`]; when later ones are dropped, so does the last
 /// one kept. Highlights that fit are kept verbatim.
-fn cap_highlights(highlights: &[String]) -> Vec<String> {
+pub(crate) fn cap_highlights(highlights: &[String]) -> Vec<String> {
     let mut budget = MAX_HIGHLIGHTS_WORDS;
     let mut kept = Vec::new();
     for highlight in highlights {

@@ -47,7 +47,8 @@ pub struct Track {
 #[derive(Debug, Clone)]
 pub struct YtDlp {
     bin: String,
-    cookies: Cookies,
+    /// `None` runs yt-dlp signed out: enough for a public video.
+    cookies: Option<Cookies>,
     timeout: Duration,
     /// Where caption files land before they are read; one folder per call.
     work_dir: PathBuf,
@@ -55,7 +56,12 @@ pub struct YtDlp {
 
 impl YtDlp {
     /// `work_dir` is created on demand and holds only transient files.
-    pub fn new(bin: String, cookies: Cookies, timeout: Duration, work_dir: PathBuf) -> Self {
+    pub fn new(
+        bin: String,
+        cookies: Option<Cookies>,
+        timeout: Duration,
+        work_dir: PathBuf,
+    ) -> Self {
         YtDlp {
             bin,
             cookies,
@@ -115,7 +121,7 @@ impl YtDlp {
             "30",
         ])
         .args(extra)
-        .args(self.cookies.args())
+        .args(self.cookies.iter().flat_map(Cookies::args))
         .arg("--")
         .arg(id.watch_url())
         .stdin(Stdio::null())

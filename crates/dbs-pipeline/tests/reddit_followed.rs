@@ -126,6 +126,7 @@ fn a_weekly_run_writes_top_notes_and_the_next_week_skips_them() {
         clipped: clipped(),
         concurrency: 1,
         wayback_base: Url::parse("http://127.0.0.1:9/").expect("url"),
+        x_oembed_base: Url::parse("http://127.0.0.1:9/").expect("url"),
     };
     let summary = run(
         listing.items,

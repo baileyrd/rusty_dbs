@@ -1,16 +1,18 @@
 //! Fetch port: the live page, then Raindrop's stored copy, then the
-//! Wayback Machine. Every attempt is kept, so a success says which path
-//! worked and a failure carries the whole chain.
+//! Wayback Machine, then, for an x.com status only, X's oEmbed answer
+//! (#1670). Every attempt is kept, so a success says which path worked
+//! and a failure carries the whole chain.
 
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use dbs_clip::FetchPath;
+use dbs_clip::{x, FetchPath};
 use dbs_core::ManagedHttpClient;
 use serde_json::Value;
 use url::Url;
 
+use crate::ledger::normalize_url;
 use crate::source::{ItemKey, RaindropApi};
 
 /// Pages larger than this are refused before the body is read.
@@ -28,6 +30,8 @@ pub enum Content {
     Text(String),
     /// A PDF: recorded as such, not clipped.
     Pdf,
+    /// An X post from oEmbed, rendered by [`x::render`].
+    XPost(x::Post),
 }
 
 /// One failed step of the chain.
@@ -103,23 +107,32 @@ pub struct Fetcher<'a, C: CopyStore + ?Sized> {
     pages: ManagedHttpClient,
     copies: &'a C,
     wayback_base: Url,
+    x_oembed_base: Url,
 }
 
 impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
     /// `pages` fetches pages and snapshots (see [`page_http_client`]);
-    /// `wayback_base` is `https://archive.org/` outside tests.
-    pub fn new(pages: ManagedHttpClient, copies: &'a C, wayback_base: Url) -> Self {
+    /// `wayback_base` is `https://archive.org/` and `x_oembed_base`
+    /// `https://publish.x.com/` outside tests.
+    pub fn new(
+        pages: ManagedHttpClient,
+        copies: &'a C,
+        wayback_base: Url,
+        x_oembed_base: Url,
+    ) -> Self {
         Self {
             pages,
             copies,
             wayback_base,
+            x_oembed_base,
         }
     }
 
     /// Live page, then stored copy (Raindrop keys only), then Wayback,
-    /// until `accept` takes a
-    /// path's content. A refusal (say, a JS-only page that clips to
-    /// nothing) counts as that path failing, so the chain moves on.
+    /// then X's oEmbed (only when the link, or where it landed, is an
+    /// x.com status; otherwise the path is not tried), until `accept`
+    /// takes a path's content. A refusal (say, a JS-only page that clips
+    /// to nothing) counts as that path failing, so the chain moves on.
     pub fn fetch<T>(
         &mut self,
         key: &ItemKey,
@@ -132,8 +145,13 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
             FetchPath::Live,
             FetchPath::RaindropCache,
             FetchPath::Wayback,
+            FetchPath::XOembed,
         ] {
-            let taken = self.try_path(path, key, link).and_then(|(url, content)| {
+            if path == FetchPath::XOembed && x_status(link, resolved.as_ref()).is_none() {
+                continue;
+            }
+            let taken = self.try_path(path, key, link, resolved.as_ref());
+            let taken = taken.and_then(|(url, content)| {
                 if path == FetchPath::Live {
                     resolved = Some(url);
                 }
@@ -159,6 +177,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         path: FetchPath,
         key: &ItemKey,
         link: &Url,
+        resolved: Option<&Url>,
     ) -> Result<(Url, Content), String> {
         match path {
             FetchPath::Live => self.get_page(link),
@@ -166,8 +185,32 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
                 let id = key.raindrop_id().ok_or("not a Raindrop item")?;
                 self.stored_copy(id)
             }
-            FetchPath::Wayback => self.wayback(link),
+            FetchPath::Wayback => self.wayback(link, resolved),
+            FetchPath::XOembed => {
+                let status = x_status(link, resolved).ok_or("not an X post")?;
+                self.x_oembed(&status)
+            }
         }
+    }
+
+    /// X's public oEmbed endpoint: no credentials, the post as HTML.
+    fn x_oembed(&mut self, status: &Url) -> Result<(Url, Content), String> {
+        let mut api = self
+            .x_oembed_base
+            .join("oembed")
+            .map_err(|e| format!("bad X oEmbed base: {e}"))?;
+        api.query_pairs_mut()
+            .append_pair("url", status.as_str())
+            .append_pair("omit_script", "1")
+            .append_pair("dnt", "true");
+        let body: Value = self
+            .pages
+            .get(api.as_str())
+            .map_err(|e| e.to_string())?
+            .json()
+            .map_err(|e| format!("invalid X oEmbed JSON: {e}"))?;
+        let post = oembed_post(&body).ok_or_else(|| "X oEmbed answer has no html".to_string())?;
+        Ok((status.clone(), Content::XPost(post)))
     }
 
     fn stored_copy(&mut self, id: u64) -> Result<(Url, Content), String> {
@@ -179,7 +222,23 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         self.get_page(&location)
     }
 
-    fn wayback(&mut self, link: &Url) -> Result<(Url, Content), String> {
+    /// The saved link's snapshot, else the one of where it landed (#1678):
+    /// Wayback files a shortened link's page (share.google, t.co) under
+    /// the real URL. The saved link goes first because the landing page
+    /// may be a login or consent redirect.
+    fn wayback(&mut self, link: &Url, resolved: Option<&Url>) -> Result<(Url, Content), String> {
+        let landed = resolved.filter(|r| normalize_url(r) != normalize_url(link));
+        let snapshot = match (self.closest_snapshot(link)?, landed) {
+            (Some(snapshot), _) => snapshot,
+            (None, Some(landed)) => self
+                .closest_snapshot(landed)?
+                .ok_or_else(|| "no Wayback snapshot of the link or where it landed".to_string())?,
+            (None, None) => return Err("no Wayback snapshot".to_string()),
+        };
+        self.get_page(&raw_snapshot_url(&snapshot))
+    }
+
+    fn closest_snapshot(&mut self, link: &Url) -> Result<Option<Url>, String> {
         let mut api = self
             .wayback_base
             .join("wayback/available")
@@ -191,8 +250,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
             .map_err(|e| e.to_string())?
             .json()
             .map_err(|e| format!("invalid Wayback availability JSON: {e}"))?;
-        let snapshot = closest_snapshot(&body).ok_or_else(|| "no Wayback snapshot".to_string())?;
-        self.get_page(&raw_snapshot_url(&snapshot))
+        Ok(closest_snapshot(&body))
     }
 
     fn get_page(&mut self, url: &Url) -> Result<(Url, Content), String> {
@@ -234,6 +292,30 @@ fn looks_like_html(text: &str) -> bool {
         .unwrap_or(text.trim_start())
         .to_ascii_lowercase();
     head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with('<')
+}
+
+/// The x.com post to ask oEmbed for: where the live link landed
+/// (share.google resolves to the post), else the saved link.
+pub(crate) fn x_status(link: &Url, resolved: Option<&Url>) -> Option<Url> {
+    resolved
+        .and_then(x::status_url)
+        .or_else(|| x::status_url(link))
+}
+
+/// The post in X's oEmbed answer, if it has embed markup.
+fn oembed_post(body: &Value) -> Option<x::Post> {
+    let html = body.get("html")?.as_str()?.trim();
+    if html.is_empty() {
+        return None;
+    }
+    let author = body
+        .get("author_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some(x::Post {
+        author: author.to_string(),
+        html: html.to_string(),
+    })
 }
 
 /// The usable closest snapshot from Wayback's availability answer.
@@ -319,6 +401,27 @@ mod tests {
         );
         let already = raw_snapshot_url(&snap);
         assert_eq!(raw_snapshot_url(&already), already);
+    }
+
+    #[test]
+    fn x_status_prefers_where_the_link_landed() {
+        let url = |s: &str| Url::parse(s).expect("url");
+        let share = url("https://share.google/abc");
+        let post = url("https://x.com/a/status/1");
+        let landed = url("https://x.com/a/status/1?s=20");
+        assert_eq!(x_status(&share, Some(&landed)), Some(post.clone()));
+        assert_eq!(x_status(&post, None), Some(post.clone()));
+        let login = url("https://x.com/i/flow/login");
+        assert_eq!(x_status(&post, Some(&login)), Some(post.clone()));
+        assert_eq!(x_status(&share, None), None);
+    }
+
+    #[test]
+    fn oembed_post_needs_html() {
+        let post = oembed_post(&json!({"author_name": "A", "html": "<blockquote/>"}));
+        assert_eq!(post.map(|p| p.author), Some("A".to_string()));
+        assert!(oembed_post(&json!({"author_name": "A", "html": " "})).is_none());
+        assert!(oembed_post(&json!({"error": "x"})).is_none());
     }
 
     #[test]

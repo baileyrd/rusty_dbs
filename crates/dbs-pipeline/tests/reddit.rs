@@ -445,6 +445,7 @@ fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_skips_them() {
         clipped: clipped(),
         concurrency: 2,
         wayback_base: Url::parse(&server.url()).expect("url"),
+        x_oembed_base: Url::parse(&server.url()).expect("url"),
     };
     let summary = run(
         listing.items,
@@ -518,6 +519,7 @@ fn a_saved_post_and_a_saved_comment_in_its_thread_are_both_kept() {
         clipped: clipped(),
         concurrency: 1,
         wayback_base: Url::parse("http://127.0.0.1:9/").expect("url"),
+        x_oembed_base: Url::parse("http://127.0.0.1:9/").expect("url"),
     };
     let summary = run(
         listing.items,
@@ -577,6 +579,7 @@ fn a_thread_from_an_earlier_run_does_not_make_a_page_a_near_copy() {
         clipped: clipped(),
         concurrency: 1,
         wayback_base: Url::parse(&server.url()).expect("url"),
+        x_oembed_base: Url::parse(&server.url()).expect("url"),
     };
     let run_once = |items: Vec<Item>| {
         let (ledger, _) = Ledger::open(&ledger_path).expect("ledger");

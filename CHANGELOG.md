@@ -17,6 +17,16 @@ yet, so everything so far is under Unreleased.
   `--followed` ingests each subscribed subreddit's top 5 posts of the
   week; `--expire-followed` deletes those raw notes after 90 days unless
   saved later or cited, recording each as `expired` in the ledger.
+- **Raindrop YouTube bookmarks** (`dbs-pipeline`, #1677): a bookmark of
+  a YouTube video (watch, `youtu.be`, Shorts) is written from its captions
+  like a liked video, under the bookmark's key, instead of failing as a
+  page with no article. A video also in Liked is written once.
+  `--cookies` is optional for these.
+- **X post fetch path** (`dbs-pipeline`, #1670): an x.com or
+  twitter.com status that no page path can clip (the page, Raindrop's
+  copy and Wayback are all the JS shell) is fetched from X's public
+  oEmbed endpoint and rendered by `dbs_clip::x`; `fetch_path: x_oembed`.
+  Short posts are kept and flagged thin. No credentials.
 - **YouTube knowledge source** (`dbs-pipeline --source youtube`, #1667,
   #1668): Liked and Watch Later as one note per video with its caption
   transcript (manual, else original-language auto), and, with
@@ -111,6 +121,9 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Wayback fallback** (`dbs-pipeline`, #1678): when the saved link has
+  no snapshot, Wayback is also asked for where the link landed, since it
+  files a shortened link's page (share.google, t.co) under the real URL.
 - **Knowledge pipeline** (`dbs-pipeline`, #1658, #1659): a live page that
   clips to nothing (a JS-only x.com post) now falls back to Raindrop's
   stored copy, then Wayback. The ledger records where a redirected link

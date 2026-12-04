@@ -398,10 +398,11 @@ mod fetch_path_serde {
     use dbs_clip::FetchPath;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    const ALL: [FetchPath; 3] = [
+    const ALL: [FetchPath; 4] = [
         FetchPath::Live,
         FetchPath::RaindropCache,
         FetchPath::Wayback,
+        FetchPath::XOembed,
     ];
 
     pub fn serialize<S: Serializer>(path: &Option<FetchPath>, s: S) -> Result<S::Ok, S::Error> {
