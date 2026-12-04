@@ -432,9 +432,10 @@ fn bookmark(id: u64, link: &str) -> Item {
 fn bookmarked(dir: &Dir, ledger: &Ledger, items: Vec<Item>) -> Listing {
     let videos = YtDlp::new(dir.bin(), None, Duration::from_secs(30), dir.0.join("work"));
     let mut bookmarks = Bookmarks(items);
-    VideoLinks::new(&mut bookmarks, videos, ledger, clipped())
+    let listing = VideoLinks::new(&mut bookmarks, videos, ledger, clipped())
         .newest(10)
-        .expect("listing")
+        .expect("listing");
+    listing
 }
 
 fn entry_for(dir: &Dir, key: &str) -> String {
@@ -532,4 +533,54 @@ fn raindrop_video_bookmarks_take_the_caption_path_and_dedupe_with_liked() {
         "{line}"
     );
     assert!(!dir.0.join("raw/raindrop/5.md").exists());
+}
+
+/// #1677 on Nano's machine: four of batch 2's five videos were saved as
+/// share.google links. Shortened links are resolved before routing;
+/// other links never are.
+#[test]
+fn shortened_links_to_videos_are_resolved_before_routing() {
+    let dir = Dir::new("short");
+    let ledger = reload(&dir);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let resolve = |link: &Url| -> Result<Url, String> {
+        asked.borrow_mut().push(link.to_string());
+        match link.path() {
+            "/video" => {
+                Url::parse("https://www.youtube.com/shorts/liked000001").map_err(|e| e.to_string())
+            }
+            "/page" => Url::parse("https://example.com/post").map_err(|e| e.to_string()),
+            _ => Err("dns error".to_string()),
+        }
+    };
+    let videos = YtDlp::new(dir.bin(), None, Duration::from_secs(30), dir.0.join("work"));
+    let mut bookmarks = Bookmarks(vec![
+        bookmark(1, "https://share.google/video"),
+        bookmark(2, "https://share.google/page"),
+        bookmark(3, "https://share.google/broken"),
+        bookmark(4, "https://example.com/video"),
+        bookmark(5, "https://www.youtube.com/post/Ugkx123"),
+    ]);
+    let listing = VideoLinks::new(&mut bookmarks, videos, &ledger, clipped())
+        .with_resolver(Box::new(resolve))
+        .newest(10)
+        .expect("listing");
+    assert_eq!(
+        summary(&listing),
+        [
+            ("1".to_string(), "document"),
+            ("2".to_string(), "link"),
+            ("3".to_string(), "link"),
+            ("4".to_string(), "link"),
+            ("5".to_string(), "link"),
+        ]
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [
+            "https://share.google/video",
+            "https://share.google/page",
+            "https://share.google/broken"
+        ]
+    );
 }

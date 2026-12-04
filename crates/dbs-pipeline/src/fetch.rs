@@ -19,8 +19,10 @@ use crate::source::{ItemKey, RaindropApi};
 const MAX_PAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// Redirect hops followed for one page (share.google takes two).
 const MAX_REDIRECTS: usize = 10;
-/// A generic client name; no personal details.
-const USER_AGENT: &str = "rusty_dbs-pipeline/0.1";
+/// A generic client name; no personal details. The `Mozilla/5.0
+/// (compatible; …)` form is the usual one for a named fetcher; some sites
+/// (Splunk's blog, #1678) refuse a bare tool name with a 403.
+const USER_AGENT: &str = "Mozilla/5.0 (compatible; rusty_dbs-pipeline/0.1)";
 
 /// What a fetch returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +185,7 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
             FetchPath::Live => self.get_page(link),
             FetchPath::RaindropCache => {
                 let id = key.raindrop_id().ok_or("not a Raindrop item")?;
-                self.stored_copy(id)
+                self.stored_copy(id, link)
             }
             FetchPath::Wayback => self.wayback(link, resolved),
             FetchPath::XOembed => {
@@ -213,11 +215,16 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         Ok((status.clone(), Content::XPost(post)))
     }
 
-    fn stored_copy(&mut self, id: u64) -> Result<(Url, Content), String> {
+    fn stored_copy(&mut self, id: u64, link: &Url) -> Result<(Url, Content), String> {
         let location = self
             .copies
             .copy_location(id)?
             .ok_or_else(|| "no stored copy".to_string())?;
+        if same_page(&location, link) {
+            // Raindrop answers a bookmark with no copy (`cache: null`) by
+            // redirecting to the saved link itself (#1678): not a copy.
+            return Err("no stored copy (Raindrop redirects to the live page)".to_string());
+        }
         // A plain request: the Raindrop token never reaches the storage host.
         self.get_page(&location)
     }
@@ -265,6 +272,17 @@ impl<'a, C: CopyStore + ?Sized> Fetcher<'a, C> {
         let bytes = response.bytes().map_err(|e| format!("reading body: {e}"))?;
         Ok((final_url, classify(&content_type, &bytes)?))
     }
+}
+
+/// Same host and path, whatever the query: how Raindrop's redirect for
+/// a bookmark without a copy compares to the saved link.
+fn same_page(a: &Url, b: &Url) -> bool {
+    let host = |u: &Url| {
+        u.host_str()
+            .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
+    };
+    let path = |u: &Url| u.path().trim_end_matches('/').to_string();
+    host(a) == host(b) && path(a) == path(b)
 }
 
 /// Decides what a body is from its type and first bytes.

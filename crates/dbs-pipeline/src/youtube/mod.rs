@@ -343,7 +343,16 @@ pub struct VideoLinks<'a, S: Source + ?Sized> {
     videos: YtDlp,
     ledger: &'a Ledger,
     clipped: NaiveDate,
+    resolve: Option<Resolver<'a>>,
 }
+
+/// Where a link lands after its redirects.
+pub type Resolver<'a> = Box<dyn Fn(&Url) -> Result<Url, String> + 'a>;
+
+/// Hosts whose links only redirect (batch 2 saved four videos as
+/// share.google links): resolved before routing, so a video behind one
+/// is found (#1677). Other links are not resolved, to keep listing cheap.
+const SHORTENERS: &[&str] = &["share.google", "goo.gl", "g.co", "t.co", "bit.ly"];
 
 impl<'a, S: Source + ?Sized> VideoLinks<'a, S> {
     /// `clipped` is the run's date.
@@ -353,7 +362,28 @@ impl<'a, S: Source + ?Sized> VideoLinks<'a, S> {
             videos,
             ledger,
             clipped,
+            resolve: None,
         }
+    }
+
+    /// Resolves shortened links (see [`SHORTENERS`]) before routing. A
+    /// link that fails to resolve goes on as a page, whose fetch then
+    /// records the failure.
+    pub fn with_resolver(mut self, resolve: Resolver<'a>) -> Self {
+        self.resolve = Some(resolve);
+        self
+    }
+
+    fn video_of(&self, link: &Url) -> Option<VideoId> {
+        if let Some(id) = VideoId::from_url(link) {
+            return Some(id);
+        }
+        let host = link.host_str()?.to_ascii_lowercase();
+        if !SHORTENERS.contains(&host.as_str()) {
+            return None;
+        }
+        let landed = self.resolve.as_ref()?(link).ok()?;
+        VideoId::from_url(&landed)
     }
 
     fn route(&self, mut listing: Listing) -> Listing {
@@ -370,12 +400,12 @@ impl<'a, S: Source + ?Sized> VideoLinks<'a, S> {
         let Body::Link(link) = &item.body else {
             return Ok(item);
         };
-        let Some(id) = VideoId::from_url(&link.url) else {
-            return Ok(item);
-        };
         if self.ledger.is_settled(&item.key) {
             return Ok(item);
         }
+        let Some(id) = self.video_of(&link.url) else {
+            return Ok(item);
+        };
         let lists = vec![item.key.source().as_str().to_string()];
         let body =
             video_body(&self.videos, &id, lists, self.clipped).map_err(|reason| Rejected {

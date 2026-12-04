@@ -42,6 +42,10 @@ const NEGATIVE: &[&str] = &[
     "about-author",
 ];
 
+/// Class/id fragments of content that is never the post itself: comment
+/// threads and related-post lists.
+const OFF_POST: &[&str] = &["comment", "disqus", "related", "recommended", "popular"];
+
 /// Class/id fragments that mark article content.
 const POSITIVE: &[&str] = &[
     "article", "body", "content", "entry", "main", "page", "post", "text", "blog", "story",
@@ -138,6 +142,10 @@ fn matches_any(attrs: &str, fragments: &[&str]) -> bool {
 
 pub(crate) fn is_negative(attrs: &str) -> bool {
     matches_any(attrs, NEGATIVE)
+}
+
+pub(crate) fn is_off_post(attrs: &str) -> bool {
+    matches_any(attrs, OFF_POST)
 }
 
 pub(crate) fn is_positive(attrs: &str) -> bool {

@@ -42,15 +42,27 @@ pub(crate) fn select_roots(dom: &Dom, scores: &Scores) -> Option<Vec<NodeId>> {
 /// here (its final pass ignores positive patterns, so a root such as
 /// `class="article-meta"` that survived the first clean would vanish).
 /// Roots are exempt, so a chosen article is never emptied by cleanup.
+/// So is a wrapper holding most of the article's text: freeCodeCamp's
+/// `post-and-sidebar` holds the whole post (#1678). A comment thread or
+/// related-post list never gets that exemption, however long it runs.
 pub(crate) fn final_clean(dom: &mut Dom, roots: &[NodeId]) {
     let empty_paragraphs = collect(dom, roots, |dom, el| {
         el.value().name() == "p" && !dom.has_text(el)
     });
     remove_all(dom, empty_paragraphs);
 
-    let boilerplate = collect(dom, roots, |_, el| {
+    let article_chars: usize = roots
+        .iter()
+        .filter_map(|id| dom.element(*id))
+        .map(|root| dom.stripped_text(root).chars().count())
+        .sum();
+    let boilerplate = collect(dom, roots, |dom, el| {
         let attrs = patterns::attr_string(el);
-        !roots.contains(&el.id()) && patterns::is_negative(&attrs) && !patterns::is_code_element(el)
+        !roots.contains(&el.id())
+            && patterns::is_negative(&attrs)
+            && !patterns::is_code_element(el)
+            && (patterns::is_off_post(&attrs)
+                || dom.stripped_text(el).chars().count() * 2 <= article_chars)
     });
     remove_all(dom, boilerplate);
 
@@ -127,6 +139,40 @@ mod tests {
     fn a_page_without_scoring_paragraphs_has_no_roots() {
         let dom = Dom::parse_and_clean("<body><p>short</p></body>");
         assert!(select_roots(&dom, &score_paragraphs(&dom)).is_none());
+    }
+
+    #[test]
+    fn final_clean_keeps_a_wrapper_holding_most_of_the_article() {
+        let html = format!(
+            r#"<body><div id="r" class="post"><div id="w" class="post-and-sidebar">{}</div>
+               <div id="s" class="sidebar">{PARA}</div></div></body>"#,
+            PARA.repeat(3)
+        );
+        let (mut dom, roots) = roots_of(&html);
+        final_clean(&mut dom, &roots);
+        let root = dom.element(roots[0]).expect("root");
+        let live: Vec<String> = dom
+            .live_elements(root)
+            .filter_map(|el| el.value().id().map(str::to_string))
+            .collect();
+        assert_eq!(live, ["r", "w"]);
+    }
+
+    #[test]
+    fn final_clean_removes_a_comment_longer_than_the_post() {
+        let html = format!(
+            r#"<body><div id="r" class="post">{PARA}
+               <article id="c" class="comment-body">{}</article></div></body>"#,
+            "A reply that runs on far longer than the post. ".repeat(10)
+        );
+        let (mut dom, roots) = roots_of(&html);
+        final_clean(&mut dom, &roots);
+        let root = dom.element(roots[0]).expect("root");
+        let live: Vec<String> = dom
+            .live_elements(root)
+            .filter_map(|el| el.value().id().map(str::to_string))
+            .collect();
+        assert_eq!(live, ["r"]);
     }
 
     #[test]

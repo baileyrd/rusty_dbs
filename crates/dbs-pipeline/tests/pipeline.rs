@@ -352,6 +352,44 @@ fn wayback_names_both_urls_when_neither_has_a_snapshot() {
     );
 }
 
+/// #1678: for a bookmark with no copy (`cache: null`), Raindrop's
+/// `/cache` redirects to the saved link itself; that is not fetched again.
+#[test]
+fn a_cache_redirect_back_to_the_saved_page_is_no_copy() {
+    let mut site = Server::new();
+    let live = site
+        .mock("GET", "/blog/post.html")
+        .with_status(403)
+        .expect(1)
+        .create();
+    let mut wayback = Server::new();
+    wayback
+        .mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .create();
+    let link = format!("{}/blog/post.html", site.url());
+    let store = CopyAt(Url::parse(&format!("{link}?utm_source=raindrop")).expect("url"));
+    let dir = Dir::new("cache-self");
+    let summary = run_with(
+        &dir,
+        vec![bookmark(93, &link)],
+        &store,
+        &format!("{}/", wayback.url()),
+        &CancelToken::new(),
+    );
+    live.assert();
+    assert_eq!(summary.failed, 1);
+    let reason = entries(&dir.ledger_path())[0]
+        .reason
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        reason.contains("raindrop_cache: no stored copy (Raindrop redirects to the live page)"),
+        "{reason}"
+    );
+}
+
 /// What a JS-only page (x.com, an SPA) serves: a 200 with an empty shell.
 const JS_SHELL: &str = "<html><head><title>X</title></head><body><div id=\"root\"></div>\
 <script>boot()</script></body></html>";
