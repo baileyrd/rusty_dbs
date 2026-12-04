@@ -494,6 +494,9 @@ pub struct AcquireOutput {
     pub missing: Vec<String>,
     /// A followed request's subscribed subreddits.
     pub subreddits: Vec<String>,
+    /// Why a followed request ended early (Reddit's rate limit), keeping
+    /// what it had; `None` when it ran to the end.
+    pub stopped: Option<String>,
 }
 
 fn script_error_to_connector_error(kind: &str, message: String) -> ConnectorError {
@@ -573,6 +576,10 @@ fn acquire_using(
             .unwrap_or(false),
         missing: strings_field(&parsed, "missing"),
         subreddits: strings_field(&parsed, "subreddits"),
+        stopped: parsed
+            .get("stopped")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -1701,6 +1708,7 @@ spec.loader.exec_module(acq)
 children = json.loads(sys.argv[2])
 answers = json.loads(sys.argv[4])
 acq._page_get = lambda page, url: tuple(answers.get(url, [404, ""]))
+acq._RATE_LIMIT_WAITS = (0, 0)
 try:
     acq._attach_threads(None, children, int(sys.argv[3]), 0)
 except SystemExit:
@@ -1891,7 +1899,8 @@ print(json.dumps(children))
     }
 
     // -- The real `_run` for one request, answering each URL from a map
-    // (URL -> [status, body]; any other URL is a 404). Prints the result
+    // (URL -> [status, body], or {"seq": [...]} for one answer a call;
+    // any other URL is a 404). Prints the result
     // fields, or the failure line when the script exits. ----------------
 
     const RUN_DRIVER: &str = r#"
@@ -1901,7 +1910,14 @@ acq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acq)
 request = json.loads(sys.argv[2])
 answers = json.loads(sys.argv[3])
-acq._page_get = lambda page, url: tuple(answers.get(url, [404, ""]))
+def page_get(page, url):
+    answer = answers.get(url, [404, ""])
+    if isinstance(answer, dict):  # {"seq": [...]}: one answer a call, the last repeats
+        seq = answer["seq"]
+        return tuple(seq.pop(0) if len(seq) > 1 else seq[0])
+    return tuple(answer)
+acq._page_get = page_get
+acq._RATE_LIMIT_WAITS = (0, 0)
 try:
     result = acq._run(None, "me", request, 5, 0)
 except SystemExit:
@@ -2011,6 +2027,69 @@ print(json.dumps(result))
             "top 2 asked, one of them skipped"
         );
         assert!(result["children"][0]["thread"].is_array());
+    }
+
+    #[test]
+    fn a_429_is_waited_out_and_retried() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let info = "https://www.reddit.com/api/info.json?id=t3_a&raw_json=1";
+        let answers = serde_json::json!({
+            info: {"seq": [[429, ""], [429, ""], [200, listing_page(&["t3_a"], None)]]},
+            thread_url("a"): {"seq": [[429, ""], [200, THREAD_JSON]]},
+        });
+        let result = run_request(
+            py,
+            &serde_json::json!({"mode": "ids", "ids": ["t3_a"]}),
+            &answers,
+        );
+        assert_eq!(names_of(&result), ["t3_a"]);
+        assert!(result["children"][0]["thread"].is_array(), "{result}");
+    }
+
+    #[test]
+    fn a_429_that_outlasts_the_retries_still_fails_a_saved_walk() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let first = "https://www.reddit.com/user/me/saved.json?limit=100&raw_json=1";
+        let answers = serde_json::json!({ first: [429, ""] });
+        let result = run_request(py, &serde_json::json!({"mode": "saved"}), &answers);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["kind"], "rate_limited");
+    }
+
+    #[test]
+    fn a_followed_request_keeps_what_it_has_when_the_rate_limit_holds() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let subs = serde_json::json!({"kind": "Listing", "data": {"after": null, "children": [
+            {"kind": "t5", "data": {"name": "t5_1", "display_name": "rust"}},
+            {"kind": "t5", "data": {"name": "t5_2", "display_name": "golang"}},
+        ]}});
+        let top = |sub: &str| {
+            format!("https://www.reddit.com/r/{sub}/top.json?t=week&limit=3&raw_json=1")
+        };
+        let answers = serde_json::json!({
+            "https://www.reddit.com/subreddits/mine/subscriber.json?limit=100&raw_json=1": [200, subs.to_string()],
+            top("rust"): [200, listing_page(&["t3_a", "t3_b", "t3_c"], None)],
+            top("golang"): [429, ""],
+            thread_url("a"): [200, THREAD_JSON],
+            thread_url("b"): [429, ""],
+        });
+        let request = serde_json::json!({"mode": "followed", "per_subreddit": 3});
+        let result = run_request(py, &request, &answers);
+        assert_eq!(names_of(&result), ["t3_a", "t3_b", "t3_c"]);
+        assert!(result["children"][0]["thread"].is_array(), "{result}");
+        for i in [1, 2] {
+            let error = result["children"][i]["thread_error"].as_str().unwrap();
+            assert!(error.contains("429"), "{result}");
+            assert!(result["children"][i].get("thread_gone").is_none());
+        }
+        let stopped = result["stopped"].as_str().unwrap();
+        assert!(stopped.contains("r/golang"), "{stopped}");
     }
 
     const MALFORMED_PAGES: &[&str] = &[

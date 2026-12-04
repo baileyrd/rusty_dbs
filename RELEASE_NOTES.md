@@ -8,6 +8,31 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: wait out Reddit's rate limit (Mill Board #1666)
+**2026-12-04**
+
+The first live `--followed` dry run on Nano's machine failed twice with
+HTTP 429 on a thread fetch, about ten minutes apart, after #309 merged.
+A followed run is one long request (the subscriptions, each subreddit's
+top posts, then up to five threads each, 2 s apart), and one 429 anywhere
+failed all of it.
+
+- `acquire.py` `_get`: every request answered 429 is retried after 60,
+  120 and 240 s before the 429 is judged; the saved walk and ids requests
+  still fail on a 429 that outlasts that, as before.
+- A followed request that still hits the limit ends early with what it
+  has: posts listed so far keep their threads, the rest carry
+  `thread_error` (not `thread_gone`, so they stay unsettled), and the
+  result's new `stopped` field says where. `AcquireOutput.stopped`
+  carries it, and `reddit_followed::weekly` adds a `stopped early: …`
+  warning.
+
+Tests drive the real script: a 429 retried into a 200, a saved walk that
+still fails on a lasting 429, and a followed request that keeps one thread
+and names the subreddit it stopped at. No new dependencies.
+
+---
+
 ## Knowledge pipeline: Reddit backlog and followed subreddits (Mill Board #1665, #1666)
 **2026-12-04**
 

@@ -121,6 +121,11 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Reddit rate limit** (`dbs-connector-reddit`, `dbs-pipeline`, #1666):
+  every Reddit request now waits out an HTTP 429 (60, 120, 240 s) before
+  failing, and a `--followed` run that still hits the limit keeps the
+  threads it has, rejects the rest unsettled, and says where it stopped,
+  instead of failing the whole run.
 - **Batch 2 re-run fixes** (`dbs-pipeline`, `dbs-clip`, #1677, #1678):
   a Raindrop bookmark saved as a shortened link (share.google, t.co,
   bit.ly, goo.gl) to a YouTube video now takes the caption path. A

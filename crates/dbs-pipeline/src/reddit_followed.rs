@@ -81,6 +81,9 @@ where
         0,
         format!("{} subscribed subreddits listed", acquired.subreddits.len()),
     );
+    if let Some(why) = &acquired.stopped {
+        listing.warnings.push(format!("stopped early: {why}"));
+    }
     Ok(listing)
 }
 
