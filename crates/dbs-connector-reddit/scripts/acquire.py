@@ -27,7 +27,12 @@ pipeline (Mill Board #1664, #1665, #1666) passes a JSON request file:
   {"mode": "followed", "per_subreddit": N, "skip": [...]}
            list the subscribed subreddits, take each one's top N posts
            of the week (`/r/<sub>/top.json?t=week`), leave out posts
-           named in `skip`, and attach each kept post's thread.
+           named in `skip`, and attach each kept post's thread. A rate
+           limit that outlasts the retries ends the request early with
+           what it has, and `stopped` says where.
+
+Every request waits out an HTTP 429 (60, 120, then 240 s) before
+treating it as a failure, up to 420 s of such waiting in one run.
 
 Always emits exactly one line of JSON to
 stdout and nothing else there (diagnostics go to stderr, where Rust
@@ -36,7 +41,7 @@ be confused by, say, Playwright's own startup chatter:
 
   success: {"ok": true, "account": "<name>", "children": [...],
             "complete": true|false, "missing": [...],
-            "subreddits": [...]}
+            "subreddits": [...], "stopped": null|"<why>"}
   failure: {"ok": false, "kind": "config"|"auth"|"transient"|
             "rate_limited", "message": "..."}
 
@@ -129,6 +134,31 @@ def _page_get(page: Any, url: str) -> tuple[int, str]:
     raise AssertionError("unreachable")
 
 
+# Waits (seconds) before each retry of a request Reddit answered 429.
+_RATE_LIMIT_WAITS = (60, 120, 240)
+# Seconds of 429 waiting allowed in one run, all requests together. The
+# Rust watchdog adds the same (RATE_LIMIT_BUDGET in src/lib.rs), so the
+# waits can never outlast it.
+_RATE_LIMIT_BUDGET = 420
+_rate_limit_waited = 0
+
+
+def _get(page: Any, url: str) -> tuple[int, str]:
+    """GET `url`, waiting out a 429 and retrying per _RATE_LIMIT_WAITS
+    while the run's _RATE_LIMIT_BUDGET lasts; the last answer is
+    returned, 429 included, for the caller to judge."""
+    global _rate_limit_waited
+    status, text = _page_get(page, url)
+    for wait in _RATE_LIMIT_WAITS:
+        if status != 429 or _rate_limit_waited + wait > _RATE_LIMIT_BUDGET:
+            break
+        print(f"reddit: HTTP 429 at {url}; retrying in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+        _rate_limit_waited += wait
+        status, text = _page_get(page, url)
+    return status, text
+
+
 def _check_status(status: int, url: str) -> None:
     if 200 <= status < 300:
         return
@@ -159,7 +189,7 @@ def _require_login_cookie(context: Any) -> None:
 
 
 def _verify_login(page: Any) -> str:
-    status, text = _page_get(page, "https://www.reddit.com/api/me.json")
+    status, text = _get(page, "https://www.reddit.com/api/me.json")
     _check_status(status, "https://www.reddit.com/api/me.json")
     try:
         body = json.loads(text) or {}
@@ -231,7 +261,7 @@ def _walk_saved_json(
         url = f"https://www.reddit.com/user/{name}/saved.json?limit=100&raw_json=1"
         if after:
             url += f"&after={after}"
-        status, text = _page_get(page, url)
+        status, text = _get(page, url)
         _check_status(status, url)
         listing = _parse_listing(text)
         if listing is None:
@@ -286,8 +316,12 @@ def _thread_url(child: dict[str, Any]) -> str | None:
 
 
 def _attach_threads(
-    page: Any, children: list[dict[str, Any]], count: int, delay: float
-) -> None:
+    page: Any,
+    children: list[dict[str, Any]],
+    count: int,
+    delay: float,
+    stop_on_rate_limit: bool = False,
+) -> str | None:
     """Attach `thread` (or `thread_error`) to the oldest `count` children.
 
     Per item: a thread Reddit will not serve (404, or 403 for a private or
@@ -295,20 +329,30 @@ def _attach_threads(
     no ids, both marked `thread_gone`, and a malformed answer, which may be
     passing and is not marked. Any other failure (401, 429, 5xx) fails the
     run through _check_status, so nothing newer than it is ingested.
+
+    With `stop_on_rate_limit`, a 429 that outlasts _get's retries instead
+    marks that child and the rest `thread_error` (not gone, so they stay
+    unsettled) and returns why it stopped; otherwise None.
     """
     if count <= 0:
-        return
-    for child in children[len(children) - count :]:
+        return None
+    pending = children[len(children) - count :]
+    for done, child in enumerate(pending):
         url = _thread_url(child)
         if url is None:
             child["thread_error"] = "no post or comment id to fetch the thread by"
             child["thread_gone"] = True
             continue
-        status, text = _page_get(page, url)
+        status, text = _get(page, url)
         if status in (403, 404):
             child["thread_error"] = f"HTTP {status} from {url}"
             child["thread_gone"] = True
             continue
+        if status == 429 and stop_on_rate_limit:
+            for left in pending[done:]:
+                left["thread_error"] = "not fetched: Reddit rate limit (HTTP 429)"
+            left = len(pending) - done
+            return f"Reddit rate limit (HTTP 429) at {url}; {left} threads not fetched"
         _check_status(status, url)
         try:
             thread = json.loads(text)
@@ -320,6 +364,7 @@ def _attach_threads(
             child["thread_error"] = f"malformed thread JSON from {url}"
         if delay:
             time.sleep(delay)
+    return None
 
 
 # A fullname the script puts in a URL: a post or a comment, base-36 id.
@@ -342,7 +387,7 @@ def _fetch_by_ids(
     for start in range(0, len(wanted), _INFO_BATCH):
         batch = wanted[start : start + _INFO_BATCH]
         url = f"https://www.reddit.com/api/info.json?id={','.join(batch)}&raw_json=1"
-        status, text = _page_get(page, url)
+        status, text = _get(page, url)
         _check_status(status, url)
         listing = _parse_listing(text)
         if listing is None:
@@ -364,7 +409,7 @@ def _subscriptions(page: Any, max_pages: int, delay: float) -> list[str]:
         url = "https://www.reddit.com/subreddits/mine/subscriber.json?limit=100&raw_json=1"
         if after:
             url += f"&after={after}"
-        status, text = _page_get(page, url)
+        status, text = _get(page, url)
         _check_status(status, url)
         listing = _parse_listing(text)
         if listing is None:
@@ -387,18 +432,23 @@ def _followed_top(
     per_subreddit: int,
     skip: frozenset[str],
     delay: float,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str | None]:
     """Each subreddit's top `per_subreddit` posts of the week, posts in
     `skip` left out. A subreddit Reddit will not serve (403, 404: private,
-    banned) is passed over; the pipeline validates the rest."""
+    banned) is passed over; the pipeline validates the rest. A 429 that
+    outlasts _get's retries ends the listing there, keeping what was
+    taken, and is returned as why it stopped."""
     kept: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for sub in subreddits:
+    for done, sub in enumerate(subreddits):
         url = f"https://www.reddit.com/r/{sub}/top.json?t=week&limit={per_subreddit}&raw_json=1"
-        status, text = _page_get(page, url)
+        status, text = _get(page, url)
         if status in (403, 404):
             print(f"reddit: r/{sub} answered HTTP {status}; passed over", file=sys.stderr)
             continue
+        if status == 429:
+            left = len(subreddits) - done
+            return kept, f"Reddit rate limit (HTTP 429) at r/{sub}; {left} subreddits not listed"
         _check_status(status, url)
         listing = _parse_listing(text)
         if listing is None:
@@ -410,7 +460,7 @@ def _followed_top(
                 kept.append(child)
         if delay:
             time.sleep(delay)
-    return kept
+    return kept, None
 
 
 def _read_request(path: str) -> dict[str, Any]:
@@ -444,21 +494,22 @@ def _count(request: dict[str, Any], key: str) -> int:
 def _run(page: Any, name: str, request: dict[str, Any], max_pages: int, delay: float) -> dict[str, Any]:
     """Carries out one request in a logged-in page; returns the result's
     fields besides ok and account."""
-    result: dict[str, Any] = {"complete": False, "missing": [], "subreddits": []}
+    result: dict[str, Any] = {"complete": False, "missing": [], "subreddits": [], "stopped": None}
     mode = request["mode"]
     if mode == "ids":
         children, result["missing"] = _fetch_by_ids(page, _strings(request, "ids"), delay)
         _attach_threads(page, children, len(children), delay)
     elif mode == "followed":
         result["subreddits"] = _subscriptions(page, max_pages, delay)
-        children = _followed_top(
+        children, listing_stop = _followed_top(
             page,
             result["subreddits"],
             _count(request, "per_subreddit"),
             frozenset(_strings(request, "skip")),
             delay,
         )
-        _attach_threads(page, children, len(children), delay)
+        thread_stop = _attach_threads(page, children, len(children), delay, stop_on_rate_limit=True)
+        result["stopped"] = listing_stop or thread_stop
     else:
         children, result["complete"] = _walk_saved_json(
             page, name, max_pages, delay, frozenset(_strings(request, "skip"))

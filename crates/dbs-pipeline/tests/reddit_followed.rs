@@ -268,3 +268,25 @@ fn expiry_records_a_note_already_gone_and_refuses_a_bad_cited_list() {
     assert!(err.contains("line 2"), "{err}");
     fs::remove_dir_all(&root).expect("cleanup");
 }
+
+#[test]
+fn a_weekly_run_stopped_by_the_rate_limit_says_so_and_keeps_what_it_has() {
+    let mut acquire = |_: &Request| -> Result<AcquireOutput, ConnectorError> {
+        Ok(AcquireOutput {
+            children: vec![fixture("self_post")],
+            subreddits: vec!["rust".to_string(), "golang".to_string()],
+            stopped: Some("Reddit rate limit (HTTP 429) at r/golang".to_string()),
+            ..AcquireOutput::default()
+        })
+    };
+    let listing = reddit_followed::weekly(&mut acquire, Vec::new(), clipped()).expect("listing");
+    assert_eq!(listing.items.len(), 1);
+    assert!(
+        listing
+            .warnings
+            .iter()
+            .any(|w| w.contains("stopped early") && w.contains("r/golang")),
+        "{:?}",
+        listing.warnings
+    );
+}
