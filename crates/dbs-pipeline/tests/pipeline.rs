@@ -1046,3 +1046,52 @@ fn x_oembed_is_not_tried_for_other_links() {
     let e = &entries(&dir.ledger_path())[0];
     assert!(!e.reason.as_deref().unwrap_or("").contains("x_oembed"));
 }
+
+#[test]
+fn x_post_saved_with_share_parts_cites_the_post_when_live_fails() {
+    let mut xsite = Server::new();
+    let saved = "http://x.com/a/status/9/photo/1?s=20";
+    let post = "http://x.com/a/status/9";
+    xsite
+        .mock("GET", "/a/status/9/photo/1")
+        .match_query(Matcher::Any)
+        .with_status(503)
+        .create();
+    let mut api = Server::new();
+    api.mock("GET", "/wayback/available")
+        .match_query(Matcher::Any)
+        .with_body(r#"{"archived_snapshots":{}}"#)
+        .create();
+    let oembed = api
+        .mock("GET", "/oembed")
+        .match_query(Matcher::UrlEncoded("url".into(), post.into()))
+        .with_body(X_OEMBED)
+        .create();
+    let proxy = Url::parse(&xsite.url()).expect("proxy url");
+    let pages = move || {
+        let proxy = proxy.clone();
+        let client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::custom(move |url| {
+                (url.host_str() == Some("x.com")).then(|| proxy.clone())
+            }))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(ManagedHttpClient::with_sleep(client, |_| {}).max_attempts(2))
+    };
+    let dir = Dir::new("x-oembed-saved");
+    let (ledger, _) = Ledger::open(&dir.ledger_path()).expect("ledger");
+    let summary = run(
+        vec![bookmark(9, saved)],
+        &Mutex::new(ledger),
+        &NoCopies,
+        &pages,
+        &batch(&dir, &format!("{}/", api.url()), 1),
+        &CancelToken::new(),
+    )
+    .expect("run");
+    oembed.assert();
+    assert_eq!(summary.done, 1);
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/9.md")).expect("note");
+    assert!(note.contains(&format!("source: \"{post}\"")), "{note}");
+}

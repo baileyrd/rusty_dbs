@@ -280,7 +280,7 @@ fn looks_like_html(text: &str) -> bool {
 
 /// The x.com post to ask oEmbed for: where the live link landed
 /// (share.google resolves to the post), else the saved link.
-fn x_status(link: &Url, resolved: Option<&Url>) -> Option<Url> {
+pub(crate) fn x_status(link: &Url, resolved: Option<&Url>) -> Option<Url> {
     resolved
         .and_then(x::status_url)
         .or_else(|| x::status_url(link))

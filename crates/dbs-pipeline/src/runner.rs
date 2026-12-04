@@ -18,7 +18,7 @@ use dbs_clip::{clip, x, ClipError, Clipped, FetchPath, SourceMeta};
 use dbs_core::{CancelToken, ManagedHttpClient};
 use url::Url;
 
-use crate::fetch::{Content, CopyStore, Fetched, Fetcher};
+use crate::fetch::{x_status, Content, CopyStore, Fetched, Fetcher};
 use crate::ledger::{clean_url, Entry, Ledger, Status};
 use crate::similar::{Sketch, SketchIndex};
 use crate::source::{Body, Item, ItemKey, Link};
@@ -298,8 +298,8 @@ fn settle_clipped(
 /// The note's `source:` is where the live link landed when that page was
 /// clipped (share.google resolves to the real post), else the saved link: a
 /// fallback after a login or consent redirect must not cite the redirect.
-/// An X post from oEmbed cites the post it was asked for, when the link
-/// landed on it. Tracking parameters are removed either way.
+/// An X post from oEmbed cites the post it was asked for (where the link
+/// landed, else the saved link, trimmed to the post). Tracking parameters are removed either way.
 fn source_meta(
     item: &Item,
     link: &Link,
@@ -308,7 +308,7 @@ fn source_meta(
     clipped: NaiveDate,
 ) -> SourceMeta {
     let post = (path == FetchPath::XOembed)
-        .then(|| resolved.and_then(x::status_url))
+        .then(|| x_status(&link.url, resolved))
         .flatten();
     let source = match (path, resolved) {
         (FetchPath::Live, Some(url)) => clean_url(url),
