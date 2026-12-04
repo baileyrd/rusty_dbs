@@ -24,7 +24,9 @@ mod feed;
 mod ytdlp;
 
 use chrono::NaiveDate;
-use dbs_clip::youtube::{parse_json3, render, Captions, Transcript, Video, VideoId};
+use dbs_clip::youtube::{
+    parse_json3, render, with_bookmark, Bookmark, Captions, Transcript, Video, VideoId,
+};
 use dbs_connector_youtube::{YouTubeConnector, LIKED, WATCH_LATER};
 use dbs_core::ManagedHttpClient;
 use serde_json::Value;
@@ -325,7 +327,11 @@ fn transcript(videos: &YtDlp, id: &VideoId, track: &Track) -> Result<Transcript,
 /// Routes another source's links to YouTube videos through the caption
 /// path (#1677): a Raindrop bookmark of a video becomes the note the
 /// YouTube source writes, with the source's name (`raindrop`) in
-/// `lists:`, but keyed and ledgered as the bookmark so batches resume.
+/// `lists:` and the bookmark's saved date, tags and highlights in the
+/// frontmatter, keyed and ledgered as the bookmark so batches resume.
+///
+/// Planning only (a dry run) should list the inner source directly: this
+/// adapter runs yt-dlp.
 ///
 /// A video saved both here and in Liked is written once: both notes have
 /// the same body, so the runner records the later one as a `same content`
@@ -361,20 +367,35 @@ impl<'a, S: Source + ?Sized> VideoLinks<'a, S> {
     }
 
     fn video_item(&self, item: Item) -> Result<Item, Rejected> {
-        let Some(id) = item.link().and_then(|l| VideoId::from_url(&l.url)) else {
+        let Body::Link(link) = &item.body else {
+            return Ok(item);
+        };
+        let Some(id) = VideoId::from_url(&link.url) else {
             return Ok(item);
         };
         if self.ledger.is_settled(&item.key) {
             return Ok(item);
         }
         let lists = vec![item.key.source().as_str().to_string()];
-        match video_body(&self.videos, &id, lists, self.clipped) {
-            Ok(body) => Ok(Item { body, ..item }),
-            Err(reason) => Err(Rejected {
+        let body =
+            video_body(&self.videos, &id, lists, self.clipped).map_err(|reason| Rejected {
                 reason: format!("youtube {id}: {reason}"),
-                key: Some(item.key),
-            }),
-        }
+                key: Some(item.key.clone()),
+            })?;
+        let bookmark = Bookmark {
+            saved: item.saved,
+            tags: &item.tags,
+            highlights: &link.highlights,
+        };
+        let body = match body {
+            Body::Document(note) => Body::Document(with_bookmark(note, bookmark)),
+            Body::Incomplete { document, reason } => Body::Incomplete {
+                document: with_bookmark(document, bookmark),
+                reason,
+            },
+            link @ Body::Link(_) => link,
+        };
+        Ok(Item { body, ..item })
     }
 }
 

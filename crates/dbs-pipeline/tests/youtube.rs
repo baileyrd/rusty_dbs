@@ -422,7 +422,7 @@ fn bookmark(id: u64, link: &str) -> Item {
         body: Body::Link(Link {
             url: Url::parse(link).expect("link"),
             title: "Saved".to_string(),
-            highlights: Vec::new(),
+            highlights: vec!["Cron is back".to_string()],
         }),
     }
 }
@@ -491,6 +491,12 @@ fn raindrop_video_bookmarks_take_the_caption_path_and_dedupe_with_liked() {
     assert!(note.contains("source_id: \"liked000001\"\n"), "{note}");
     assert!(note.contains("lists:\n  - \"raindrop\"\n"), "{note}");
     assert!(note.contains("captions for liked000001"), "{note}");
+    assert!(note.contains("saved: 2026-12-01\n"), "{note}");
+    assert!(note.contains("tags:\n  - \"talks\"\n"), "{note}");
+    assert!(
+        note.contains("highlights:\n  - \"Cron is back\"\n---\n"),
+        "{note}"
+    );
     assert!(entry_for(&dir, "raindrop/2").contains(r#""reason":"no_captions","incomplete":true"#));
 
     // Liked holds the same video: recorded as a duplicate, not written.

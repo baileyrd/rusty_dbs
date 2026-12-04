@@ -131,6 +131,11 @@ fn execute_raindrop(args: &Args) -> Result<(), String> {
         base,
         token,
     );
+    if args.dry_run {
+        // Planning lists bookmarks only: routing videos would run yt-dlp.
+        let listing = select(&mut api, &args.selection)?;
+        return dry_run(args, &listing);
+    }
     let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
     let listing = {
         let mut source = VideoLinks::new(
@@ -141,9 +146,6 @@ fn execute_raindrop(args: &Args) -> Result<(), String> {
         );
         select(&mut source, &args.selection)?
     };
-    if args.dry_run {
-        return dry_run(args, &listing);
-    }
     run_batch(args, listing, &Mutex::new(api))
 }
 

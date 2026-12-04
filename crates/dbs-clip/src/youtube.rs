@@ -17,7 +17,7 @@ use std::fmt::{self, Write as _};
 use chrono::NaiveDate;
 use url::Url;
 
-use crate::frontmatter::{list, quote, scalar};
+use crate::frontmatter::{cap_highlights, list, quote, scalar};
 use crate::{sha256_hex, Clipped, ItemKey, Quality, SourceKind};
 
 /// A paragraph closes once it spans this long.
@@ -190,6 +190,35 @@ fn event_cue(event: &serde_json::Value) -> Option<Cue> {
         .collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     (!text.is_empty()).then_some(Cue { start_ms, text })
+}
+
+/// What a bookmark of a video adds to its note (#1677).
+#[derive(Debug, Clone, Copy)]
+pub struct Bookmark<'a> {
+    pub saved: Option<NaiveDate>,
+    pub tags: &'a [String],
+    pub highlights: &'a [String],
+}
+
+/// Adds a bookmark's annotations to a rendered video note's frontmatter,
+/// as the page clipper writes them. The body, and so the content hash,
+/// stays as is: the note still dedupes against the same video from Liked.
+pub fn with_bookmark(mut note: Clipped, bookmark: Bookmark<'_>) -> Clipped {
+    let Some(head) = note.frontmatter.strip_suffix("---\n") else {
+        return note;
+    };
+    let mut frontmatter = head.to_string();
+    let saved = bookmark.saved.map(|d| d.to_string()).unwrap_or_default();
+    scalar(&mut frontmatter, "saved", &saved);
+    list(&mut frontmatter, "tags", bookmark.tags);
+    list(
+        &mut frontmatter,
+        "highlights",
+        &cap_highlights(bookmark.highlights),
+    );
+    frontmatter.push_str("---\n");
+    note.frontmatter = frontmatter;
+    note
 }
 
 /// Renders a video note. `clipped` is the run's date.
