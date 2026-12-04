@@ -43,7 +43,8 @@ pub(crate) fn select_roots(dom: &Dom, scores: &Scores) -> Option<Vec<NodeId>> {
 /// `class="article-meta"` that survived the first clean would vanish).
 /// Roots are exempt, so a chosen article is never emptied by cleanup.
 /// So is a wrapper holding most of the article's text: freeCodeCamp's
-/// `post-and-sidebar` holds the whole post (#1678).
+/// `post-and-sidebar` holds the whole post (#1678). A comment thread never
+/// gets that exemption, however long the replies run.
 pub(crate) fn final_clean(dom: &mut Dom, roots: &[NodeId]) {
     let empty_paragraphs = collect(dom, roots, |dom, el| {
         el.value().name() == "p" && !dom.has_text(el)
@@ -60,7 +61,8 @@ pub(crate) fn final_clean(dom: &mut Dom, roots: &[NodeId]) {
         !roots.contains(&el.id())
             && patterns::is_negative(&attrs)
             && !patterns::is_code_element(el)
-            && dom.stripped_text(el).chars().count() * 2 <= article_chars
+            && (patterns::is_comments(&attrs)
+                || dom.stripped_text(el).chars().count() * 2 <= article_chars)
     });
     remove_all(dom, boilerplate);
 
@@ -154,6 +156,23 @@ mod tests {
             .filter_map(|el| el.value().id().map(str::to_string))
             .collect();
         assert_eq!(live, ["r", "w"]);
+    }
+
+    #[test]
+    fn final_clean_removes_a_comment_longer_than_the_post() {
+        let html = format!(
+            r#"<body><div id="r" class="post">{PARA}
+               <article id="c" class="comment-body">{}</article></div></body>"#,
+            "A reply that runs on far longer than the post. ".repeat(10)
+        );
+        let (mut dom, roots) = roots_of(&html);
+        final_clean(&mut dom, &roots);
+        let root = dom.element(roots[0]).expect("root");
+        let live: Vec<String> = dom
+            .live_elements(root)
+            .filter_map(|el| el.value().id().map(str::to_string))
+            .collect();
+        assert_eq!(live, ["r"]);
     }
 
     #[test]
