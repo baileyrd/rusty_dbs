@@ -32,7 +32,7 @@ pipeline (Mill Board #1664, #1665, #1666) passes a JSON request file:
            what it has, and `stopped` says where.
 
 Every request waits out an HTTP 429 (60, 120, then 240 s) before
-treating it as a failure.
+treating it as a failure, up to 420 s of such waiting in one run.
 
 Always emits exactly one line of JSON to
 stdout and nothing else there (diagnostics go to stderr, where Rust
@@ -136,17 +136,25 @@ def _page_get(page: Any, url: str) -> tuple[int, str]:
 
 # Waits (seconds) before each retry of a request Reddit answered 429.
 _RATE_LIMIT_WAITS = (60, 120, 240)
+# Seconds of 429 waiting allowed in one run, all requests together. The
+# Rust watchdog adds the same (RATE_LIMIT_BUDGET in src/lib.rs), so the
+# waits can never outlast it.
+_RATE_LIMIT_BUDGET = 420
+_rate_limit_waited = 0
 
 
 def _get(page: Any, url: str) -> tuple[int, str]:
-    """GET `url`, waiting out a 429 and retrying per _RATE_LIMIT_WAITS;
-    the last answer is returned, 429 included, for the caller to judge."""
+    """GET `url`, waiting out a 429 and retrying per _RATE_LIMIT_WAITS
+    while the run's _RATE_LIMIT_BUDGET lasts; the last answer is
+    returned, 429 included, for the caller to judge."""
+    global _rate_limit_waited
     status, text = _page_get(page, url)
     for wait in _RATE_LIMIT_WAITS:
-        if status != 429:
+        if status != 429 or _rate_limit_waited + wait > _RATE_LIMIT_BUDGET:
             break
         print(f"reddit: HTTP 429 at {url}; retrying in {wait} s", file=sys.stderr)
         time.sleep(wait)
+        _rate_limit_waited += wait
         status, text = _page_get(page, url)
     return status, text
 

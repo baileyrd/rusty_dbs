@@ -407,6 +407,11 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(900);
 /// requests.
 const THREAD_FETCH_ALLOWANCE: Duration = Duration::from_secs(10);
 
+/// The most a run may spend waiting out HTTP 429s; the script's
+/// `_RATE_LIMIT_BUDGET`, added to the watchdog so a run recovering from
+/// Reddit's rate limit is not abandoned.
+const RATE_LIMIT_BUDGET: Duration = Duration::from_secs(420);
+
 /// What the knowledge pipeline asks of the acquisition script (Mill Board
 /// #1664, #1665, #1666). The backup asks for `Request::Saved(Walk::default())`:
 /// the whole saved feed, no threads.
@@ -670,13 +675,15 @@ fn stage(path: &Path, text: &str) -> Result<(), ConnectorError> {
     })
 }
 
-/// [`ACQUIRE_TIMEOUT`] plus time for each thread the request may fetch.
+/// [`ACQUIRE_TIMEOUT`] and [`RATE_LIMIT_BUDGET`], plus time for each
+/// thread the request may fetch.
 fn acquire_timeout(request: &Request, delay: f64) -> Duration {
     let per_thread = Duration::from_secs_f64(delay.max(0.0)) + THREAD_FETCH_ALLOWANCE;
     let threads = u32::try_from(request.thread_bound()).unwrap_or(u32::MAX);
     per_thread
         .checked_mul(threads)
         .and_then(|t| ACQUIRE_TIMEOUT.checked_add(t))
+        .and_then(|t| t.checked_add(RATE_LIMIT_BUDGET))
         .unwrap_or(Duration::MAX)
 }
 
@@ -1917,7 +1924,7 @@ def page_get(page, url):
         return tuple(seq.pop(0) if len(seq) > 1 else seq[0])
     return tuple(answer)
 acq._page_get = page_get
-acq._RATE_LIMIT_WAITS = (0, 0)
+acq.time.sleep = lambda seconds: None  # the waits are counted, not slept
 try:
     result = acq._run(None, "me", request, 5, 0)
 except SystemExit:
@@ -2030,6 +2037,17 @@ print(json.dumps(result))
     }
 
     #[test]
+    fn the_watchdog_covers_the_scripts_whole_rate_limit_budget() {
+        let budget = format!("_RATE_LIMIT_BUDGET = {}\n", RATE_LIMIT_BUDGET.as_secs());
+        assert!(
+            ACQUIRE_SCRIPT.contains(&budget),
+            "script and Rust budgets differ"
+        );
+        let walk = acquire_timeout(&Request::Saved(Walk::default()), 2.0);
+        assert_eq!(walk, ACQUIRE_TIMEOUT + RATE_LIMIT_BUDGET);
+    }
+
+    #[test]
     fn a_429_is_waited_out_and_retried() {
         let Some(py) = python_for_walk_tests() else {
             return;
@@ -2046,6 +2064,26 @@ print(json.dumps(result))
         );
         assert_eq!(names_of(&result), ["t3_a"]);
         assert!(result["children"][0]["thread"].is_array(), "{result}");
+    }
+
+    #[test]
+    fn once_the_runs_rate_limit_budget_is_spent_a_429_is_not_waited_out() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let info = "https://www.reddit.com/api/info.json?id=t3_a&raw_json=1";
+        let answers = serde_json::json!({
+            // 60 + 120 + 240 s: the whole budget.
+            info: {"seq": [[429, ""], [429, ""], [429, ""], [200, listing_page(&["t3_a"], None)]]},
+            thread_url("a"): {"seq": [[429, ""], [200, THREAD_JSON]]},
+        });
+        let result = run_request(
+            py,
+            &serde_json::json!({"mode": "ids", "ids": ["t3_a"]}),
+            &answers,
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["kind"], "rate_limited");
     }
 
     #[test]

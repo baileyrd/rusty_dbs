@@ -18,8 +18,10 @@ top posts, then up to five threads each, 2 s apart), and one 429 anywhere
 failed all of it.
 
 - `acquire.py` `_get`: every request answered 429 is retried after 60,
-  120 and 240 s before the 429 is judged; the saved walk and ids requests
-  still fail on a 429 that outlasts that, as before.
+  120 and 240 s before the 429 is judged, up to 420 s of such waiting in
+  one run (`_RATE_LIMIT_BUDGET`); the Rust watchdog adds the same budget
+  (`RATE_LIMIT_BUDGET`), so a recovering run is never abandoned. The saved
+  walk and ids requests still fail on a 429 that outlasts that, as before.
 - A followed request that still hits the limit ends early with what it
   has: posts listed so far keep their threads, the rest carry
   `thread_error` (not `thread_gone`, so they stay unsettled), and the
