@@ -30,6 +30,10 @@ pub enum Status {
     /// Deliberately not clipped (duplicate, PDF, invalid link); final,
     /// unless the entry is [`Entry::incomplete`].
     Skipped,
+    /// Its note was deleted by retention (a followed-subreddit thread
+    /// past its 90 days, #1666); final, and it no longer owns a URL or a
+    /// body hash, so a later save of the same page is ingested afresh.
+    Expired,
 }
 
 /// One ledger line.
@@ -92,6 +96,8 @@ pub struct Ledger {
     url_owner: HashMap<String, ItemKey>,
     /// Body hash to the done key that has it.
     hash_owner: HashMap<String, ItemKey>,
+    /// When each key whose latest entry is done was recorded done.
+    done_at: HashMap<ItemKey, DateTime<Utc>>,
 }
 
 impl Ledger {
@@ -134,6 +140,7 @@ impl Ledger {
             order: Vec::new(),
             url_owner: HashMap::new(),
             hash_owner: HashMap::new(),
+            done_at: HashMap::new(),
         };
         let mut report = LoadReport::default();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -159,12 +166,17 @@ impl Ledger {
             self.incomplete.remove(&entry.key);
         }
         self.order.push(entry.key.clone());
-        if entry.status == Status::Failed {
+        if matches!(entry.status, Status::Failed | Status::Expired) {
             self.url_owner.retain(|_, owner| *owner != entry.key);
         }
+        if entry.status == Status::Expired {
+            self.hash_owner.retain(|_, owner| *owner != entry.key);
+        }
         if entry.status != Status::Done {
+            self.done_at.remove(&entry.key);
             return;
         }
+        self.done_at.insert(entry.key.clone(), entry.at);
         // A resolved URL identifies the page only when the live page itself
         // was clipped; a fallback after a login or consent redirect says
         // nothing about where that redirect landed.
@@ -184,11 +196,27 @@ impl Ledger {
         }
     }
 
-    /// Done and skipped keys are final; failed and incomplete ones are
-    /// retried.
+    /// Done, skipped and expired keys are final; failed and incomplete
+    /// ones are retried.
     pub fn is_settled(&self, key: &ItemKey) -> bool {
-        let done_or_skipped = matches!(self.settled.get(key), Some(Status::Done | Status::Skipped));
-        done_or_skipped && !self.incomplete.contains(key)
+        let final_status = matches!(
+            self.settled.get(key),
+            Some(Status::Done | Status::Skipped | Status::Expired)
+        );
+        final_status && !self.incomplete.contains(key)
+    }
+
+    /// Every key of `source` whose latest entry is done, with when it was
+    /// recorded done: what retention ages (#1666).
+    pub fn done_of(&self, source: SourceKind) -> Vec<(ItemKey, DateTime<Utc>)> {
+        let mut done: Vec<(ItemKey, DateTime<Utc>)> = self
+            .done_at
+            .iter()
+            .filter(|(key, _)| key.source() == source)
+            .map(|(key, at)| (key.clone(), *at))
+            .collect();
+        done.sort();
+        done
     }
 
     /// Whether any entry names `key`: enough for an item that can only
@@ -564,6 +592,33 @@ mod tests {
         };
         assert_eq!(ids(10), ["t3_d", "t3_a", "t3_b"]);
         assert_eq!(ids(2), ["t3_d", "t3_a"]);
+    }
+
+    #[test]
+    fn an_expired_key_stays_settled_and_gives_up_its_url_and_hash() {
+        let key: ItemKey = "reddit/t3_a-top".parse().expect("key");
+        let other: ItemKey = "reddit/t3_a".parse().expect("key");
+        let done = r#"{"key":"reddit/t3_a-top","status":"done","url":"https://e.com/a","content_hash":"h","at":"2026-09-01T08:00:00Z"}"#;
+        let (ledger, _) = Ledger::replay(done);
+        assert_eq!(ledger.hash_owner(&other, "h"), Some(key.clone()));
+        assert_eq!(
+            ledger.done_url_owner(&other, &url("https://e.com/a")),
+            Some(key.clone())
+        );
+        let at = DateTime::parse_from_rfc3339("2026-09-01T08:00:00Z").expect("time");
+        assert_eq!(
+            ledger.done_of(SourceKind::Reddit),
+            [(key.clone(), at.to_utc())]
+        );
+        assert!(ledger.done_of(SourceKind::Raindrop).is_empty());
+
+        let expired = r#"{"key":"reddit/t3_a-top","status":"expired","at":"2026-12-01T08:00:00Z","reason":"expired"}"#;
+        let (ledger, report) = Ledger::replay(&format!("{done}\n{expired}"));
+        assert_eq!(report.unreadable, 0);
+        assert!(ledger.is_settled(&key));
+        assert_eq!(ledger.hash_owner(&other, "h"), None);
+        assert_eq!(ledger.done_url_owner(&other, &url("https://e.com/a")), None);
+        assert!(ledger.done_of(SourceKind::Reddit).is_empty());
     }
 
     #[test]

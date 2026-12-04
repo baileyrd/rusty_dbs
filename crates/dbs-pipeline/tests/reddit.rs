@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use dbs_connector_reddit::{AcquireOutput, Walk};
+use dbs_connector_reddit::{AcquireOutput, Request, Walk};
 use dbs_core::{CancelToken, ConnectorError, ManagedHttpClient};
 use dbs_pipeline::fetch::NoCopies;
 use dbs_pipeline::ledger::Ledger;
@@ -78,8 +78,8 @@ fn a_link_post_renders_the_thread_and_links_the_target() {
 /// `children` (newest first), stopped at a known save.
 fn stub(
     children: Vec<Value>,
-    walks: &RefCell<Vec<Walk>>,
-) -> impl FnMut(&Walk) -> Result<AcquireOutput, ConnectorError> + '_ {
+    walks: &RefCell<Vec<Request>>,
+) -> impl FnMut(&Request) -> Result<AcquireOutput, ConnectorError> + '_ {
     walk_ending(children, walks, false, true)
 }
 
@@ -87,10 +87,10 @@ fn stub(
 /// a known save (`stopped`), or neither.
 fn walk_ending(
     children: Vec<Value>,
-    walks: &RefCell<Vec<Walk>>,
+    walks: &RefCell<Vec<Request>>,
     complete: bool,
     stopped: bool,
-) -> impl FnMut(&Walk) -> Result<AcquireOutput, ConnectorError> + '_ {
+) -> impl FnMut(&Request) -> Result<AcquireOutput, ConnectorError> + '_ {
     move |walk| {
         walks.borrow_mut().push(walk.clone());
         Ok(AcquireOutput {
@@ -98,6 +98,7 @@ fn walk_ending(
             children: children.clone(),
             complete,
             stopped,
+            ..AcquireOutput::default()
         })
     }
 }
@@ -127,10 +128,11 @@ fn newest_takes_the_saves_just_after_the_ledger_oldest_first() {
 
     assert_eq!(
         walks.borrow().as_slice(),
-        [Walk {
+        [Request::Saved(Walk {
             stop_at: known,
+            skip: Vec::new(),
             threads: 3
-        }]
+        })]
     );
     assert_eq!(
         keys(&listing.items),
@@ -294,14 +296,123 @@ fn a_thread_for_another_post_is_rejected() {
     assert!(parse_thread(&comment, &thread).is_err());
 }
 
+/// A fake acquisition that answers each ids request from `found` (name
+/// to child) and names the rest missing, failing on the `fail_on`-th
+/// request (1-based).
+fn by_id_stub(
+    found: Vec<Value>,
+    requests: &RefCell<Vec<Request>>,
+    fail_on: Option<usize>,
+) -> impl FnMut(&Request) -> Result<AcquireOutput, ConnectorError> + '_ {
+    move |request| {
+        requests.borrow_mut().push(request.clone());
+        if Some(requests.borrow().len()) == fail_on {
+            return Err(ConnectorError::RateLimited("HTTP 429".to_string()));
+        }
+        let Request::Ids(ids) = request else {
+            return Err(ConnectorError::Config(
+                "expected an ids request".to_string(),
+            ));
+        };
+        let name = |c: &Value| c["data"]["name"].as_str().unwrap_or_default().to_string();
+        let children: Vec<Value> = ids
+            .iter()
+            .filter_map(|id| found.iter().find(|c| name(c) == *id).cloned())
+            .collect();
+        let missing = ids
+            .iter()
+            .filter(|id| !children.iter().any(|c| name(c) == **id))
+            .cloned()
+            .collect();
+        Ok(AcquireOutput {
+            account: "me".to_string(),
+            children,
+            missing,
+            ..AcquireOutput::default()
+        })
+    }
+}
+
 #[test]
-fn by_ids_waits_for_the_backlog_import() {
-    let walks = RefCell::new(Vec::new());
-    let mut source = RedditSaved::new(stub(vec![], &walks), vec![], clipped());
-    let listing = source.by_ids(&["t3_a".to_string()]).expect("listing");
-    assert!(listing.items.is_empty());
-    assert!(listing.rejected[0].reason.contains("R2"));
-    assert!(walks.borrow().is_empty(), "nothing is acquired");
+fn by_ids_fetches_saves_in_the_order_asked_and_rejects_the_rest() {
+    let requests = RefCell::new(Vec::new());
+    let found = vec![fixture("self_post"), fixture("comment")];
+    let mut source = RedditSaved::new(by_id_stub(found, &requests, None), vec![], clipped());
+    let ids: Vec<String> = ["t1_saved1", "t3_gone", "t3_1h2self", "../x"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let listing = source.by_ids(&ids).expect("listing");
+
+    assert_eq!(
+        keys(&listing.items),
+        ["reddit/t1_saved1", "reddit/t3_1h2self"]
+    );
+    let rejected: Vec<String> = listing.rejected.iter().map(|r| r.reason.clone()).collect();
+    assert_eq!(rejected.len(), 2, "{rejected:?}");
+    assert!(rejected[0].contains("not a post or comment fullname"));
+    assert!(rejected[1].contains("did not return it"));
+    assert_eq!(
+        requests.borrow().as_slice(),
+        [Request::Ids(vec![
+            "t1_saved1".to_string(),
+            "t3_gone".to_string(),
+            "t3_1h2self".to_string()
+        ])],
+        "the invalid id never reaches a request"
+    );
+}
+
+#[test]
+fn by_ids_asks_a_hundred_at_a_time_and_keeps_what_came_before_a_failure() {
+    let ids: Vec<String> = (0..250).map(|n| format!("t3_x{n}")).collect();
+    let requests = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(by_id_stub(vec![], &requests, Some(3)), vec![], clipped());
+    let listing = source.by_ids(&ids).expect("the first runs worked");
+    let sizes: Vec<usize> = requests
+        .borrow()
+        .iter()
+        .map(|r| match r {
+            Request::Ids(ids) => ids.len(),
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(sizes, [reddit::IDS_PER_CALL, reddit::IDS_PER_CALL, 50]);
+    assert_eq!(
+        listing.rejected.len(),
+        200,
+        "the first two runs' ids, all missing"
+    );
+    assert!(
+        listing.warnings[0].contains("50 saves not fetched"),
+        "{:?}",
+        listing.warnings
+    );
+
+    let requests = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(by_id_stub(vec![], &requests, Some(1)), vec![], clipped());
+    assert!(
+        source.by_ids(&ids).is_err(),
+        "a failing first run is an error"
+    );
+}
+
+#[test]
+fn a_walk_skips_saves_already_settled_by_an_import() {
+    let requests = RefCell::new(Vec::new());
+    let skip = vec!["t3_imported".to_string()];
+    let mut source = RedditSaved::new(stub(vec![], &requests), vec!["t3_k".to_string()], clipped())
+        .skipping(skip.clone());
+    source.newest(5).expect("listing");
+    assert_eq!(
+        requests.borrow().as_slice(),
+        [Request::Saved(Walk {
+            stop_at: vec!["t3_k".to_string()],
+            skip,
+            threads: 5
+        })]
+    );
 }
 
 fn pages() -> Result<ManagedHttpClient, String> {
@@ -380,6 +491,12 @@ fn a_daily_walk_writes_one_note_per_save_and_the_next_walk_stops_there() {
         next,
         ["t1_saved1", "t3_1h2self", "t3_5link"],
         "never the -link page"
+    );
+    let mut known = reddit::known_saves(&ledger);
+    known.sort();
+    assert_eq!(
+        known, next,
+        "every settled save is skipped by the next walk"
     );
     let lines = fs::read_to_string(&ledger_path).expect("ledger text");
     assert!(lines

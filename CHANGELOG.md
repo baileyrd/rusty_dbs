@@ -11,6 +11,12 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **Reddit backlog and followed subreddits** (`dbs-pipeline --source
+  reddit`, #1665, #1666): `--export DIR` imports a Reddit data export's
+  saves by id (its `--dry-run` measures the ~1,000 listing cap);
+  `--followed` ingests each subscribed subreddit's top 5 posts of the
+  week; `--expire-followed` deletes those raw notes after 90 days unless
+  saved later or cited, recording each as `expired` in the ledger.
 - **YouTube knowledge source** (`dbs-pipeline --source youtube`, #1667,
   #1668): Liked and Watch Later as one note per video with its caption
   transcript (manual, else original-language auto), and, with

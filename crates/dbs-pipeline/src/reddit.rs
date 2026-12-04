@@ -30,6 +30,15 @@
 //!   for a private subreddit) is rendered from the saved listing alone
 //!   (the post or comment, no thread), so it settles like any save.
 //!
+//! Saves already settled that are not stop points (a backlog imported from
+//! Reddit's data export, #1665, settles saves in no particular order) are
+//! passed as [`RedditSaved::skipping`]: the walk leaves them out and goes
+//! on, so the oldest saves taken are always unsettled ones.
+//!
+//! [`RedditSaved::by_ids`] fetches saves by fullname through `/api/info`
+//! (the data-export backlog, #1665), [`IDS_PER_CALL`] a browser run, and
+//! stops at the first run that fails, keeping what came before.
+//!
 //! A saved link post also yields its target page as a [`Body::Link`]
 //! item keyed `<fullname>-link`, queued just before the thread so it is
 //! always settled when the thread is, which the runner fetches, clips and
@@ -39,7 +48,7 @@
 
 use chrono::{DateTime, NaiveDate};
 use dbs_clip::reddit::{self, Comment, Focus, Post, Thread};
-use dbs_connector_reddit::{record_from_child, AcquireOutput, Walk};
+use dbs_connector_reddit::{record_from_child, AcquireOutput, Request, Walk};
 use dbs_core::ConnectorError;
 use serde_json::Value;
 use url::Url;
@@ -57,17 +66,37 @@ pub const LISTING_CAP_GUARD: usize = 990;
 /// one does not send the walk through the whole feed.
 pub const STOP_SET: usize = 25;
 
+/// Saves fetched by id in one browser run: `/api/info`'s batch size.
+pub const IDS_PER_CALL: usize = 100;
+
 /// The fullnames a walk may stop at: the most recently settled thread
-/// keys, not a link post's `-link` page.
+/// keys, not a link post's `-link` page nor a followed thread (`-top`).
 pub fn stop_at(ledger: &Ledger) -> Vec<String> {
     ledger
         .recent_settled(SourceKind::Reddit, STOP_SET * 2)
         .iter()
         .map(ItemKey::id)
-        .filter(|id| !id.contains('-'))
+        .filter(|id| is_save_id(id))
         .take(STOP_SET)
         .map(str::to_string)
         .collect()
+}
+
+/// Every settled save's fullname: what a walk leaves out, and what a
+/// backlog import need not fetch again.
+pub fn known_saves(ledger: &Ledger) -> Vec<String> {
+    ledger
+        .recent_settled(SourceKind::Reddit, usize::MAX)
+        .iter()
+        .map(ItemKey::id)
+        .filter(|id| is_save_id(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A saved thread's own id, not a derived key (`-link`, `-top`).
+fn is_save_id(id: &str) -> bool {
+    !id.contains('-')
 }
 
 /// The saved-items source over an acquisition function (in production
@@ -75,12 +104,13 @@ pub fn stop_at(ledger: &Ledger) -> Vec<String> {
 pub struct RedditSaved<A> {
     acquire: A,
     stop_at: Vec<String>,
+    skip: Vec<String>,
     clipped: NaiveDate,
 }
 
 impl<A> RedditSaved<A>
 where
-    A: FnMut(&Walk) -> Result<AcquireOutput, ConnectorError>,
+    A: FnMut(&Request) -> Result<AcquireOutput, ConnectorError>,
 {
     /// `stop_at` holds fullnames already settled in the ledger, the most
     /// recent first; `clipped` dates the rendered notes.
@@ -88,23 +118,49 @@ where
         Self {
             acquire,
             stop_at,
+            skip: Vec::new(),
             clipped,
         }
+    }
+
+    /// Leaves these settled saves out of the walk ([`known_saves`]).
+    pub fn skipping(self, skip: Vec<String>) -> Self {
+        Self { skip, ..self }
+    }
+
+    /// One browser run of up to [`IDS_PER_CALL`] fullnames: their items,
+    /// and a rejection for each Reddit did not return or could not render.
+    fn fetch_ids(&mut self, ids: &[String], listing: &mut Listing) -> Result<(), SourceError> {
+        let acquired = (self.acquire)(&Request::Ids(ids.to_vec())).map_err(source_error)?;
+        for child in &acquired.children {
+            match items_from(child, self.clipped) {
+                Ok(items) => listing.items.extend(items),
+                Err(rejected) => listing.rejected.push(rejected),
+            }
+        }
+        listing
+            .rejected
+            .extend(acquired.missing.iter().map(|id| Rejected {
+                key: ItemKey::new(SourceKind::Reddit, id).ok(),
+                reason: "Reddit did not return it (deleted, or in a private subreddit)".to_string(),
+            }));
+        Ok(())
     }
 }
 
 impl<A> Source for RedditSaved<A>
 where
-    A: FnMut(&Walk) -> Result<AcquireOutput, ConnectorError>,
+    A: FnMut(&Request) -> Result<AcquireOutput, ConnectorError>,
 {
     /// Up to `n` saves made since the ledger's newest one, **oldest
     /// first** (see the module docs).
     fn newest(&mut self, n: usize) -> Result<Listing, SourceError> {
         let walk = Walk {
             stop_at: self.stop_at.clone(),
+            skip: self.skip.clone(),
             threads: n,
         };
-        let acquired = (self.acquire)(&walk).map_err(source_error)?;
+        let acquired = (self.acquire)(&Request::Saved(walk)).map_err(source_error)?;
         let walked = acquired.children.len();
         if !acquired.stopped && !acquired.complete {
             return Err(SourceError::Http(format!(
@@ -140,22 +196,50 @@ where
         Ok(listing)
     }
 
-    /// Not built yet: fetching saves by id is R2's backlog import from
-    /// Reddit's data export.
+    /// The given saves (fullnames, `t3_…` or `t1_…`), in the order asked,
+    /// [`IDS_PER_CALL`] a browser run. A run that fails ends the listing
+    /// with a warning, keeping the saves of the runs before it; a failure
+    /// in the first run, or a refused login, is an error.
     fn by_ids(&mut self, ids: &[String]) -> Result<Listing, SourceError> {
-        let rejected = ids
-            .iter()
-            .map(|id| Rejected {
-                key: ItemKey::new(SourceKind::Reddit, id).ok(),
-                reason: "Reddit saves by id come with the backlog import (R2), not built yet"
-                    .to_string(),
-            })
-            .collect();
-        Ok(Listing {
-            rejected,
-            ..Listing::default()
-        })
+        let mut listing = Listing::default();
+        let (valid, invalid): (Vec<&String>, Vec<&String>) =
+            ids.iter().partition(|id| is_fullname(id));
+        listing
+            .rejected
+            .extend(invalid.into_iter().map(|id| Rejected {
+                key: None,
+                reason: format!("not a post or comment fullname: {id:?}"),
+            }));
+        let valid: Vec<String> = valid.into_iter().cloned().collect();
+        for (n, chunk) in valid.chunks(IDS_PER_CALL).enumerate() {
+            match self.fetch_ids(chunk, &mut listing) {
+                Ok(()) => {}
+                Err(e) if n == 0 || matches!(e, SourceError::Auth(_)) => return Err(e),
+                Err(e) => {
+                    let left = valid.len() - n * IDS_PER_CALL;
+                    listing.warnings.push(format!(
+                        "stopped with {left} saves not fetched: {e}; run again to continue"
+                    ));
+                    break;
+                }
+            }
+        }
+        Ok(listing)
     }
+}
+
+/// `t3_<id>` or `t1_<id>`, the id base-36 as Reddit writes it.
+pub fn is_fullname(text: &str) -> bool {
+    let Some(id) = text
+        .strip_prefix("t3_")
+        .or_else(|| text.strip_prefix("t1_"))
+    else {
+        return false;
+    };
+    (1..=13).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 fn source_error(e: ConnectorError) -> SourceError {
@@ -495,6 +579,7 @@ mod tests {
             children: vec![Value::Null; n],
             complete,
             stopped,
+            ..AcquireOutput::default()
         }
     }
 

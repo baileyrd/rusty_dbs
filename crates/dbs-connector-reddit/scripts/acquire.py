@@ -11,16 +11,24 @@ keeps the mapping logic in exactly one place instead of parallel-ported
 in Python and Rust.
 
 Invocation: `python3 acquire.py <session_dir> <headless: true|false>
-<max_pages> <delay_seconds> [<stop_at> [<threads>]]`. The two optional
-arguments serve the knowledge pipeline's incremental walk (Mill Board
-#1664); the backup connector passes neither (or "" and 0):
+<max_pages> <delay_seconds> [<request_file>]`. The backup connector
+passes no request file and gets the whole saved feed. The knowledge
+pipeline (Mill Board #1664, #1665, #1666) passes a JSON request file:
 
-  stop_at  comma-separated fullnames (`t3_…`, `t1_…`) already ingested;
-           the walk ends at the first of them and leaves it out.
-  threads  for the oldest N children walked, also fetch the thread
-           around each one and attach it as `thread` (the raw two-listing
-           JSON array) or, when Reddit has no such thread (404) or
-           answers malformed JSON, `thread_error`.
+  {"mode": "saved", "stop_at": [...], "skip": [...], "threads": N}
+           walk the saved feed; end at the first `stop_at` fullname
+           (left out); leave out children named in `skip` but walk on;
+           fetch the thread around each of the oldest N children kept
+           and attach it as `thread` (the raw two-listing JSON array) or,
+           when Reddit has no such thread (404) or answers malformed
+           JSON, `thread_error`.
+  {"mode": "ids", "ids": [...]}
+           fetch these fullnames through /api/info (100 a call), each
+           with its thread; ids Reddit does not return are `missing`.
+  {"mode": "followed", "per_subreddit": N, "skip": [...]}
+           list the subscribed subreddits, take each one's top N posts
+           of the week (`/r/<sub>/top.json?t=week`), leave out posts
+           named in `skip`, and attach each kept post's thread.
 
 Always emits exactly one line of JSON to
 stdout and nothing else there (diagnostics go to stderr, where Rust
@@ -28,7 +36,8 @@ doesn't parse them) so the caller's line-oriented result parsing can't
 be confused by, say, Playwright's own startup chatter:
 
   success: {"ok": true, "account": "<name>", "children": [...],
-            "complete": true|false, "stopped": true|false}
+            "complete": true|false, "stopped": true|false,
+            "missing": [...], "subreddits": [...]}
   failure: {"ok": false, "kind": "config"|"auth"|"transient"|
             "rate_limited", "message": "..."}
 
@@ -206,6 +215,7 @@ def _walk_saved_json(
     max_pages: int,
     delay: float,
     stop_at: frozenset[str] = frozenset(),
+    skip: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], bool, bool]:
     """Walk the saved listing; return its children, whether the walk
     reached the listing's end, and whether it stopped at a `stop_at`
@@ -239,7 +249,8 @@ def _walk_saved_json(
                 return children, False, True
             if fullname not in seen_ids:  # listings can repeat across pages
                 seen_ids.add(fullname)
-                children.append(child)
+                if fullname not in skip:
+                    children.append(child)
 
         if after is None:
             return children, True, False
@@ -317,12 +328,163 @@ def _attach_threads(
             time.sleep(delay)
 
 
+# A fullname the script puts in a URL: a post or a comment, base-36 id.
+_FULLNAME = re.compile(r"t[13]_[a-z0-9]+")
+# /api/info takes at most 100 ids a call.
+_INFO_BATCH = 100
+# A subreddit name as Reddit allows it.
+_SUBREDDIT = re.compile(r"[A-Za-z0-9_]{2,21}")
+# Subscriptions listed at most, against a runaway listing.
+_MAX_SUBREDDITS = 200
+
+
+def _fetch_by_ids(
+    page: Any, ids: list[str], delay: float
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The children /api/info returns for `ids`, in the order asked, and
+    the ids it did not return (deleted, or in a private subreddit)."""
+    found: dict[str, dict[str, Any]] = {}
+    wanted = [i for i in dict.fromkeys(ids) if _FULLNAME.fullmatch(i)]
+    for start in range(0, len(wanted), _INFO_BATCH):
+        batch = wanted[start : start + _INFO_BATCH]
+        url = f"https://www.reddit.com/api/info.json?id={','.join(batch)}&raw_json=1"
+        status, text = _page_get(page, url)
+        _check_status(status, url)
+        listing = _parse_listing(text)
+        if listing is None:
+            _fail("transient", f"reddit: {url} returned a malformed listing")
+        for child in listing[0]:
+            found[child["data"]["name"]] = child
+        if delay:
+            time.sleep(delay)
+    children = [found[i] for i in wanted if i in found]
+    missing = [i for i in ids if i not in found]
+    return children, missing
+
+
+def _subscriptions(page: Any, max_pages: int, delay: float) -> list[str]:
+    """The subscribed subreddits' names, as Reddit lists them."""
+    names: list[str] = []
+    after: str | None = None
+    for _page_num in range(max_pages):
+        url = "https://www.reddit.com/subreddits/mine/subscriber.json?limit=100&raw_json=1"
+        if after:
+            url += f"&after={after}"
+        status, text = _page_get(page, url)
+        _check_status(status, url)
+        listing = _parse_listing(text)
+        if listing is None:
+            _fail("transient", f"reddit: {url} returned a malformed listing")
+        children, after = listing
+        for child in children:
+            name = child["data"].get("display_name")
+            if isinstance(name, str) and _SUBREDDIT.fullmatch(name) and name not in names:
+                names.append(name)
+        if after is None or not children or len(names) >= _MAX_SUBREDDITS:
+            break
+        if delay:
+            time.sleep(delay)
+    return names[:_MAX_SUBREDDITS]
+
+
+def _followed_top(
+    page: Any,
+    subreddits: list[str],
+    per_subreddit: int,
+    skip: frozenset[str],
+    delay: float,
+) -> list[dict[str, Any]]:
+    """Each subreddit's top `per_subreddit` posts of the week, posts in
+    `skip` left out. A subreddit Reddit will not serve (403, 404: private,
+    banned) is passed over; the pipeline validates the rest."""
+    kept: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sub in subreddits:
+        url = f"https://www.reddit.com/r/{sub}/top.json?t=week&limit={per_subreddit}&raw_json=1"
+        status, text = _page_get(page, url)
+        if status in (403, 404):
+            print(f"reddit: r/{sub} answered HTTP {status}; passed over", file=sys.stderr)
+            continue
+        _check_status(status, url)
+        listing = _parse_listing(text)
+        if listing is None:
+            _fail("transient", f"reddit: {url} returned a malformed listing")
+        for child in listing[0][:per_subreddit]:
+            name = child["data"]["name"]
+            if child.get("kind") == "t3" and name not in skip and name not in seen:
+                seen.add(name)
+                kept.append(child)
+        if delay:
+            time.sleep(delay)
+    return kept
+
+
+def _read_request(path: str) -> dict[str, Any]:
+    """The pipeline's request (see the module docs); none is the backup's
+    whole-feed walk."""
+    if not path:
+        return {"mode": "saved"}
+    try:
+        request = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _fail("config", f"acquire.py: unreadable request file ({exc})")
+    if not isinstance(request, dict) or request.get("mode") not in ("saved", "ids", "followed"):
+        _fail("config", "acquire.py: the request needs a mode of saved, ids or followed")
+    return request
+
+
+def _strings(request: dict[str, Any], key: str) -> list[str]:
+    value = request.get(key) or []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        _fail("config", f"acquire.py: request {key} must be a list of strings")
+    return value
+
+
+def _count(request: dict[str, Any], key: str) -> int:
+    value = request.get(key, 0)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        _fail("config", f"acquire.py: request {key} must be a non-negative integer")
+    return value
+
+
+def _run(page: Any, name: str, request: dict[str, Any], max_pages: int, delay: float) -> dict[str, Any]:
+    """Carries out one request in a logged-in page; returns the result's
+    fields besides ok and account."""
+    result: dict[str, Any] = {"complete": False, "stopped": False, "missing": [], "subreddits": []}
+    mode = request["mode"]
+    if mode == "ids":
+        children, result["missing"] = _fetch_by_ids(page, _strings(request, "ids"), delay)
+        _attach_threads(page, children, len(children), delay)
+    elif mode == "followed":
+        result["subreddits"] = _subscriptions(page, max_pages, delay)
+        children = _followed_top(
+            page,
+            result["subreddits"],
+            _count(request, "per_subreddit"),
+            frozenset(_strings(request, "skip")),
+            delay,
+        )
+        _attach_threads(page, children, len(children), delay)
+    else:
+        children, result["complete"], result["stopped"] = _walk_saved_json(
+            page,
+            name,
+            max_pages,
+            delay,
+            frozenset(_strings(request, "stop_at")),
+            frozenset(_strings(request, "skip")),
+        )
+        threads = _count(request, "threads")
+        _attach_threads(page, children, min(threads, len(children)), delay)
+    result["children"] = children
+    return result
+
+
 def main() -> None:
-    if len(sys.argv) not in (5, 6, 7):
+    if len(sys.argv) not in (5, 6):
         _fail(
             "config",
-            "usage: acquire.py <session_dir> <headless> <max_pages> <delay> "
-            "[<stop_at> [<threads>]]",
+            "usage: acquire.py <session_dir> <headless> <max_pages> <delay> [<request_file>]",
         )
 
     # Chromium given a Windows `\\?\` verbatim path silently fails to
@@ -332,10 +494,9 @@ def main() -> None:
     try:
         max_pages = int(sys.argv[3])
         delay = float(sys.argv[4])
-        threads = int(sys.argv[6]) if len(sys.argv) > 6 else 0
     except ValueError as exc:
         _fail("config", f"acquire.py: bad numeric argument ({exc})")
-    stop_at = frozenset(n for n in (sys.argv[5] if len(sys.argv) > 5 else "").split(",") if n)
+    request = _read_request(sys.argv[5] if len(sys.argv) > 5 else "")
 
     try:
         from playwright.sync_api import sync_playwright
@@ -360,10 +521,7 @@ def main() -> None:
                 page.goto(_ANCHOR_URL, wait_until="load")
                 _require_login_cookie(context)
                 name = _verify_login(page)
-                children, complete, stopped = _walk_saved_json(
-                    page, name, max_pages, delay, stop_at
-                )
-                _attach_threads(page, children, min(threads, len(children)), delay)
+                result = _run(page, name, request, max_pages, delay)
             finally:
                 context.close()
     except SystemExit:
@@ -371,17 +529,7 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - last-resort: never crash without JSON
         _fail("transient", f"reddit: acquisition failed: {exc}")
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "account": name,
-                "children": children,
-                "complete": complete,
-                "stopped": stopped,
-            }
-        )
-    )
+    print(json.dumps({"ok": True, "account": name, **result}))
     sys.exit(0)
 
 

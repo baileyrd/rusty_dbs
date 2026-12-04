@@ -3,6 +3,8 @@
 //! ```text
 //! dbs-pipeline --out DIR (--ids 1,2,3 | --newest N) [--source raindrop|reddit|youtube]
 //!              [--dry-run] [--ledger PATH] [--concurrency 4]
+//! dbs-pipeline --out DIR --source reddit (--export DIR | --followed
+//!              | --expire-followed [--cited FILE]) [--dry-run]
 //!              [--token-env RAINDROP_TOKEN] [--session-env REDDIT_SESSION_DIR] [--headed]
 //!              [--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]
 //! ```
@@ -19,6 +21,20 @@
 //! newest one in the ledger, oldest first, through the logged-in browser
 //! session the Reddit backup connector captured (`REDDIT_SESSION_DIR`).
 //! Run it daily: Reddit lists only the newest ~1,000 saves.
+//!
+//! `--source reddit --export DIR` (#1665) imports the saves listed in an
+//! unzipped Reddit data export (`saved_posts.csv`, `saved_comments.csv`)
+//! that the ledger has not settled, fetched again by id 100 at a time and
+//! written after each hundred, so a stopped import resumes. With
+//! `--dry-run` it reads the export, counts what is left to import, and
+//! walks the whole saved feed once to measure Reddit's listing cap.
+//!
+//! `--source reddit --followed` (#1666) ingests each subscribed
+//! subreddit's top 5 posts of the week as `reddit/<fullname>-top.md`; run
+//! it weekly. `--expire-followed` deletes those notes 90 days after they
+//! were written unless the post was saved later or its key is in
+//! `--cited FILE` (one key a line), recording each in the ledger; with
+//! `--dry-run` it only lists them.
 //!
 //! `--source youtube` (#1667) needs the account's cookies; `--newest N`
 //! reads the N newest of Liked and of Watch Later, `--ids` takes video
@@ -37,14 +53,17 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use dbs_clip::youtube::VideoId;
-use dbs_connector_reddit::{acquire_saved, Walk};
+use dbs_connector_reddit::{acquire, Request, Walk};
 use dbs_connector_youtube::{YouTubeConfig, YouTubeConnector};
 use dbs_core::CancelToken;
 use dbs_pipeline::fetch::{page_http_client, CopyStore, NoCopies};
 use dbs_pipeline::ledger::Ledger;
 use dbs_pipeline::plan::plan;
-use dbs_pipeline::reddit::{self, RedditSaved};
-use dbs_pipeline::runner::{run, Batch};
+use dbs_pipeline::reddit::{self, RedditSaved, IDS_PER_CALL};
+use dbs_pipeline::reddit_export::{self, CapReport};
+use dbs_pipeline::reddit_followed;
+use dbs_pipeline::retention;
+use dbs_pipeline::runner::{run, Batch, Summary};
 use dbs_pipeline::source::{api_http_client, ItemKey, Listing, RaindropApi, Source, SourceKind};
 use dbs_pipeline::youtube::{Allowlist, Cookies, Subscriptions, YouTubeSource, YtDlp};
 use url::Url;
@@ -64,10 +83,18 @@ const REDDIT_DELAY_SECS: f64 = 2.0;
 /// Where every source's ledger lives by default (see the module docs).
 const LEDGER_FOLDER: SourceKind = SourceKind::Raindrop;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Selection {
     Ids(Vec<String>),
     Newest(usize),
+    /// Reddit only: the saves of an unzipped data export (#1665).
+    Export(PathBuf),
+    /// Reddit only: this week's top posts of the followed subreddits (#1666).
+    Followed,
+    /// Reddit only: expire old followed threads, keeping the cited ones.
+    ExpireFollowed {
+        cited: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug)]
@@ -95,7 +122,9 @@ struct YouTubeArgs {
 const USAGE: &str = "usage: dbs-pipeline --out RAW_ROOT (--ids 1,2,3 | --newest N) \
 [--source raindrop|reddit|youtube] [--dry-run] [--ledger PATH] [--concurrency N] \
 [--token-env NAME] [--session-env NAME] [--headed] \
-[--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]";
+[--cookies FILE | --cookies-from-browser NAME] [--allowlist FILE] [--yt-dlp BIN]\n\
+       dbs-pipeline --out RAW_ROOT --source reddit (--export DIR | --followed \
+| --expire-followed [--cited FILE]) [--dry-run] [--ledger PATH]";
 
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
@@ -134,13 +163,13 @@ fn execute_raindrop(args: &Args) -> Result<(), String> {
         token,
     );
     let listing = select(&mut api, &args.selection)?;
-    if args.dry_run {
-        return dry_run(args, &listing);
-    }
-    run_batch(args, listing, &Mutex::new(api))
+    finish(args, listing, &Mutex::new(api))
 }
 
 fn execute_reddit(args: &Args) -> Result<(), String> {
+    if let Selection::ExpireFollowed { cited } = &args.selection {
+        return execute_expiry(args, cited.as_deref());
+    }
     let session_dir = env_value(&args.session_env, "the Reddit session folder")?;
     if !std::path::Path::new(&session_dir).is_dir() {
         return Err(format!(
@@ -150,23 +179,142 @@ fn execute_reddit(args: &Args) -> Result<(), String> {
         ));
     }
     let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
-    let stop_at = reddit::stop_at(&ledger);
     let headless = !args.headed;
-    let acquire = |walk: &Walk| {
-        acquire_saved(
+    let mut acquire = |request: &Request| {
+        acquire(
             &session_dir,
             headless,
             REDDIT_MAX_PAGES,
             REDDIT_DELAY_SECS,
-            walk,
+            request,
         )
     };
-    let mut source = RedditSaved::new(acquire, stop_at, today());
-    let listing = select(&mut source, &args.selection)?;
-    if args.dry_run {
-        return dry_run(args, &listing);
+    match &args.selection {
+        Selection::Export(dir) => execute_export(args, dir, &ledger, acquire),
+        Selection::Followed => {
+            let known = reddit_followed::known_posts(&ledger);
+            let listing =
+                reddit_followed::weekly(&mut acquire, known, today()).map_err(|e| e.to_string())?;
+            print_warnings(&listing);
+            finish(args, listing, &NoCopies)
+        }
+        _ => {
+            let mut source = RedditSaved::new(acquire, reddit::stop_at(&ledger), today())
+                .skipping(reddit::known_saves(&ledger));
+            let listing = select(&mut source, &args.selection)?;
+            finish(args, listing, &NoCopies)
+        }
     }
-    run_batch(args, listing, &NoCopies)
+}
+
+/// The backlog of a Reddit data export (#1665): saves the ledger has not
+/// settled, fetched and written [`IDS_PER_CALL`] at a time. A dry run
+/// counts them and measures the listing cap with one full walk.
+fn execute_export<A>(
+    args: &Args,
+    dir: &std::path::Path,
+    ledger: &Ledger,
+    mut acquire: A,
+) -> Result<(), String>
+where
+    A: FnMut(&Request) -> Result<dbs_connector_reddit::AcquireOutput, dbs_core::ConnectorError>,
+{
+    let export = reddit_export::load(dir)?;
+    for bad in &export.bad_rows {
+        eprintln!("bad row {bad}");
+    }
+    let known: std::collections::HashSet<String> =
+        reddit::known_saves(ledger).into_iter().collect();
+    let todo: Vec<String> = export
+        .saves
+        .iter()
+        .filter(|id| !known.contains(*id))
+        .cloned()
+        .collect();
+    println!(
+        "export: {} posts, {} comments, {} bad rows; {} already ingested, {} to import",
+        export.posts,
+        export.comments,
+        export.bad_rows.len(),
+        export.saves.len() - todo.len(),
+        todo.len()
+    );
+    if args.dry_run {
+        let walk = acquire(&Request::Saved(Walk::default())).map_err(|e| e.to_string())?;
+        let names: Vec<String> = walk
+            .children
+            .iter()
+            .filter_map(|c| c.pointer("/data/name").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect();
+        println!("{}", CapReport::new(&export, &names, walk.complete));
+        return Ok(());
+    }
+    let cancel = install_stop_handler();
+    let mut source = RedditSaved::new(acquire, Vec::new(), today());
+    let mut total = Summary::default();
+    let mut rejected = 0;
+    for chunk in todo.chunks(IDS_PER_CALL) {
+        if cancel.cancelled() {
+            break;
+        }
+        let listing = match source.by_ids(chunk) {
+            Ok(listing) => listing,
+            Err(e) => {
+                print_summary(&total, rejected);
+                return Err(e.to_string());
+            }
+        };
+        rejected += listing.rejected.len();
+        add(&mut total, run_batch(args, listing, &NoCopies, &cancel)?);
+    }
+    print_summary(&total, rejected);
+    Ok(())
+}
+
+/// Lists, and without `--dry-run` expires, the followed threads past
+/// their time (#1666).
+fn execute_expiry(args: &Args, cited: Option<&std::path::Path>) -> Result<(), String> {
+    let cited = match cited {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            retention::parse_cited(&text)?
+        }
+        None => std::collections::HashSet::new(),
+    };
+    let now = chrono::Utc::now();
+    if args.dry_run {
+        let (ledger, _) = Ledger::read_only(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
+        print_verdicts(&retention::plan(&ledger, &cited, now));
+        return Ok(());
+    }
+    let (mut ledger, _) = Ledger::open(&args.ledger).map_err(|e| format!("ledger: {e}"))?;
+    let verdicts = retention::plan(&ledger, &cited, now);
+    print_verdicts(&verdicts);
+    let expired =
+        retention::expire(&mut ledger, &args.out, &verdicts).map_err(|e| e.to_string())?;
+    println!(
+        "expired {} (deleted {}, already gone {}), kept {}",
+        expired.deleted + expired.already_gone,
+        expired.deleted,
+        expired.already_gone,
+        verdicts.iter().filter(|v| v.kept.is_some()).count()
+    );
+    Ok(())
+}
+
+fn print_verdicts(verdicts: &[retention::Verdict]) {
+    for verdict in verdicts {
+        println!("{verdict}");
+    }
+    let expiring = verdicts.iter().filter(|v| v.kept.is_none()).count();
+    eprintln!(
+        "{expiring} to expire, {} kept, of {} followed threads past {} days",
+        verdicts.len() - expiring,
+        verdicts.len(),
+        retention::RAW_TTL_DAYS
+    );
 }
 
 /// YouTube lists only the videos the ledger has not settled, so it reads
@@ -177,10 +325,7 @@ fn execute_youtube(args: &Args, youtube: &YouTubeArgs) -> Result<(), String> {
         let mut source = youtube_source(youtube, &ledger, today())?;
         select(&mut source, &args.selection)?
     };
-    if args.dry_run {
-        return dry_run(args, &listing);
-    }
-    run_batch(args, listing, &NoCopies)
+    finish(args, listing, &NoCopies)
 }
 
 fn youtube_source<'a>(
@@ -229,12 +374,46 @@ fn select(source: &mut dyn Source, selection: &Selection) -> Result<Listing, Str
     let listing = match selection {
         Selection::Ids(ids) => source.by_ids(ids),
         Selection::Newest(n) => source.newest(*n),
+        other => return Err(format!("{other:?} is not a listing of this source")),
     }
     .map_err(|e| e.to_string())?;
+    print_warnings(&listing);
+    Ok(listing)
+}
+
+fn print_warnings(listing: &Listing) {
     for warning in &listing.warnings {
         eprintln!("warning: {warning}");
     }
-    Ok(listing)
+}
+
+/// A dry run's plan, or the batch run and its counts.
+fn finish<C>(args: &Args, listing: Listing, copies: &C) -> Result<(), String>
+where
+    C: CopyStore + Sync + ?Sized,
+{
+    if args.dry_run {
+        return dry_run(args, &listing);
+    }
+    let rejected = listing.rejected.len();
+    let summary = run_batch(args, listing, copies, &install_stop_handler())?;
+    print_summary(&summary, rejected);
+    Ok(())
+}
+
+fn add(total: &mut Summary, more: Summary) {
+    total.done += more.done;
+    total.failed += more.failed;
+    total.skipped += more.skipped;
+    total.already_settled += more.already_settled;
+    total.not_started += more.not_started;
+}
+
+fn print_summary(summary: &Summary, rejected: usize) {
+    println!(
+        "done {}, failed {}, skipped {}, settled earlier {}, not started {}, rejected {rejected}",
+        summary.done, summary.failed, summary.skipped, summary.already_settled, summary.not_started
+    );
 }
 
 fn today() -> NaiveDate {
@@ -254,7 +433,12 @@ fn dry_run(args: &Args, listing: &Listing) -> Result<(), String> {
     Ok(())
 }
 
-fn run_batch<C>(args: &Args, listing: Listing, copies: &C) -> Result<(), String>
+fn run_batch<C>(
+    args: &Args,
+    listing: Listing,
+    copies: &C,
+    cancel: &CancelToken,
+) -> Result<Summary, String>
 where
     C: CopyStore + Sync + ?Sized,
 {
@@ -280,22 +464,16 @@ where
         concurrency: args.concurrency,
         wayback_base: Url::parse(WAYBACK_BASE).map_err(|e| e.to_string())?,
     };
-    let cancel = install_stop_handler();
     let pages = || page_http_client(HTTP_TIMEOUT);
-    let summary = run(
+    run(
         listing.items,
         &Mutex::new(ledger),
         copies,
         &pages,
         &batch,
-        &cancel,
+        cancel,
     )
-    .map_err(|e| e.to_string())?;
-    println!(
-        "done {}, failed {}, skipped {}, settled earlier {}, not started {}",
-        summary.done, summary.failed, summary.skipped, summary.already_settled, summary.not_started
-    );
-    Ok(())
+    .map_err(|e| e.to_string())
 }
 
 /// First Ctrl-C: stop taking items, let in-flight ones finish. Second:
@@ -330,6 +508,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut session_env = "REDDIT_SESSION_DIR".to_string();
     let mut headed = false;
     let mut ids = None;
+    let mut cited = None;
     let mut cookies = None;
     let mut allowlist = None;
     let mut yt_dlp = "yt-dlp".to_string();
@@ -347,6 +526,19 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 ids = None;
                 selection = Some(Selection::Newest(parse_positive(&value()?, "--newest")?))
             }
+            "--export" => {
+                ids = None;
+                selection = Some(Selection::Export(PathBuf::from(value()?)));
+            }
+            "--followed" => {
+                ids = None;
+                selection = Some(Selection::Followed);
+            }
+            "--expire-followed" => {
+                ids = None;
+                selection = Some(Selection::ExpireFollowed { cited: None });
+            }
+            "--cited" => cited = Some(PathBuf::from(value()?)),
             "--concurrency" => concurrency = parse_positive(&value()?, "--concurrency")?.min(32),
             "--token-env" => token_env = value()?,
             "--session-env" => session_env = value()?,
@@ -371,6 +563,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if let Some(text) = ids {
         selection = Some(Selection::Ids(parse_ids(&text, source)?));
     }
+    let selection = reddit_selection(
+        selection.ok_or("one of --ids or --newest is required")?,
+        source,
+        cited,
+    )?;
     let youtube = match source {
         SourceKind::YouTube => Some(YouTubeArgs {
             cookies: cookies.ok_or("youtube needs --cookies or --cookies-from-browser")?,
@@ -383,7 +580,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         ledger: ledger.unwrap_or_else(|| out.join(LEDGER_FOLDER.as_str()).join("ledger.jsonl")),
         source,
         out,
-        selection: selection.ok_or("one of --ids or --newest is required")?,
+        selection,
         dry_run,
         concurrency,
         token_env,
@@ -391,6 +588,27 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         headed,
         youtube,
     })
+}
+
+/// `--export`, `--followed` and `--expire-followed` are Reddit's own;
+/// `--cited` goes only with `--expire-followed`.
+fn reddit_selection(
+    selection: Selection,
+    source: SourceKind,
+    cited: Option<PathBuf>,
+) -> Result<Selection, String> {
+    let reddit_only = matches!(
+        selection,
+        Selection::Export(_) | Selection::Followed | Selection::ExpireFollowed { .. }
+    );
+    if reddit_only && source != SourceKind::Reddit {
+        return Err("--export, --followed and --expire-followed need --source reddit".to_string());
+    }
+    match selection {
+        Selection::ExpireFollowed { .. } => Ok(Selection::ExpireFollowed { cited }),
+        _ if cited.is_some() => Err("--cited goes with --expire-followed".to_string()),
+        other => Ok(other),
+    }
 }
 
 fn parse_source(text: &str) -> Result<SourceKind, String> {
@@ -522,5 +740,54 @@ mod tests {
         let nested =
             args(&["--source", "reddit", "--out", "raw/reddit", "--newest", "5"]).unwrap_err();
         assert!(nested.contains("<out>/reddit/"), "{nested}");
+    }
+
+    #[test]
+    fn reddits_own_selections_need_the_reddit_source() {
+        let export = args(&["--out", "o", "--source", "reddit", "--export", "dl/export"]);
+        assert_eq!(
+            export.expect("export").selection,
+            Selection::Export(PathBuf::from("dl/export"))
+        );
+        let followed = args(&[
+            "--out",
+            "o",
+            "--source",
+            "reddit",
+            "--followed",
+            "--dry-run",
+        ]);
+        let followed = followed.expect("followed");
+        assert_eq!(followed.selection, Selection::Followed);
+        assert!(followed.dry_run);
+        let expire = args(&[
+            "--out",
+            "o",
+            "--cited",
+            "c.txt",
+            "--source",
+            "reddit",
+            "--expire-followed",
+        ]);
+        assert_eq!(
+            expire.expect("expire").selection,
+            Selection::ExpireFollowed {
+                cited: Some(PathBuf::from("c.txt"))
+            }
+        );
+        assert!(args(&["--out", "o", "--followed"])
+            .unwrap_err()
+            .contains("--source reddit"));
+        assert!(args(&["--out", "o", "--export", "d"]).is_err());
+        let stray = args(&[
+            "--out",
+            "o",
+            "--source",
+            "reddit",
+            "--followed",
+            "--cited",
+            "c",
+        ]);
+        assert!(stray.unwrap_err().contains("--cited"));
     }
 }

@@ -8,6 +8,64 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: Reddit backlog and followed subreddits (Mill Board #1665, #1666)
+**2026-12-04**
+
+R2 and R3 of `docs/design/knowledge-pipeline-reddit-youtube.md` §4, on
+the Reddit source of #1664. Nano's answers of 2026-12-01 apply: he
+requests the data export once (4 yes), and followed subreddits are top 5
+a week whose raw threads expire after 90 days unless promoted (1(a),
+which approves that deletion in the raw folder only, never remind-me).
+
+**Acquisition requests.** `acquire.py` takes an optional JSON request
+file instead of the two positional walk arguments: `saved` (the walk,
+now also with `skip`), `ids` (fullnames through `/api/info`, 100 a call,
+each with its thread; ids not returned come back as `missing`) and
+`followed` (subscribed subreddits, each one's `top.json?t=week`, threads
+attached). Rust's `Request` enum builds it; the backup still passes no
+file and walks the whole feed. `acquire_saved` is now `acquire`.
+
+**Backlog import** (`--source reddit --export DIR`, #1665). The unzipped
+export's `saved_posts.csv` and `saved_comments.csv` are parsed in
+`reddit_export` (header-located `id` column, RFC 4180 quoting, bare or
+prefixed base-36 ids; any other row is reported with file and line and
+never requested). Saves the ledger has not settled are fetched with
+`RedditSaved::by_ids` and written 100 at a time, so a stopped import
+resumes. `--dry-run` counts what is left and walks the whole saved feed
+once: `CapReport` prints exported vs walked saves and the verdict on
+Reddit's ~1,000 listing cap.
+
+**Imports and the daily walk.** An import settles saves in no particular
+order, so the most recently written keys are no longer the newest saves.
+The daily walk therefore also passes every settled save as `skip`: those
+are left out but the walk goes on, so the oldest saves it takes are always
+unsettled ones and an import can never stall it.
+
+**Followed subreddits** (`--source reddit --followed`, #1666). Run
+weekly. Each subscribed subreddit's top 5 posts of the week become
+`reddit/<fullname>-top.md`, same thread shape as a saved post; link
+targets are not fetched. `select_weekly` re-validates the acquisition's
+answer (posts only, at most 5 a subreddit, each once, none already
+known). The `-top` key keeps followed threads out of the saved walk's
+stop points and apart from the post's own key, so saving it later writes
+the save's own note.
+
+**Retention** (`--source reddit --expire-followed [--cited FILE]`).
+`retention::plan` lists every followed thread written more than 90 days
+ago and keeps it when promoted: saved later (its own key is settled) or
+cited (its key, or the post's, is in `--cited`, one key a line).
+`--dry-run` only lists; otherwise each expiring note is deleted from
+`<out>/reddit/` and recorded as a new ledger status `expired`, which is
+settled (never fetched again) and gives up its URL and body hash, so a
+later save of the same page is ingested afresh.
+
+Known limits: remind-me has no export of keys its distilled memories
+cite yet, so `--cited` is filled by hand until it does; a distilled
+memory keeps its own copy in remind-me's artifact store either way. No
+new dependencies.
+
+---
+
 ## Knowledge pipeline: YouTube source (Mill Board #1667, #1668)
 **2026-12-02**
 

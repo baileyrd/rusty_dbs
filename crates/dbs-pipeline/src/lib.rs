@@ -10,12 +10,17 @@
 //! [`source::RaindropApi`], [`reddit::RedditSaved`] and
 //! [`youtube::YouTubeSource`]), the fetch chain [`fetch::Fetcher`] over a
 //! [`fetch::CopyStore`], the [`ledger::Ledger`], and [`runner::run`]
-//! which composes them.
+//! which composes them. Reddit adds its data-export backlog
+//! ([`reddit_export`]), followed subreddits ([`reddit_followed`]) and the
+//! retention that expires their raw threads ([`retention`]).
 
 pub mod fetch;
 pub mod ledger;
 pub mod plan;
 pub mod reddit;
+pub mod reddit_export;
+pub mod reddit_followed;
+pub mod retention;
 pub mod runner;
 pub mod similar;
 pub mod source;
