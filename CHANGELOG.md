@@ -121,6 +121,13 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Duplicates keep their annotations** (`dbs-pipeline`, #1684): an item
+  that settles as a duplicate of another note (same URL, same content, a
+  near copy, a Raindrop video bookmark Liked wrote first) no longer drops
+  its tags and highlights: they are merged into the surviving note's
+  frontmatter (`dbs_clip::annotate`), highlights under the usual cap. The
+  body and `content_hash` stay as they are. `Item` now carries
+  `highlights`; `Link` no longer does.
 - **Reddit export import** (`dbs-pipeline --source reddit --export`,
   #1665): saved posts are fetched from their own threads instead of
   `/api/info`, which answered Nano's first real import with HTTP 403.

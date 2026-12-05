@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{NaiveDate, Utc};
-use dbs_clip::{clip, x, ClipError, Clipped, FetchPath, SourceMeta};
+use dbs_clip::{annotate, clip, x, ClipError, Clipped, FetchPath, SourceMeta};
 use dbs_core::{CancelToken, ManagedHttpClient};
 use url::Url;
 
@@ -190,8 +190,8 @@ fn process_link<C: CopyStore + ?Sized>(
     {
         let mut ledger = lock(ledger)?;
         if let Some(owner) = ledger.claim_url(&item.key, &link.url) {
-            let entry = entry(item, Status::Skipped).duplicate(owner, "same URL");
-            return record(&mut ledger, entry);
+            let base = entry(item, Status::Skipped);
+            return duplicate(item, base, owner, "same URL", &mut ledger, batch);
         }
     }
     let fetched = fetcher.fetch(&item.key, &link.url, |path, resolved, content| {
@@ -249,7 +249,7 @@ fn settle(
     let mut ledger = lock(ledger)?;
     let landed = resolved.filter(|_| fetched.path == FetchPath::Live);
     if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(&item.key, url)) {
-        return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
+        return duplicate(item, base, owner, "same resolved URL", &mut ledger, batch);
     }
     settle_clipped(item, &clipped, base, &mut ledger, shared, batch)
 }
@@ -272,7 +272,7 @@ fn settle_clipped(
 ) -> io::Result<Outcome> {
     let hash = clipped.content_hash.clone();
     if let Some(owner) = ledger.hash_owner(&item.key, &hash) {
-        return record(ledger, base.duplicate(owner, "same content").hash(hash));
+        return duplicate(item, base.hash(hash), owner, "same content", ledger, batch);
     }
     let sketch = match item.body {
         Body::Link(_) => Sketch::of(&clipped.body),
@@ -284,7 +284,7 @@ fn settle_clipped(
         .and_then(|s| sketches.near_copy(&item.key, s))
     {
         let why = format!("similar content (J={:.2})", copy.similarity);
-        return record(ledger, base.duplicate(copy.key, &why).hash(hash));
+        return duplicate(item, base.hash(hash), copy.key, &why, ledger, batch);
     }
     write_note(&batch.out_dir, &item.key, &clipped.markdown())?;
     sketches.set(&item.key, sketch);
@@ -323,7 +323,40 @@ fn source_meta(
         saved: item.saved,
         title: Some(link.title.clone()).filter(|t| !t.is_empty()),
         tags: item.tags.clone(),
-        highlights: link.highlights.clone(),
+        highlights: item.highlights.clone(),
+    }
+}
+
+/// Records `item` as a duplicate of `owner`, after adding the item's
+/// tags and highlights to the owner's note (#1684): merging first means a
+/// crash in between only repeats a merge, which changes nothing the
+/// second time. An owner with no note on disk (its fetch still in flight
+/// or failed, or the note expired) gets nothing. The caller holds the
+/// ledger lock, so no other worker writes the owner's note meanwhile.
+fn duplicate(
+    item: &Item,
+    base: Entry,
+    owner: ItemKey,
+    why: &str,
+    ledger: &mut Ledger,
+    batch: &Batch,
+) -> io::Result<Outcome> {
+    annotate_note(&batch.out_dir, &owner, item)?;
+    record(ledger, base.duplicate(owner, why))
+}
+
+fn annotate_note(root: &Path, key: &ItemKey, item: &Item) -> io::Result<()> {
+    if item.tags.is_empty() && item.highlights.is_empty() {
+        return Ok(());
+    }
+    let markdown = match fs::read_to_string(note_path(root, key)) {
+        Ok(markdown) => markdown,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match annotate(&markdown, &item.tags, &item.highlights) {
+        Some(annotated) => write_note(root, key, &annotated),
+        None => Ok(()),
     }
 }
 
@@ -390,12 +423,17 @@ impl Entry {
 /// rename, so a crash never leaves a half-written note. The key's id is
 /// a safe file name by construction.
 pub fn write_note(root: &Path, key: &ItemKey, markdown: &str) -> io::Result<()> {
-    let dir = root.join(key.source().as_str());
-    fs::create_dir_all(&dir)?;
-    let id = key.id();
-    let tmp = dir.join(format!("{id}.md.tmp"));
+    let path = note_path(root, key);
+    fs::create_dir_all(root.join(key.source().as_str()))?;
+    let tmp = path.with_extension("md.tmp");
     fs::write(&tmp, markdown)?;
-    fs::rename(&tmp, dir.join(format!("{id}.md")))
+    fs::rename(&tmp, path)
+}
+
+/// `<root>/<source>/<id>.md`.
+fn note_path(root: &Path, key: &ItemKey) -> PathBuf {
+    root.join(key.source().as_str())
+        .join(format!("{}.md", key.id()))
 }
 
 /// Raindrop's stored copy can be flat text: blank lines become

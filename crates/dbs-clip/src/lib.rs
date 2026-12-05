@@ -26,7 +26,8 @@
 //!   permalinks (`#`, `¶`) and `data:` images are dropped.
 //!
 //! [`youtube`] renders a video and its captions (#1667); it shares the
-//! frontmatter helpers and content hash with [`clip`].
+//! frontmatter helpers and content hash with [`clip`]. [`annotate`] adds
+//! a duplicate's tags and highlights to the note it duplicates (#1684).
 //!
 //! # Batch 1 fixes (Mill Board #1660)
 //!
@@ -46,6 +47,7 @@
 //! An x.com post, whose page is a JS shell, renders from X's oEmbed
 //! answer with [`x::render`] (#1670).
 
+mod annotate;
 mod article;
 mod boilerplate;
 mod dom;
@@ -64,6 +66,7 @@ use std::fmt;
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
 
+pub use annotate::annotate;
 pub use key::{ItemKey, KeyError, SourceKind};
 pub use url::Url;
 

@@ -80,10 +80,10 @@ fn item(key: ItemKey, link: &str) -> Item {
         key,
         saved: NaiveDate::from_ymd_opt(2026, 11, 1),
         tags: vec!["ops".to_string()],
+        highlights: vec![],
         body: Body::Link(Link {
             url: Url::parse(link).expect("link"),
             title: "Saved title".to_string(),
-            highlights: vec![],
         }),
     }
 }
@@ -795,7 +795,7 @@ fn by_ids_keeps_order_and_reports_auth_failures() {
     let listing = raindrop(&api_server)
         .by_ids(&ids(&["8", "7", "x"]))
         .expect("listing");
-    assert_eq!(listing.items[0].link().expect("link").highlights, ["hi"]);
+    assert_eq!(listing.items[0].highlights, ["hi"]);
     assert_eq!(listing.rejected[0].key, Some(ItemKey::raindrop(8)));
     assert_eq!(listing.rejected[1].key, None);
     assert_eq!(listing.rejected[1].reason, "invalid Raindrop id \"x\"");
@@ -844,12 +844,14 @@ fn documents_skip_fetch_and_clip_and_dedupe_by_content() {
             key: key("youtube/dQw4w9WgXcQ"),
             saved: None,
             tags: vec![],
+            highlights: vec![],
             body: document("transcript"),
         },
         Item {
             key: key("youtube/again_1234"),
             saved: None,
             tags: vec![],
+            highlights: vec![],
             body: document("transcript"),
         },
     ];
@@ -1054,8 +1056,8 @@ fn an_existing_raindrop_note_suppresses_a_near_copy_but_not_another_source() {
     assert!(dir.0.join("notes/reddit/1912172691.md").exists());
     assert_eq!(
         fs::read_to_string(raindrop_dir.join("1912172691.md")).expect("note"),
-        note,
-        "the raindrop note is untouched"
+        format!("---\ntitle: \"Scheduler news\"\nfetch_path: live\ntags:\n  - \"ops\"\n---\n\n{earlier}"),
+        "the reddit note does not overwrite the raindrop note, which only gains the copy's tags (#1684)"
     );
 }
 

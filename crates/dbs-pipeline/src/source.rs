@@ -32,6 +32,8 @@ pub struct Item {
     pub key: ItemKey,
     pub saved: Option<NaiveDate>,
     pub tags: Vec<String>,
+    /// Highlights made on the saved page, verbatim.
+    pub highlights: Vec<String>,
     pub body: Body,
 }
 
@@ -51,14 +53,12 @@ pub enum Body {
     Incomplete { document: Clipped, reason: String },
 }
 
-/// A page to fetch, with what the saver added to it.
+/// A page to fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub url: Url,
     /// The saved title, used when the page has none.
     pub title: String,
-    /// Highlights made on the saved page, verbatim.
-    pub highlights: Vec<String>,
 }
 
 impl Item {
@@ -286,10 +286,10 @@ pub fn parse_bookmark(raw: &Value) -> Result<Item, Rejected> {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.date_naive()),
         tags: strings(raw.get("tags")),
+        highlights: highlights(raw.get("highlights")),
         body: Body::Link(Link {
             url: link,
             title: str_field(raw, "title"),
-            highlights: highlights(raw.get("highlights")),
         }),
     })
 }
@@ -353,7 +353,7 @@ mod tests {
         let link = b.link().expect("a link item");
         assert_eq!(link.url.as_str(), "https://example.com/a");
         assert_eq!(link.title, "A title");
-        assert_eq!(link.highlights, ["key line"]);
+        assert_eq!(b.highlights, ["key line"]);
     }
 
     #[test]

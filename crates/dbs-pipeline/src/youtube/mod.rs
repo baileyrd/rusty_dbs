@@ -277,6 +277,7 @@ impl<'a> YouTubeSource<'a> {
             key: id.key().clone(),
             saved: None,
             tags: Vec::new(),
+            highlights: Vec::new(),
             body,
         })
     }
@@ -415,7 +416,7 @@ impl<'a, S: Source + ?Sized> VideoLinks<'a, S> {
         let bookmark = Bookmark {
             saved: item.saved,
             tags: &item.tags,
-            highlights: &link.highlights,
+            highlights: &item.highlights,
         };
         let body = match body {
             Body::Document(note) => Body::Document(with_bookmark(note, bookmark)),
@@ -491,6 +492,7 @@ fn metadata_item(candidate: Candidate, clipped: NaiveDate) -> Result<Item, Rejec
         key: video.id.key().clone(),
         saved: feed.published,
         tags: Vec::new(),
+        highlights: Vec::new(),
         body: Body::Incomplete {
             document: render(&video, &Transcript::NotWanted, clipped),
             reason: METADATA_ONLY.to_string(),
