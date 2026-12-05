@@ -28,8 +28,9 @@
 //! listing alone (the post or comment, no thread), so it settles like any
 //! save.
 //!
-//! [`RedditSaved::by_ids`] fetches saves by fullname through `/api/info`
-//! (the data-export backlog, #1665), [`IDS_PER_CALL`] a browser run, and
+//! [`RedditSaved::by_ids`] fetches saves by fullname, each post from its
+//! own thread (the data-export backlog, #1665), [`IDS_PER_CALL`] a browser
+//! run, and
 //! stops at the first run that fails, keeping what came before.
 //!
 //! A saved link post also yields its target page as a [`Body::Link`]
@@ -55,7 +56,7 @@ use crate::source::{
 /// this long that did not reach a known save may have lost older ones.
 pub const LISTING_CAP_GUARD: usize = 990;
 
-/// Saves fetched by id in one browser run: `/api/info`'s batch size.
+/// Saves fetched by id in one browser run.
 pub const IDS_PER_CALL: usize = 100;
 
 /// Every settled save's fullname: what a walk leaves out, and what a

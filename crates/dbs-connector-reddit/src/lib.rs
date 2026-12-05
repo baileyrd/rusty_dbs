@@ -421,9 +421,9 @@ const RATE_LIMIT_BUDGET: Duration = Duration::from_secs(420);
 pub enum Request {
     /// Walk the saved feed, newest first.
     Saved(Walk),
-    /// Fetch these saves by fullname (`/api/info`, 100 a call), each with
-    /// its thread. Ids Reddit does not return come back in
-    /// [`AcquireOutput::missing`].
+    /// Fetch these saves by fullname, each with its thread (a post from
+    /// its own thread, a comment through `/api/info`). Ids Reddit does not
+    /// serve come back in [`AcquireOutput::missing`].
     Ids(Vec<String>),
     /// The week's top `per_subreddit` posts of every subscribed
     /// subreddit, each with its thread; posts named in `skip` are left out.
@@ -2014,24 +2014,60 @@ print(json.dumps(result))
         assert!(result["children"][0].get("thread").is_none());
     }
 
+    /// A post's thread as Reddit serves it: the post, then its comments.
+    fn post_thread(name: &str) -> String {
+        serde_json::json!([
+            {"kind": "Listing", "data": {"after": null, "children": [
+                {"kind": "t3", "data": {"name": name, "title": "a post"}}
+            ]}},
+            {"kind": "Listing", "data": {"after": null, "children": []}}
+        ])
+        .to_string()
+    }
+
     #[test]
-    fn an_ids_request_keeps_the_asked_order_and_names_what_is_missing() {
+    fn an_ids_request_takes_posts_from_their_threads_in_the_asked_order() {
         let Some(py) = python_for_walk_tests() else {
             return;
         };
-        let info = "https://www.reddit.com/api/info.json?id=t3_b,t3_a,t3_gone&raw_json=1";
+        let comment = "https://www.reddit.com/api/info.json?id=t1_c&raw_json=1";
         let answers = serde_json::json!({
-            info: [200, listing_page(&["t3_a", "t3_b"], None)],
-            thread_url("a"): [200, THREAD_JSON],
-            thread_url("b"): [200, THREAD_JSON],
+            thread_url("a"): [200, post_thread("t3_a")],
+            thread_url("b"): [200, post_thread("t3_b")],
+            thread_url("private"): [403, ""],
+            thread_url("odd"): [200, post_thread("t3_other")],
+            comment: [200, serde_json::json!({"kind": "Listing", "data": {"after": null, "children": [
+                {"kind": "t1", "data": {"name": "t1_c", "link_id": "t3_a"}}
+            ]}}).to_string()],
+            "https://www.reddit.com/comments/a/_/c.json?context=8&sort=top&raw_json=1": [200, THREAD_JSON],
         });
-        let request =
-            serde_json::json!({"mode": "ids", "ids": ["t3_b", "t3_a", "t3_gone", "bad id"]});
+        let request = serde_json::json!({"mode": "ids", "ids":
+            ["t3_b", "t3_a", "t3_gone", "t3_private", "t3_odd", "t1_c", "bad id"]});
         let result = run_request(py, &request, &answers);
-        assert_eq!(names_of(&result), ["t3_b", "t3_a"]);
-        assert_eq!(result["missing"], serde_json::json!(["t3_gone", "bad id"]));
-        assert!(result["children"][0]["thread"].is_array());
-        assert!(result["children"][1]["thread"].is_array());
+        assert_eq!(names_of(&result), ["t3_b", "t3_a", "t1_c"]);
+        assert_eq!(
+            result["missing"],
+            serde_json::json!(["t3_gone", "t3_private", "t3_odd", "bad id"])
+        );
+        assert_eq!(result["children"][0]["data"]["title"], "a post");
+        for i in 0..3 {
+            assert!(result["children"][i]["thread"].is_array(), "{result}");
+        }
+    }
+
+    #[test]
+    fn an_ids_request_never_asks_api_info_for_posts() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        // The answer Reddit gave the export's first batch (#1665).
+        let info = "https://www.reddit.com/api/info.json?id=t3_a&raw_json=1";
+        let answers = serde_json::json!({
+            info: [403, ""],
+            thread_url("a"): [200, post_thread("t3_a")],
+        });
+        let request = serde_json::json!({"mode": "ids", "ids": ["t3_a"]});
+        assert_eq!(names_of(&run_request(py, &request, &answers)), ["t3_a"]);
     }
 
     #[test]
@@ -2089,10 +2125,8 @@ print(json.dumps(result))
         let Some(py) = python_for_walk_tests() else {
             return;
         };
-        let info = "https://www.reddit.com/api/info.json?id=t3_a&raw_json=1";
         let answers = serde_json::json!({
-            info: {"seq": [[429, ""], [429, ""], [200, listing_page(&["t3_a"], None)]]},
-            thread_url("a"): {"seq": [[429, ""], [200, THREAD_JSON]]},
+            thread_url("a"): {"seq": [[429, ""], [429, ""], [200, post_thread("t3_a")]]},
         });
         let result = run_request(
             py,
@@ -2108,15 +2142,15 @@ print(json.dumps(result))
         let Some(py) = python_for_walk_tests() else {
             return;
         };
-        let info = "https://www.reddit.com/api/info.json?id=t3_a&raw_json=1";
         let answers = serde_json::json!({
-            // 60 + 120 + 240 s: the whole budget.
-            info: {"seq": [[429, ""], [429, ""], [429, ""], [200, listing_page(&["t3_a"], None)]]},
-            thread_url("a"): {"seq": [[429, ""], [200, THREAD_JSON]]},
+            // 60 + 120 + 240 s spend the whole budget on t3_a ...
+            thread_url("a"): {"seq": [[429, ""], [429, ""], [429, ""], [200, post_thread("t3_a")]]},
+            // ... so t3_b's first 429 is not waited out.
+            thread_url("b"): {"seq": [[429, ""], [200, post_thread("t3_b")]]},
         });
         let result = run_request(
             py,
-            &serde_json::json!({"mode": "ids", "ids": ["t3_a"]}),
+            &serde_json::json!({"mode": "ids", "ids": ["t3_a", "t3_b"]}),
             &answers,
         );
         assert_eq!(result["ok"], false, "{result}");
