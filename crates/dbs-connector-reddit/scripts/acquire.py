@@ -22,8 +22,9 @@ pipeline (Mill Board #1664, #1665, #1666) passes a JSON request file:
            when Reddit has no such thread (404) or answers malformed
            JSON, `thread_error`.
   {"mode": "ids", "ids": [...]}
-           fetch these fullnames through /api/info (100 a call), each
-           with its thread; ids Reddit does not return are `missing`.
+           fetch these fullnames, each with its thread: a post from its
+           own thread, a comment through /api/info; ids Reddit does not
+           serve are `missing`.
   {"mode": "followed", "per_subreddit": N, "skip": [...]}
            list the subscribed subreddits, take each one's top N posts
            of the week (`/r/<sub>/top.json?t=week`), leave out posts
@@ -377,8 +378,6 @@ def _attach_threads(
 
 # A fullname the script puts in a URL: a post or a comment, base-36 id.
 _FULLNAME = re.compile(r"t[13]_[a-z0-9]+")
-# /api/info takes at most 100 ids a call.
-_INFO_BATCH = 100
 # A subreddit name as Reddit allows it.
 _SUBREDDIT = re.compile(r"[A-Za-z0-9_]{2,21}")
 # Subscriptions listed at most, against a runaway listing.
@@ -388,26 +387,79 @@ _MAX_SUBREDDITS = 200
 def _fetch_by_ids(
     page: Any, ids: list[str], delay: float
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """The children /api/info returns for `ids`, in the order asked, and
-    the ids it did not return (deleted, or in a private subreddit)."""
+    """The children for `ids`, in the order asked, each post with its
+    thread, and the ids Reddit did not serve (deleted, or in a private or
+    banned subreddit).
+
+    A post comes from its own thread (`/comments/<id>.json`), whose first
+    listing holds the post: one request each, and the address the saved
+    walk's threads already use. Reddit answered the export's first
+    `/api/info` batch with 403 (#1665), so that is kept only for saved
+    comments, whose thread URL needs the post id /api/info supplies; a 403
+    or 404 there marks them missing instead of failing the run.
+    """
     found: dict[str, dict[str, Any]] = {}
     wanted = [i for i in dict.fromkeys(ids) if _FULLNAME.fullmatch(i)]
-    for start in range(0, len(wanted), _INFO_BATCH):
-        batch = wanted[start : start + _INFO_BATCH]
-        url = f"https://www.reddit.com/api/info.json?id={','.join(batch)}&raw_json=1"
-        status, text = _get(page, url)
-        _check_status(status, url)
-        listing = _parse_listing(text)
-        if listing is None:
-            _fail("transient", f"reddit: {url} returned a malformed listing")
-        for child in listing[0]:
-            found[child["data"]["name"]] = child
-        _progress(f"ids {start + len(batch)}/{len(wanted)} looked up")
+    for n, name in enumerate(wanted):
+        if name.startswith("t3_"):
+            child = _post_by_id(page, name)
+        else:
+            child = _comment_by_id(page, name, delay)
+        if child is not None:
+            found[name] = child
+        _progress(f"ids {n + 1}/{len(wanted)} fetched")
         if delay:
             time.sleep(delay)
     children = [found[i] for i in wanted if i in found]
     missing = [i for i in ids if i not in found]
     return children, missing
+
+
+def _post_by_id(page: Any, name: str) -> dict[str, Any] | None:
+    """Post `name` from its thread, with the thread attached; None when
+    Reddit will not serve it or answers something else."""
+    url = _thread_url({"data": {"name": name}})
+    if url is None:
+        return None
+    status, text = _get(page, url)
+    if status in (403, 404):
+        return None
+    _check_status(status, url)
+    try:
+        thread = json.loads(text)
+    except ValueError:
+        return None
+    if not (isinstance(thread, list) and len(thread) == 2):
+        return None
+    listing = _parse_listing(json.dumps(thread[0]))
+    if listing is None or not listing[0]:
+        return None
+    post = listing[0][0]
+    if post.get("kind") != "t3" or post["data"].get("name") != name:
+        return None
+    post["thread"] = thread
+    return post
+
+
+def _comment_by_id(page: Any, name: str, delay: float) -> dict[str, Any] | None:
+    """Comment `name` through /api/info, with its thread attached; None
+    when Reddit will not serve it. Two requests, so `delay` spaces them
+    as it spaces every other pair (the caller waits after the second)."""
+    url = f"https://www.reddit.com/api/info.json?id={name}&raw_json=1"
+    status, text = _get(page, url)
+    if status in (403, 404):
+        return None
+    _check_status(status, url)
+    listing = _parse_listing(text)
+    if listing is None or not listing[0]:
+        return None
+    comment = listing[0][0]
+    if comment["data"].get("name") != name:
+        return None
+    if delay:
+        time.sleep(delay)
+    _attach_threads(page, [comment], 1, 0)
+    return comment
 
 
 def _subscriptions(page: Any, max_pages: int, delay: float) -> list[str]:
@@ -512,7 +564,6 @@ def _run(page: Any, name: str, request: dict[str, Any], max_pages: int, delay: f
     mode = request["mode"]
     if mode == "ids":
         children, result["missing"] = _fetch_by_ids(page, _strings(request, "ids"), delay)
-        _attach_threads(page, children, len(children), delay)
     elif mode == "followed":
         result["subreddits"] = _subscriptions(page, max_pages, delay)
         children, listing_stop = _followed_top(

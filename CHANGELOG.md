@@ -121,6 +121,9 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- **Reddit export import** (`dbs-pipeline --source reddit --export`,
+  #1665): saved posts are fetched from their own threads instead of
+  `/api/info`, which answered Nano's first real import with HTTP 403.
 - **Reddit run progress** (`dbs-pipeline --source reddit`, #1666): the
   pipeline's Reddit runs show live progress on stderr (saved pages, ids
   looked up, each followed subreddit, each thread, 429 waits) instead of

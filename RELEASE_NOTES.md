@@ -8,6 +8,28 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+## Knowledge pipeline: Reddit export import without /api/info (Mill Board #1665)
+**2026-12-05**
+
+Nano's first export run measured the cap (the saved listing ends after
+896 saves; 3,237 of 4,133 exported saves are only in the export), but
+the import stopped on its first batch: `/api/info.json?id=<100 ids>`
+answered HTTP 403, though the saved walk and thread fetches in the same
+session worked.
+
+`acquire.py` `ids` mode now takes each saved post from its own thread
+(`/comments/<id>.json`, whose first listing is the post), the address
+the walk's and followed runs' thread fetches already use: one request a
+post instead of an info batch plus a thread each. A post Reddit will not
+serve (403, 404) or whose thread does not hold it comes back `missing`
+(rejected, unsettled), as before. Saved comments still go through
+`/api/info`, one at a time, since their thread URL needs the post id; a
+403 there marks the comment missing instead of failing the run.
+
+At 5 s a request, an import takes about 9 minutes per 100 saves.
+
+---
+
 ## Knowledge pipeline: live progress and slower pacing for Reddit runs (Mill Board #1666)
 **2026-12-04**
 
