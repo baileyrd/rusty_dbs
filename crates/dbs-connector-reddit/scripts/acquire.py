@@ -401,8 +401,10 @@ def _fetch_by_ids(
     found: dict[str, dict[str, Any]] = {}
     wanted = [i for i in dict.fromkeys(ids) if _FULLNAME.fullmatch(i)]
     for n, name in enumerate(wanted):
-        by_id = _post_by_id if name.startswith("t3_") else _comment_by_id
-        child = by_id(page, name)
+        if name.startswith("t3_"):
+            child = _post_by_id(page, name)
+        else:
+            child = _comment_by_id(page, name, delay)
         if child is not None:
             found[name] = child
         _progress(f"ids {n + 1}/{len(wanted)} fetched")
@@ -439,9 +441,10 @@ def _post_by_id(page: Any, name: str) -> dict[str, Any] | None:
     return post
 
 
-def _comment_by_id(page: Any, name: str) -> dict[str, Any] | None:
+def _comment_by_id(page: Any, name: str, delay: float) -> dict[str, Any] | None:
     """Comment `name` through /api/info, with its thread attached; None
-    when Reddit will not serve it."""
+    when Reddit will not serve it. Two requests, so `delay` spaces them
+    as it spaces every other pair (the caller waits after the second)."""
     url = f"https://www.reddit.com/api/info.json?id={name}&raw_json=1"
     status, text = _get(page, url)
     if status in (403, 404):
@@ -453,6 +456,8 @@ def _comment_by_id(page: Any, name: str) -> dict[str, Any] | None:
     comment = listing[0][0]
     if comment["data"].get("name") != name:
         return None
+    if delay:
+        time.sleep(delay)
     _attach_threads(page, [comment], 1, 0)
     return comment
 

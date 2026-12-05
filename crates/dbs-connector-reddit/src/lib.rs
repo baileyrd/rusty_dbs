@@ -1941,16 +1941,19 @@ acq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acq)
 request = json.loads(sys.argv[2])
 answers = json.loads(sys.argv[3])
+delay = float(sys.argv[4]) if len(sys.argv) > 4 else 0
 def page_get(page, url):
+    print(f"trace: GET {url}", file=sys.stderr)
     answer = answers.get(url, [404, ""])
     if isinstance(answer, dict):  # {"seq": [...]}: one answer a call, the last repeats
         seq = answer["seq"]
         return tuple(seq.pop(0) if len(seq) > 1 else seq[0])
     return tuple(answer)
 acq._page_get = page_get
-acq.time.sleep = lambda seconds: None  # the waits are counted, not slept
+# The waits are traced, not slept.
+acq.time.sleep = lambda seconds: print(f"trace: sleep {seconds}", file=sys.stderr)
 try:
-    result = acq._run(None, "me", request, 5, 0)
+    result = acq._run(None, "me", request, 5, delay)
 except SystemExit:
     sys.exit(0)
 print(json.dumps(result))
@@ -1962,6 +1965,26 @@ print(json.dumps(result))
 
     /// [`run_request`] and the script's stderr (its progress lines).
     fn run_request_logged(python: &str, request: &Value, answers: &Value) -> (Value, String) {
+        run_request_paced(python, request, answers, 0.0)
+    }
+
+    /// The GETs and sleeps of a run with `delay`, in order, as `GET <url>`
+    /// and `sleep <seconds>`.
+    fn request_trace(python: &str, request: &Value, answers: &Value, delay: f64) -> Vec<String> {
+        let (_, log) = run_request_paced(python, request, answers, delay);
+        log.lines()
+            .filter_map(|l| l.strip_prefix("trace: "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// [`run_request_logged`] with the script's delay set to `delay`.
+    fn run_request_paced(
+        python: &str,
+        request: &Value,
+        answers: &Value,
+        delay: f64,
+    ) -> (Value, String) {
         let dir = temp_dir("run");
         let script = dir.join("acquire.py");
         let driver = dir.join("driver.py");
@@ -1973,6 +1996,7 @@ print(json.dumps(result))
             .arg(&script)
             .arg(request.to_string())
             .arg(answers.to_string())
+            .arg(delay.to_string())
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -2053,6 +2077,33 @@ print(json.dumps(result))
         for i in 0..3 {
             assert!(result["children"][i]["thread"].is_array(), "{result}");
         }
+    }
+
+    #[test]
+    fn an_ids_request_spaces_a_saved_comments_lookup_and_its_thread() {
+        let Some(py) = python_for_walk_tests() else {
+            return;
+        };
+        let info = "https://www.reddit.com/api/info.json?id=t1_c&raw_json=1";
+        let thread = "https://www.reddit.com/comments/a/_/c.json?context=8&sort=top&raw_json=1";
+        let answers = serde_json::json!({
+            info: [200, serde_json::json!({"kind": "Listing", "data": {"after": null, "children": [
+                {"kind": "t1", "data": {"name": "t1_c", "link_id": "t3_a"}}
+            ]}}).to_string()],
+            thread: [200, THREAD_JSON],
+            thread_url("b"): [200, post_thread("t3_b")],
+        });
+        let request = serde_json::json!({"mode": "ids", "ids": ["t1_c", "t3_b"]});
+        let trace = request_trace(py, &request, &answers, 5.0);
+        let expected = [
+            format!("GET {info}"),
+            "sleep 5.0".to_string(),
+            format!("GET {thread}"),
+            "sleep 5.0".to_string(),
+            format!("GET {}", thread_url("b")),
+            "sleep 5.0".to_string(),
+        ];
+        assert_eq!(trace, expected);
     }
 
     #[test]
