@@ -98,6 +98,8 @@ pub struct Ledger {
     hash_owner: HashMap<String, ItemKey>,
     /// When each key whose latest entry is done was recorded done.
     done_at: HashMap<ItemKey, DateTime<Utc>>,
+    /// Keys whose latest entry is a duplicate, to the key they duplicate.
+    duplicate_of: HashMap<ItemKey, ItemKey>,
 }
 
 impl Ledger {
@@ -141,6 +143,7 @@ impl Ledger {
             url_owner: HashMap::new(),
             hash_owner: HashMap::new(),
             done_at: HashMap::new(),
+            duplicate_of: HashMap::new(),
         };
         let mut report = LoadReport::default();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -166,6 +169,10 @@ impl Ledger {
             self.incomplete.remove(&entry.key);
         }
         self.order.push(entry.key.clone());
+        match &entry.duplicate_of {
+            Some(owner) => self.duplicate_of.insert(entry.key.clone(), owner.clone()),
+            None => self.duplicate_of.remove(&entry.key),
+        };
         if matches!(entry.status, Status::Failed | Status::Expired) {
             self.url_owner.retain(|_, owner| *owner != entry.key);
         }
@@ -265,6 +272,23 @@ impl Ledger {
             .get(norm)
             .filter(|owner| *owner != key && self.settled.get(*owner) == Some(&Status::Done))
             .cloned()
+    }
+
+    /// The key whose note holds `key`'s content: `key` itself, or, when
+    /// `key` was recorded a duplicate, the end of that chain (#1684). A
+    /// URL claim stays with the key that claimed it, so a later save of
+    /// that URL is resolved through here to the note that survived.
+    pub fn survivor(&self, key: &ItemKey) -> ItemKey {
+        let mut current = key;
+        // Each step is a distinct entry, so a cycle (never written, but
+        // the ledger is a file) stops after as many steps as there are.
+        for _ in 0..=self.duplicate_of.len() {
+            match self.duplicate_of.get(current) {
+                Some(owner) => current = owner,
+                None => break,
+            }
+        }
+        current.clone()
     }
 
     /// The other done key with this body hash, if any.
@@ -483,6 +507,24 @@ mod tests {
             ledger.done_url_owner(&k(2), &url("https://e.com/login")),
             None
         );
+    }
+
+    #[test]
+    fn a_duplicate_resolves_to_the_end_of_its_chain_and_a_cycle_stops() {
+        let lines = [
+            r#"{"id":1,"status":"done","at":"2026-11-24T08:00:00Z"}"#,
+            r#"{"id":2,"status":"skipped","at":"2026-11-24T08:00:00Z","duplicate_of":1}"#,
+            r#"{"id":3,"status":"skipped","at":"2026-11-24T08:00:00Z","duplicate_of":2}"#,
+            r#"{"id":4,"status":"skipped","at":"2026-11-24T08:00:00Z","duplicate_of":5}"#,
+            r#"{"id":5,"status":"skipped","at":"2026-11-24T08:00:00Z","duplicate_of":4}"#,
+        ]
+        .join("\n");
+        let (ledger, _) = Ledger::replay(&lines);
+        assert_eq!(ledger.survivor(&k(3)), k(1));
+        assert_eq!(ledger.survivor(&k(1)), k(1));
+        assert_eq!(ledger.survivor(&k(9)), k(9));
+        let looped = ledger.survivor(&k(4));
+        assert!(looped == k(4) || looped == k(5));
     }
 
     #[test]

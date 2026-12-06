@@ -46,13 +46,17 @@ pub struct Summary {
     pub skipped: usize,
     /// Settled by an earlier run, so not touched.
     pub already_settled: usize,
-    /// Not started because the run was cancelled.
+    /// Not started because the run was cancelled, or a same-URL duplicate
+    /// whose owner had no note even after the batch (left for a later run).
     pub not_started: usize,
 }
 
 enum Outcome {
     Recorded(Status),
     AlreadySettled,
+    /// A duplicate of a page still being fetched: tried again after the
+    /// batch, when its owner has settled (#1684).
+    Deferred,
 }
 
 /// What a fetch path's content became.
@@ -85,11 +89,17 @@ where
         sketches: &sketches,
     };
     let queue = Mutex::new(VecDeque::from(items));
+    let deferred = Mutex::new(VecDeque::new());
     let summary = Mutex::new(Summary::default());
     let workers = batch.concurrency.max(1);
+    let pool = Pool {
+        queue: &queue,
+        deferred: Some(&deferred),
+        summary: &summary,
+    };
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| worker(&queue, shared, copies, pages, batch, cancel, &summary)))
+            .map(|_| scope.spawn(|| worker(pool, shared, copies, pages, batch, cancel)))
             .collect();
         handles
             .into_iter()
@@ -99,9 +109,28 @@ where
             })
             .collect::<io::Result<Vec<()>>>()
     })?;
-    let mut summary = lock(&summary)?.to_owned();
-    summary.not_started = lock(&queue)?.len();
+    lock(&summary)?.not_started += lock(&queue)?.len();
+    // Every owner has settled now: one worker settles the deferred
+    // duplicates in order, and any still deferred wait for the next run.
+    let last = Pool {
+        queue: &deferred,
+        deferred: None,
+        summary: &summary,
+    };
+    worker(last, shared, copies, pages, batch, cancel)?;
+    lock(&summary)?.not_started += lock(&deferred)?.len();
+    let summary = lock(&summary)?.to_owned();
     Ok(summary)
+}
+
+/// Where a worker takes items from and reports to.
+#[derive(Clone, Copy)]
+struct Pool<'a> {
+    queue: &'a Mutex<VecDeque<Item>>,
+    /// Where deferred items go; `None` in the last pass, which counts them
+    /// as not started.
+    deferred: Option<&'a Mutex<VecDeque<Item>>>,
+    summary: &'a Mutex<Summary>,
 }
 
 /// What every worker settles against. Lock order: ledger, then sketches.
@@ -113,14 +142,16 @@ struct Shared<'a> {
 }
 
 fn worker<C: CopyStore + Sync + ?Sized>(
-    queue: &Mutex<VecDeque<Item>>,
+    pool: Pool<'_>,
     shared: Shared<'_>,
     copies: &C,
     pages: &(dyn Fn() -> Result<ManagedHttpClient, String> + Sync),
     batch: &Batch,
     cancel: &CancelToken,
-    summary: &Mutex<Summary>,
 ) -> io::Result<()> {
+    if lock(pool.queue)?.is_empty() {
+        return Ok(());
+    }
     let client = pages().map_err(io::Error::other)?;
     let mut fetcher = Fetcher::new(
         client,
@@ -132,11 +163,15 @@ fn worker<C: CopyStore + Sync + ?Sized>(
         if cancel.cancelled() {
             return Ok(());
         }
-        let Some(item) = lock(queue)?.pop_front() else {
+        let Some(item) = lock(pool.queue)?.pop_front() else {
             return Ok(());
         };
         let outcome = process(&item, &mut fetcher, shared, batch)?;
-        count(&mut *lock(summary)?, outcome);
+        match (outcome, pool.deferred) {
+            (Outcome::Deferred, Some(later)) => lock(later)?.push_back(item),
+            (Outcome::Deferred, None) => lock(pool.summary)?.not_started += 1,
+            (outcome, _) => count(&mut *lock(pool.summary)?, outcome),
+        }
     }
 }
 
@@ -147,6 +182,7 @@ fn count(summary: &mut Summary, outcome: Outcome) {
         Outcome::Recorded(Status::Failed) => summary.failed += 1,
         // The runner never expires an item; retention does (#1666).
         Outcome::Recorded(Status::Skipped | Status::Expired) => summary.skipped += 1,
+        Outcome::Deferred => summary.not_started += 1,
     }
 }
 
@@ -328,11 +364,16 @@ fn source_meta(
 }
 
 /// Records `item` as a duplicate of `owner`, after adding the item's
-/// tags and highlights to the owner's note (#1684): merging first means a
-/// crash in between only repeats a merge, which changes nothing the
-/// second time. An owner with no note on disk (its fetch still in flight
-/// or failed, or the note expired) gets nothing. The caller holds the
-/// ledger lock, so no other worker writes the owner's note meanwhile.
+/// tags and highlights to the note that holds the owner's content (#1684):
+/// the owner's own, or the one it was in turn a duplicate of. Merging
+/// first means a crash in between only repeats a merge, which changes
+/// nothing the second time. The caller holds the ledger lock, so no other
+/// worker writes that note meanwhile.
+///
+/// An owner with no note and no ledger entry is a same-URL claim still
+/// being fetched: the item is [`Outcome::Deferred`], not recorded, so its
+/// annotations are not lost. An owner settled without a note (a PDF, an
+/// expired note) has nowhere to take them.
 fn duplicate(
     item: &Item,
     base: Entry,
@@ -341,20 +382,23 @@ fn duplicate(
     ledger: &mut Ledger,
     batch: &Batch,
 ) -> io::Result<Outcome> {
-    annotate_note(&batch.out_dir, &owner, item)?;
+    let survivor = ledger.survivor(&owner);
+    let path = note_path(&batch.out_dir, &survivor);
+    let markdown = match fs::read_to_string(&path) {
+        Ok(markdown) => Some(markdown),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    match markdown {
+        Some(markdown) => annotate_note(&batch.out_dir, &survivor, &markdown, item)?,
+        None if !ledger.is_known(&survivor) => return Ok(Outcome::Deferred),
+        None => {}
+    }
     record(ledger, base.duplicate(owner, why))
 }
 
-fn annotate_note(root: &Path, key: &ItemKey, item: &Item) -> io::Result<()> {
-    if item.tags.is_empty() && item.highlights.is_empty() {
-        return Ok(());
-    }
-    let markdown = match fs::read_to_string(note_path(root, key)) {
-        Ok(markdown) => markdown,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    match annotate(&markdown, &item.tags, &item.highlights) {
+fn annotate_note(root: &Path, key: &ItemKey, markdown: &str, item: &Item) -> io::Result<()> {
+    match annotate(markdown, &item.tags, &item.highlights) {
         Some(annotated) => write_note(root, key, &annotated),
         None => Ok(()),
     }
