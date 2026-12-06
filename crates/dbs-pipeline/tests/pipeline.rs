@@ -1289,6 +1289,64 @@ fn a_same_url_duplicate_of_a_page_in_flight_waits_for_its_note() {
     }
 }
 
+/// #1684, review on #314: an owner that failed in an earlier run claims
+/// its URL again when retried. A save of that URL while the retry fetches
+/// waits for it too, rather than being settled with its annotations lost.
+#[test]
+fn a_same_url_duplicate_of_a_retried_failure_waits_for_its_note() {
+    let mut site = Server::new();
+    let url = format!("{}/retry", site.url());
+    let page = site
+        .mock("GET", "/retry")
+        .with_header("content-type", "text/html")
+        .with_chunked_body(|w| {
+            std::thread::sleep(Duration::from_millis(500));
+            w.write_all(ARTICLE.as_bytes())
+        })
+        .expect(1)
+        .create();
+    let dir = Dir::new("retried");
+    let failed = format!(
+        r#"{{"key":"raindrop/1","status":"failed","url":"{url}","at":"2026-11-23T08:00:00Z","reason":"timeout"}}"#
+    );
+    fs::write(dir.ledger_path(), format!("{failed}\n")).expect("ledger");
+    let fast = site.mock("GET", "/other").with_status(404).create();
+    let items = vec![
+        annotated(ItemKey::raindrop(1), &url, "first", "one"),
+        bookmark(9, &format!("{}/other", site.url())),
+        annotated(ItemKey::raindrop(2), &url, "second", "two"),
+    ];
+    let (ledger, _) = Ledger::open(&dir.ledger_path()).expect("ledger");
+    let summary = run(
+        items,
+        &Mutex::new(ledger),
+        &NoCopies,
+        &pages,
+        &batch(&dir, "http://127.0.0.1:9/", 2),
+        &CancelToken::new(),
+    )
+    .expect("run");
+    page.assert();
+    drop(fast);
+    assert_eq!(
+        (summary.done, summary.skipped, summary.not_started),
+        (1, 1, 0),
+        "{summary:?}"
+    );
+    let e = entries(&dir.ledger_path());
+    let done = e.iter().find(|x| x.status == Status::Done).expect("owner");
+    let note = fs::read_to_string(dir.0.join(format!("notes/raindrop/{}.md", done.key.id())))
+        .expect("note");
+    for line in [
+        "  - \"first\"\n",
+        "  - \"second\"\n",
+        "  - \"one\"\n",
+        "  - \"two\"\n",
+    ] {
+        assert!(note.contains(line), "{line:?} in {note}");
+    }
+}
+
 /// #1684, Codex on #314: B's content is A's, so B is A's duplicate but
 /// keeps B's URL claim. A later save of B's URL is merged into A's note.
 #[test]

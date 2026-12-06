@@ -370,8 +370,9 @@ fn source_meta(
 /// nothing the second time. The caller holds the ledger lock, so no other
 /// worker writes that note meanwhile.
 ///
-/// An owner with no note and no ledger entry is a same-URL claim still
-/// being fetched: the item is [`Outcome::Deferred`], not recorded, so its
+/// An owner with no note that has not settled is a same-URL claim still
+/// being fetched, for the first time or as the retry of an earlier
+/// failure: the item is [`Outcome::Deferred`], not recorded, so its
 /// annotations are not lost. An owner settled without a note (a PDF, an
 /// expired note) has nowhere to take them.
 fn duplicate(
@@ -391,7 +392,7 @@ fn duplicate(
     };
     match markdown {
         Some(markdown) => annotate_note(&batch.out_dir, &survivor, &markdown, item)?,
-        None if !ledger.is_known(&survivor) => return Ok(Outcome::Deferred),
+        None if !ledger.is_settled(&survivor) => return Ok(Outcome::Deferred),
         None => {}
     }
     record(ledger, base.duplicate(owner, why))
