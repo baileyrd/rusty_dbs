@@ -157,6 +157,7 @@ fn followed_item(child: &Value, key: ItemKey, clipped: NaiveDate) -> Result<Item
             thread.post.subreddit.clone(),
             "followed".to_string(),
         ],
+        highlights: Vec::new(),
         body: Body::Document(reddit::render(&thread, clipped)),
     })
 }

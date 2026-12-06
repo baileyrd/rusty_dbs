@@ -89,10 +89,10 @@ mod tests {
             key: ItemKey::raindrop(id),
             saved: None,
             tags: vec![],
+            highlights: vec![],
             body: Body::Link(Link {
                 url: Url::parse(link).expect("url"),
                 title: String::new(),
-                highlights: vec![],
             }),
         }
     }
@@ -142,6 +142,7 @@ mod tests {
                 key: "youtube/dQw4w9WgXcQ".parse().expect("key"),
                 saved: None,
                 tags: vec![],
+                highlights: vec![],
                 body: Body::Document(doc),
             }],
             rejected: vec![],

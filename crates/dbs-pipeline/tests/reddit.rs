@@ -598,14 +598,96 @@ fn a_thread_from_an_earlier_run_does_not_make_a_page_a_near_copy() {
         key: "reddit/t3_other-link".parse().expect("key"),
         saved: None,
         tags: vec![],
+        highlights: vec![],
         body: Body::Link(dbs_pipeline::source::Link {
             url: Url::parse(&format!("{}/scheduler", server.url())).expect("url"),
             title: "Scheduler".to_string(),
-            highlights: vec![],
         }),
     };
     let second = run_once(vec![target]);
     assert_eq!((second.done, second.skipped), (1, 0), "{second:?}");
     assert!(root.join("reddit/t3_other-link.md").exists());
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// #1684: a Raindrop bookmark of a page a Reddit link post already
+/// clipped is a `same URL` duplicate; its tags and highlights go onto the
+/// Reddit note, whose body stays as it was. Merging again changes nothing.
+#[test]
+fn a_bookmark_of_a_link_target_annotates_the_reddit_note() {
+    let mut server = Server::new();
+    let _page = server
+        .mock("GET", "/rust-ownership")
+        .with_header("content-type", "text/html")
+        .with_body(ARTICLE)
+        .create();
+    let mut link_post = fixture("link_post");
+    let target = format!("{}/rust-ownership", server.url());
+    link_post["thread"][0]["data"]["children"][0]["data"]["url"] = target.clone().into();
+    let walks = RefCell::new(Vec::new());
+    let mut source = RedditSaved::new(stub(vec![link_post], &walks), vec![], clipped());
+    let thread_items = source.newest(10).expect("listing").items;
+
+    let root = std::env::temp_dir().join(format!(
+        "dbs-pipeline-reddit-annotate-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let ledger_path = root.join("raindrop/ledger.jsonl");
+    let batch = Batch {
+        out_dir: root.clone(),
+        clipped: clipped(),
+        concurrency: 1,
+        wayback_base: Url::parse(&server.url()).expect("url"),
+        x_oembed_base: Url::parse(&server.url()).expect("url"),
+    };
+    let run_once = |items: Vec<Item>| {
+        let (ledger, _) = Ledger::open(&ledger_path).expect("ledger");
+        run(
+            items,
+            &Mutex::new(ledger),
+            &NoCopies,
+            &pages,
+            &batch,
+            &CancelToken::new(),
+        )
+        .expect("run")
+    };
+    assert_eq!(run_once(thread_items).done, 2);
+    let note_path = root.join("reddit/t3_5link-link.md");
+    let before = fs::read_to_string(&note_path).expect("note");
+
+    let bookmark = |id: u64| Item {
+        key: dbs_pipeline::source::ItemKey::raindrop(id),
+        saved: NaiveDate::from_ymd_opt(2026, 12, 1),
+        tags: vec!["ownership-notes".to_string()],
+        highlights: vec!["every value has exactly one owner".to_string()],
+        body: Body::Link(dbs_pipeline::source::Link {
+            url: Url::parse(&target).expect("url"),
+            title: "Saved".to_string(),
+        }),
+    };
+    let second = run_once(vec![bookmark(7)]);
+    assert_eq!((second.done, second.skipped), (0, 1), "{second:?}");
+    assert!(!root.join("raindrop/7.md").exists());
+    let after = fs::read_to_string(&note_path).expect("note");
+    assert!(after.contains("  - \"ownership-notes\"\n"), "{after}");
+    assert!(
+        after.contains("highlights:\n  - \"every value has exactly one owner\"\n"),
+        "{after}"
+    );
+    let body = |note: &str| note.split_once("\n---\n").expect("fence").1.to_string();
+    assert_eq!(body(&after), body(&before));
+    let hash = |note: &str| {
+        note.lines()
+            .find(|l| l.starts_with("content_hash:"))
+            .map(str::to_string)
+    };
+    assert_eq!(hash(&after), hash(&before));
+
+    // Settled, then another bookmark with the same annotations: no change.
+    let third = run_once(vec![bookmark(7), bookmark(8)]);
+    assert_eq!((third.already_settled, third.skipped), (1, 1), "{third:?}");
+    assert_eq!(fs::read_to_string(&note_path).expect("note"), after);
     fs::remove_dir_all(&root).expect("cleanup");
 }

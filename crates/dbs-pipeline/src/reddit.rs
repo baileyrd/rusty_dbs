@@ -270,10 +270,10 @@ fn items_from(child: &Value, clipped: NaiveDate) -> Result<Vec<Item>, Rejected> 
             key: link_key,
             saved: None,
             tags: tags(&thread.post),
+            highlights: Vec::new(),
             body: Body::Link(Link {
                 url: link.clone(),
                 title: thread.post.title.clone(),
-                highlights: Vec::new(),
             }),
         });
     }
@@ -281,6 +281,7 @@ fn items_from(child: &Value, clipped: NaiveDate) -> Result<Vec<Item>, Rejected> 
         key,
         saved: None,
         tags: tags(&thread.post),
+        highlights: Vec::new(),
         body: Body::Document(reddit::render(&thread, clipped)),
     });
     Ok(items)

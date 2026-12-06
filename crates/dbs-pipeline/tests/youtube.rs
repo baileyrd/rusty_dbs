@@ -420,10 +420,10 @@ fn bookmark(id: u64, link: &str) -> Item {
         key: ItemKey::raindrop(id),
         saved: NaiveDate::from_ymd_opt(2026, 12, 1),
         tags: vec!["talks".to_string()],
+        highlights: vec!["Cron is back".to_string()],
         body: Body::Link(Link {
             url: Url::parse(link).expect("link"),
             title: "Saved".to_string(),
-            highlights: vec!["Cron is back".to_string()],
         }),
     }
 }
@@ -525,6 +525,8 @@ fn raindrop_video_bookmarks_take_the_caption_path_and_dedupe_with_liked() {
         0,
         "a settled bookmark costs no yt-dlp call"
     );
+    let owner = dir.0.join("raw/youtube/both0000001.md");
+    let before = fs::read_to_string(&owner).expect("liked note");
     let second = write(&dir, again.items);
     assert_eq!((second.already_settled, second.skipped), (1, 1));
     let line = entry_for(&dir, "raindrop/5");
@@ -533,6 +535,23 @@ fn raindrop_video_bookmarks_take_the_caption_path_and_dedupe_with_liked() {
         "{line}"
     );
     assert!(!dir.0.join("raw/raindrop/5.md").exists());
+
+    // #1684: the bookmark's tags and highlights land on Liked's note; its
+    // body and content hash stay, and a second such bookmark adds nothing.
+    let after = fs::read_to_string(&owner).expect("liked note");
+    let (head, body) = before.split_once("\n---\n").expect("fence");
+    assert_eq!(
+        after,
+        format!("{head}\ntags:\n  - \"talks\"\nhighlights:\n  - \"Cron is back\"\n---\n{body}")
+    );
+    let ledger = reload(&dir);
+    let more = bookmarked(
+        &dir,
+        &ledger,
+        vec![bookmark(6, "https://youtu.be/both0000001")],
+    );
+    assert_eq!(write(&dir, more.items).skipped, 1);
+    assert_eq!(fs::read_to_string(&owner).expect("liked note"), after);
 }
 
 /// #1677 on Nano's machine: four of batch 2's five videos were saved as

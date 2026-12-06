@@ -112,7 +112,7 @@ fn mark_cut(kept: &mut [String]) {
 
 /// Bookmark tags first, then page keywords; trimmed, first spelling of
 /// each (case-insensitively) kept.
-fn merge_tags(bookmark: &[String], keywords: &[String]) -> Vec<String> {
+pub(crate) fn merge_tags(bookmark: &[String], keywords: &[String]) -> Vec<String> {
     let mut seen = Vec::<String>::new();
     let mut tags = Vec::new();
     for tag in bookmark.iter().chain(keywords).map(|t| t.trim()) {

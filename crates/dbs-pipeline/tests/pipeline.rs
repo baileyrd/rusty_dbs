@@ -80,10 +80,10 @@ fn item(key: ItemKey, link: &str) -> Item {
         key,
         saved: NaiveDate::from_ymd_opt(2026, 11, 1),
         tags: vec!["ops".to_string()],
+        highlights: vec![],
         body: Body::Link(Link {
             url: Url::parse(link).expect("link"),
             title: "Saved title".to_string(),
-            highlights: vec![],
         }),
     }
 }
@@ -795,7 +795,7 @@ fn by_ids_keeps_order_and_reports_auth_failures() {
     let listing = raindrop(&api_server)
         .by_ids(&ids(&["8", "7", "x"]))
         .expect("listing");
-    assert_eq!(listing.items[0].link().expect("link").highlights, ["hi"]);
+    assert_eq!(listing.items[0].highlights, ["hi"]);
     assert_eq!(listing.rejected[0].key, Some(ItemKey::raindrop(8)));
     assert_eq!(listing.rejected[1].key, None);
     assert_eq!(listing.rejected[1].reason, "invalid Raindrop id \"x\"");
@@ -844,12 +844,14 @@ fn documents_skip_fetch_and_clip_and_dedupe_by_content() {
             key: key("youtube/dQw4w9WgXcQ"),
             saved: None,
             tags: vec![],
+            highlights: vec![],
             body: document("transcript"),
         },
         Item {
             key: key("youtube/again_1234"),
             saved: None,
             tags: vec![],
+            highlights: vec![],
             body: document("transcript"),
         },
     ];
@@ -1054,8 +1056,8 @@ fn an_existing_raindrop_note_suppresses_a_near_copy_but_not_another_source() {
     assert!(dir.0.join("notes/reddit/1912172691.md").exists());
     assert_eq!(
         fs::read_to_string(raindrop_dir.join("1912172691.md")).expect("note"),
-        note,
-        "the raindrop note is untouched"
+        format!("---\ntitle: \"Scheduler news\"\nfetch_path: live\ntags:\n  - \"ops\"\n---\n\n{earlier}"),
+        "the reddit note does not overwrite the raindrop note, which only gains the copy's tags (#1684)"
     );
 }
 
@@ -1219,4 +1221,171 @@ fn x_post_saved_with_share_parts_cites_the_post_when_live_fails() {
     assert_eq!(summary.done, 1);
     let note = fs::read_to_string(dir.0.join("notes/raindrop/9.md")).expect("note");
     assert!(note.contains(&format!("source: \"{post}\"")), "{note}");
+}
+
+fn annotated(key: ItemKey, link: &str, tag: &str, highlight: &str) -> Item {
+    Item {
+        tags: vec![tag.to_string()],
+        highlights: vec![highlight.to_string()],
+        ..item(key, link)
+    }
+}
+
+/// #1684, Codex on #314: a second save of a URL whose first save is still
+/// fetching is deferred until that fetch settles, then merged into its
+/// note, instead of being recorded with nowhere to put its annotations.
+#[test]
+fn a_same_url_duplicate_of_a_page_in_flight_waits_for_its_note() {
+    let mut site = Server::new();
+    let page = site
+        .mock("GET", "/slow")
+        .with_header("content-type", "text/html")
+        .with_chunked_body(|w| {
+            std::thread::sleep(Duration::from_millis(500));
+            w.write_all(ARTICLE.as_bytes())
+        })
+        .expect(1)
+        .create();
+    let dir = Dir::new("in-flight");
+    let url = format!("{}/slow", site.url());
+    let items = vec![
+        annotated(ItemKey::raindrop(1), &url, "first", "one"),
+        annotated(ItemKey::raindrop(2), &url, "second", "two"),
+    ];
+    let (ledger, _) = Ledger::open(&dir.ledger_path()).expect("ledger");
+    let summary = run(
+        items,
+        &Mutex::new(ledger),
+        &NoCopies,
+        &pages,
+        &batch(&dir, "http://127.0.0.1:9/", 2),
+        &CancelToken::new(),
+    )
+    .expect("run");
+    page.assert();
+    assert_eq!(
+        (summary.done, summary.skipped, summary.not_started),
+        (1, 1, 0)
+    );
+    // Either save may claim the URL first: the other one is its duplicate.
+    let e = entries(&dir.ledger_path());
+    let owner = e
+        .iter()
+        .find(|x| x.status == Status::Done)
+        .expect("owner")
+        .key
+        .clone();
+    let copy = e.iter().find(|x| x.key != owner).expect("duplicate");
+    assert_eq!(copy.duplicate_of.as_ref(), Some(&owner));
+    let note =
+        fs::read_to_string(dir.0.join(format!("notes/raindrop/{}.md", owner.id()))).expect("note");
+    for line in [
+        "  - \"first\"\n",
+        "  - \"second\"\n",
+        "  - \"one\"\n",
+        "  - \"two\"\n",
+    ] {
+        assert!(note.contains(line), "{line:?} in {note}");
+    }
+}
+
+/// #1684, review on #314: an owner that failed in an earlier run claims
+/// its URL again when retried. A save of that URL while the retry fetches
+/// waits for it too, rather than being settled with its annotations lost.
+#[test]
+fn a_same_url_duplicate_of_a_retried_failure_waits_for_its_note() {
+    let mut site = Server::new();
+    let url = format!("{}/retry", site.url());
+    let page = site
+        .mock("GET", "/retry")
+        .with_header("content-type", "text/html")
+        .with_chunked_body(|w| {
+            std::thread::sleep(Duration::from_millis(500));
+            w.write_all(ARTICLE.as_bytes())
+        })
+        .expect(1)
+        .create();
+    let dir = Dir::new("retried");
+    let failed = format!(
+        r#"{{"key":"raindrop/1","status":"failed","url":"{url}","at":"2026-11-23T08:00:00Z","reason":"timeout"}}"#
+    );
+    fs::write(dir.ledger_path(), format!("{failed}\n")).expect("ledger");
+    let fast = site.mock("GET", "/other").with_status(404).create();
+    let items = vec![
+        annotated(ItemKey::raindrop(1), &url, "first", "one"),
+        bookmark(9, &format!("{}/other", site.url())),
+        annotated(ItemKey::raindrop(2), &url, "second", "two"),
+    ];
+    let (ledger, _) = Ledger::open(&dir.ledger_path()).expect("ledger");
+    let summary = run(
+        items,
+        &Mutex::new(ledger),
+        &NoCopies,
+        &pages,
+        &batch(&dir, "http://127.0.0.1:9/", 2),
+        &CancelToken::new(),
+    )
+    .expect("run");
+    page.assert();
+    drop(fast);
+    assert_eq!(
+        (summary.done, summary.skipped, summary.not_started),
+        (1, 1, 0),
+        "{summary:?}"
+    );
+    let e = entries(&dir.ledger_path());
+    let done = e.iter().find(|x| x.status == Status::Done).expect("owner");
+    let note = fs::read_to_string(dir.0.join(format!("notes/raindrop/{}.md", done.key.id())))
+        .expect("note");
+    for line in [
+        "  - \"first\"\n",
+        "  - \"second\"\n",
+        "  - \"one\"\n",
+        "  - \"two\"\n",
+    ] {
+        assert!(note.contains(line), "{line:?} in {note}");
+    }
+}
+
+/// #1684, Codex on #314: B's content is A's, so B is A's duplicate but
+/// keeps B's URL claim. A later save of B's URL is merged into A's note.
+#[test]
+fn a_save_of_a_duplicates_url_annotates_the_surviving_note() {
+    let mut site = Server::new();
+    for path in ["/a", "/b"] {
+        site.mock("GET", path)
+            .with_header("content-type", "text/html")
+            .with_body(ARTICLE)
+            .create();
+    }
+    let dir = Dir::new("chain");
+    let a = format!("{}/a", site.url());
+    let b = format!("{}/b", site.url());
+    let summary = run_with(
+        &dir,
+        vec![
+            annotated(ItemKey::raindrop(1), &a, "a", "from a"),
+            annotated(ItemKey::raindrop(2), &b, "b", "from b"),
+            annotated(ItemKey::raindrop(3), &b, "c", "from c"),
+        ],
+        &NoCopies,
+        "http://127.0.0.1:9/",
+        &CancelToken::new(),
+    );
+    assert_eq!((summary.done, summary.skipped), (1, 2), "{summary:?}");
+    let note = fs::read_to_string(dir.0.join("notes/raindrop/1.md")).expect("note");
+    assert!(
+        note.contains("tags:\n  - \"a\"\n  - \"b\"\n  - \"c\"\n"),
+        "{note}"
+    );
+    assert!(
+        note.contains("highlights:\n  - \"from a\"\n  - \"from b\"\n  - \"from c\"\n"),
+        "{note}"
+    );
+    let e = entries(&dir.ledger_path());
+    let third = e
+        .iter()
+        .find(|x| x.key == ItemKey::raindrop(3))
+        .expect("third");
+    assert_eq!(third.duplicate_of, Some(ItemKey::raindrop(2)));
 }

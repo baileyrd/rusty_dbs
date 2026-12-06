@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{NaiveDate, Utc};
-use dbs_clip::{clip, x, ClipError, Clipped, FetchPath, SourceMeta};
+use dbs_clip::{annotate, clip, x, ClipError, Clipped, FetchPath, SourceMeta};
 use dbs_core::{CancelToken, ManagedHttpClient};
 use url::Url;
 
@@ -46,13 +46,17 @@ pub struct Summary {
     pub skipped: usize,
     /// Settled by an earlier run, so not touched.
     pub already_settled: usize,
-    /// Not started because the run was cancelled.
+    /// Not started because the run was cancelled, or a same-URL duplicate
+    /// whose owner had no note even after the batch (left for a later run).
     pub not_started: usize,
 }
 
 enum Outcome {
     Recorded(Status),
     AlreadySettled,
+    /// A duplicate of a page still being fetched: tried again after the
+    /// batch, when its owner has settled (#1684).
+    Deferred,
 }
 
 /// What a fetch path's content became.
@@ -85,11 +89,17 @@ where
         sketches: &sketches,
     };
     let queue = Mutex::new(VecDeque::from(items));
+    let deferred = Mutex::new(VecDeque::new());
     let summary = Mutex::new(Summary::default());
     let workers = batch.concurrency.max(1);
+    let pool = Pool {
+        queue: &queue,
+        deferred: Some(&deferred),
+        summary: &summary,
+    };
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| worker(&queue, shared, copies, pages, batch, cancel, &summary)))
+            .map(|_| scope.spawn(|| worker(pool, shared, copies, pages, batch, cancel)))
             .collect();
         handles
             .into_iter()
@@ -99,9 +109,28 @@ where
             })
             .collect::<io::Result<Vec<()>>>()
     })?;
-    let mut summary = lock(&summary)?.to_owned();
-    summary.not_started = lock(&queue)?.len();
+    lock(&summary)?.not_started += lock(&queue)?.len();
+    // Every owner has settled now: one worker settles the deferred
+    // duplicates in order, and any still deferred wait for the next run.
+    let last = Pool {
+        queue: &deferred,
+        deferred: None,
+        summary: &summary,
+    };
+    worker(last, shared, copies, pages, batch, cancel)?;
+    lock(&summary)?.not_started += lock(&deferred)?.len();
+    let summary = lock(&summary)?.to_owned();
     Ok(summary)
+}
+
+/// Where a worker takes items from and reports to.
+#[derive(Clone, Copy)]
+struct Pool<'a> {
+    queue: &'a Mutex<VecDeque<Item>>,
+    /// Where deferred items go; `None` in the last pass, which counts them
+    /// as not started.
+    deferred: Option<&'a Mutex<VecDeque<Item>>>,
+    summary: &'a Mutex<Summary>,
 }
 
 /// What every worker settles against. Lock order: ledger, then sketches.
@@ -113,14 +142,16 @@ struct Shared<'a> {
 }
 
 fn worker<C: CopyStore + Sync + ?Sized>(
-    queue: &Mutex<VecDeque<Item>>,
+    pool: Pool<'_>,
     shared: Shared<'_>,
     copies: &C,
     pages: &(dyn Fn() -> Result<ManagedHttpClient, String> + Sync),
     batch: &Batch,
     cancel: &CancelToken,
-    summary: &Mutex<Summary>,
 ) -> io::Result<()> {
+    if lock(pool.queue)?.is_empty() {
+        return Ok(());
+    }
     let client = pages().map_err(io::Error::other)?;
     let mut fetcher = Fetcher::new(
         client,
@@ -132,11 +163,15 @@ fn worker<C: CopyStore + Sync + ?Sized>(
         if cancel.cancelled() {
             return Ok(());
         }
-        let Some(item) = lock(queue)?.pop_front() else {
+        let Some(item) = lock(pool.queue)?.pop_front() else {
             return Ok(());
         };
         let outcome = process(&item, &mut fetcher, shared, batch)?;
-        count(&mut *lock(summary)?, outcome);
+        match (outcome, pool.deferred) {
+            (Outcome::Deferred, Some(later)) => lock(later)?.push_back(item),
+            (Outcome::Deferred, None) => lock(pool.summary)?.not_started += 1,
+            (outcome, _) => count(&mut *lock(pool.summary)?, outcome),
+        }
     }
 }
 
@@ -147,6 +182,7 @@ fn count(summary: &mut Summary, outcome: Outcome) {
         Outcome::Recorded(Status::Failed) => summary.failed += 1,
         // The runner never expires an item; retention does (#1666).
         Outcome::Recorded(Status::Skipped | Status::Expired) => summary.skipped += 1,
+        Outcome::Deferred => summary.not_started += 1,
     }
 }
 
@@ -190,8 +226,8 @@ fn process_link<C: CopyStore + ?Sized>(
     {
         let mut ledger = lock(ledger)?;
         if let Some(owner) = ledger.claim_url(&item.key, &link.url) {
-            let entry = entry(item, Status::Skipped).duplicate(owner, "same URL");
-            return record(&mut ledger, entry);
+            let base = entry(item, Status::Skipped);
+            return duplicate(item, base, owner, "same URL", &mut ledger, batch);
         }
     }
     let fetched = fetcher.fetch(&item.key, &link.url, |path, resolved, content| {
@@ -249,7 +285,7 @@ fn settle(
     let mut ledger = lock(ledger)?;
     let landed = resolved.filter(|_| fetched.path == FetchPath::Live);
     if let Some(owner) = landed.and_then(|url| ledger.done_url_owner(&item.key, url)) {
-        return record(&mut ledger, base.duplicate(owner, "same resolved URL"));
+        return duplicate(item, base, owner, "same resolved URL", &mut ledger, batch);
     }
     settle_clipped(item, &clipped, base, &mut ledger, shared, batch)
 }
@@ -272,7 +308,7 @@ fn settle_clipped(
 ) -> io::Result<Outcome> {
     let hash = clipped.content_hash.clone();
     if let Some(owner) = ledger.hash_owner(&item.key, &hash) {
-        return record(ledger, base.duplicate(owner, "same content").hash(hash));
+        return duplicate(item, base.hash(hash), owner, "same content", ledger, batch);
     }
     let sketch = match item.body {
         Body::Link(_) => Sketch::of(&clipped.body),
@@ -284,7 +320,7 @@ fn settle_clipped(
         .and_then(|s| sketches.near_copy(&item.key, s))
     {
         let why = format!("similar content (J={:.2})", copy.similarity);
-        return record(ledger, base.duplicate(copy.key, &why).hash(hash));
+        return duplicate(item, base.hash(hash), copy.key, &why, ledger, batch);
     }
     write_note(&batch.out_dir, &item.key, &clipped.markdown())?;
     sketches.set(&item.key, sketch);
@@ -323,7 +359,49 @@ fn source_meta(
         saved: item.saved,
         title: Some(link.title.clone()).filter(|t| !t.is_empty()),
         tags: item.tags.clone(),
-        highlights: link.highlights.clone(),
+        highlights: item.highlights.clone(),
+    }
+}
+
+/// Records `item` as a duplicate of `owner`, after adding the item's
+/// tags and highlights to the note that holds the owner's content (#1684):
+/// the owner's own, or the one it was in turn a duplicate of. Merging
+/// first means a crash in between only repeats a merge, which changes
+/// nothing the second time. The caller holds the ledger lock, so no other
+/// worker writes that note meanwhile.
+///
+/// An owner with no note that has not settled is a same-URL claim still
+/// being fetched, for the first time or as the retry of an earlier
+/// failure: the item is [`Outcome::Deferred`], not recorded, so its
+/// annotations are not lost. An owner settled without a note (a PDF, an
+/// expired note) has nowhere to take them.
+fn duplicate(
+    item: &Item,
+    base: Entry,
+    owner: ItemKey,
+    why: &str,
+    ledger: &mut Ledger,
+    batch: &Batch,
+) -> io::Result<Outcome> {
+    let survivor = ledger.survivor(&owner);
+    let path = note_path(&batch.out_dir, &survivor);
+    let markdown = match fs::read_to_string(&path) {
+        Ok(markdown) => Some(markdown),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    match markdown {
+        Some(markdown) => annotate_note(&batch.out_dir, &survivor, &markdown, item)?,
+        None if !ledger.is_settled(&survivor) => return Ok(Outcome::Deferred),
+        None => {}
+    }
+    record(ledger, base.duplicate(owner, why))
+}
+
+fn annotate_note(root: &Path, key: &ItemKey, markdown: &str, item: &Item) -> io::Result<()> {
+    match annotate(markdown, &item.tags, &item.highlights) {
+        Some(annotated) => write_note(root, key, &annotated),
+        None => Ok(()),
     }
 }
 
@@ -390,12 +468,17 @@ impl Entry {
 /// rename, so a crash never leaves a half-written note. The key's id is
 /// a safe file name by construction.
 pub fn write_note(root: &Path, key: &ItemKey, markdown: &str) -> io::Result<()> {
-    let dir = root.join(key.source().as_str());
-    fs::create_dir_all(&dir)?;
-    let id = key.id();
-    let tmp = dir.join(format!("{id}.md.tmp"));
+    let path = note_path(root, key);
+    fs::create_dir_all(root.join(key.source().as_str()))?;
+    let tmp = path.with_extension("md.tmp");
     fs::write(&tmp, markdown)?;
-    fs::rename(&tmp, dir.join(format!("{id}.md")))
+    fs::rename(&tmp, path)
+}
+
+/// `<root>/<source>/<id>.md`.
+fn note_path(root: &Path, key: &ItemKey) -> PathBuf {
+    root.join(key.source().as_str())
+        .join(format!("{}.md", key.id()))
 }
 
 /// Raindrop's stored copy can be flat text: blank lines become
