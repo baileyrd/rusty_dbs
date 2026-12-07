@@ -8,6 +8,14 @@ PR, switch to one entry per merged PR (reverse chronological), same convention a
 
 ---
 
+
+## Serde JSON security update
+**2026-12-07**
+
+Lock `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and
+RUSTSEC-2026-0650. No other dependency versions or behavior changed.
+
+---
 ## Knowledge pipeline: Reddit export import without /api/info (Mill Board #1665)
 **2026-12-05**
 
