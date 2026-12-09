@@ -30,6 +30,9 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Dependency audit (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
       - name: Format
         run: cargo fmt --all -- --check
 
