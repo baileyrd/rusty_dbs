@@ -4,6 +4,7 @@
 //!
 //! Runs the real compiled binary via `CARGO_BIN_EXE_dbs`, same pattern
 //! as `dbs-core`'s `test_connector_fixture` integration tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::path::PathBuf;
 use std::process::Command;

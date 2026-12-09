@@ -6,6 +6,7 @@
 //! `ProgressRenderer`'s own unit tests in `src/main.rs` for that. These
 //! just confirm the flags are accepted and don't change the exit code
 //! or results table.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

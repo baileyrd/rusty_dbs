@@ -352,7 +352,9 @@ impl ConnectorRegistry {
         let mut types: Vec<String> = grouped.keys().cloned().collect();
         types.sort();
         for ctype in types {
-            let group = grouped.remove(&ctype).expect("just collected this key");
+            let Some(group) = grouped.remove(&ctype) else {
+                continue;
+            };
             match pick_winner(&ctype, &group, override_map) {
                 Ok(winner) => {
                     for other in &group {
@@ -514,7 +516,9 @@ fn spawn_and_read_handshake_line(
         .spawn()
         .map_err(|e| format!("failed to spawn: {e}"))?;
 
-    let stdout = child.stdout.take().expect("stdout was piped");
+    let Some(stdout) = child.stdout.take() else {
+        return Err("subprocess stdout was not piped".to_string());
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);

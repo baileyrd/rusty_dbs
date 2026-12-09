@@ -103,7 +103,8 @@ where
         .spawn(move || {
             let _ = tx.send(f());
         })
-        .expect("failed to spawn watchdog worker thread");
+        // A worker that cannot even start is reported like one that died.
+        .map_err(|_| WatchdogError::WorkerPanicked)?;
 
     let poll_interval = Duration::from_secs(1).min(timeout);
     loop {

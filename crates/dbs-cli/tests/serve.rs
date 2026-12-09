@@ -7,6 +7,7 @@
 //! response, then kills the child. The off-localhost-without-token
 //! refusal and the `--allow-setup --no-setup` usage error still
 //! quick-exit, since neither ever starts a server.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

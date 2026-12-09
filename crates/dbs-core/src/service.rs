@@ -443,7 +443,7 @@ struct LockedProgress<'a> {
 
 impl ProgressSink for LockedProgress<'_> {
     fn emit(&self, event: &ProgressEvent) {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::sync::lock(self.lock);
         self.inner.emit(event);
     }
 }
@@ -970,7 +970,7 @@ impl<'a> BackupService<'a> {
                         {
                             break;
                         }
-                        let next = queue.lock().unwrap().pop_front();
+                        let next = crate::sync::lock(queue).pop_front();
                         let (idx, name) = match next {
                             Some(v) => v,
                             None => break,
@@ -990,15 +990,15 @@ impl<'a> BackupService<'a> {
                         let mut svc =
                             BackupService::new(storage.as_mut(), config, registry, runner);
                         match svc.backup_source(&name, &source_opts) {
-                            Ok(r) => results.lock().unwrap()[idx] = Some(r),
+                            Ok(r) => crate::sync::lock(results)[idx] = Some(r),
                             Err(e) => {
                                 if continue_on_error {
                                     let now = Utc::now();
-                                    results.lock().unwrap()[idx] =
+                                    crate::sync::lock(results)[idx] =
                                         Some(RunResult::failed(&name, now, e.to_string()));
                                 } else {
                                     stop.store(true, Ordering::Relaxed);
-                                    let mut first_error = first_error.lock().unwrap();
+                                    let mut first_error = crate::sync::lock(first_error);
                                     if first_error.is_none() {
                                         *first_error = Some(e);
                                     }
@@ -1011,12 +1011,15 @@ impl<'a> BackupService<'a> {
             }
         });
 
-        if let Some(e) = first_error.into_inner().unwrap() {
+        if let Some(e) = first_error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return Some(Err(e));
         }
         Some(Ok(results
             .into_inner()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .into_iter()
             .flatten()
             .collect()))
@@ -1808,13 +1811,14 @@ impl<'a> BackupService<'a> {
                 buffers.insert(name.clone(), Vec::new());
                 stats.insert(name.clone(), BatchResult::default());
             }
-            buffers.get_mut(&name).unwrap().push(item);
-            if buffers[&name].len() >= 500 {
-                let batch = std::mem::take(buffers.get_mut(&name).unwrap());
+            let buf = buffers.entry(name.clone()).or_default();
+            buf.push(item);
+            if buf.len() >= 500 {
+                let batch = std::mem::take(buf);
                 let res =
                     self.storage
                         .upsert_items(records[&name].id, runs[&name], &batch, false, 0)?;
-                stats.get_mut(&name).unwrap().merge(&res);
+                stats.entry(name.clone()).or_default().merge(&res);
             }
         }
 
@@ -1825,7 +1829,7 @@ impl<'a> BackupService<'a> {
             let res = self
                 .storage
                 .upsert_items(records[name].id, runs[name], batch, false, 0)?;
-            stats.get_mut(name).unwrap().merge(&res);
+            stats.entry(name.clone()).or_default().merge(&res);
         }
 
         for (name, run_id) in &runs {
@@ -2847,7 +2851,7 @@ mod tests {
             _limit: Option<u32>,
             _cancel: Option<&CancelToken>,
         ) -> Result<ConnectorRunOutcome, DbsError> {
-            match &*self.result.lock().unwrap() {
+            match &*crate::sync::lock(&self.result) {
                 Ok(outcome) => Ok(outcome.clone()),
                 Err(msg) => Err(DbsError::Connector(ConnectorError::Transient(msg.clone()))),
             }
@@ -2950,13 +2954,13 @@ mod tests {
 
     impl CollectingSink {
         fn events(&self) -> Vec<ProgressEvent> {
-            self.events.lock().unwrap().clone()
+            crate::sync::lock(&self.events).clone()
         }
     }
 
     impl ProgressSink for CollectingSink {
         fn emit(&self, event: &ProgressEvent) {
-            self.events.lock().unwrap().push(event.clone());
+            crate::sync::lock(&self.events).push(event.clone());
         }
     }
 

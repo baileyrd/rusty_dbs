@@ -6,6 +6,7 @@
 //! Each fixture is `{"child": <saved-listing child>, "thread": <the
 //! thread JSON acquire.py fetches>}`, hand-made in Reddit's shape. The
 //! expected notes are `<name>.md` beside them.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::cell::RefCell;
 use std::fs;

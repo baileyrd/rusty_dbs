@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 //! Real-subprocess integration tests for `dbs_core::run_stream` (issue
 //! #157) — spawns the `test_connector_fixture` binary's `run` scenarios
 //! (see `src/bin/test_connector_fixture.rs`) to exercise the actual

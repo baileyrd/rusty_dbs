@@ -2,6 +2,7 @@
 //! selection over hand-made Reddit JSON, a weekly run end to end, and
 //! expiry after 90 days with its promotion rules, dry-run listing and
 //! ledger record.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::cell::RefCell;
 use std::collections::HashSet;

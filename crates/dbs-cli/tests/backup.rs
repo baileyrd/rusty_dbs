@@ -13,6 +13,7 @@
 //! with a `skipped` terminal status instead of `success` — the
 //! honest way to cover "the command completes successfully
 //! end-to-end" without a real connector to succeed against.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

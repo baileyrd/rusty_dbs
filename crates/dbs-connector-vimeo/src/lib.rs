@@ -440,13 +440,13 @@ fn download_video(
         let last_activity = Arc::clone(&last_activity);
         std::thread::spawn(move || {
             for _line in BufReader::new(out).lines().map_while(Result::ok) {
-                *last_activity.lock().unwrap() = Instant::now();
+                *dbs_core::sync::lock(&last_activity) = Instant::now();
             }
         })
     });
 
     let heartbeat_activity = Arc::clone(&last_activity);
-    let heartbeat = move || *heartbeat_activity.lock().unwrap();
+    let heartbeat = move || *dbs_core::sync::lock(&heartbeat_activity);
     let timeout = Duration::from_secs(stall_timeout_secs);
     let heartbeat_ref: Option<&(dyn Fn() -> Instant + Sync)> = if stall_timeout_secs > 0 {
         Some(&heartbeat)

@@ -3,6 +3,8 @@ name = "dbs-connector-raindrop"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 description = "Raindrop.io bookmark connector for rusty_dbs, mirroring dbs.connectors.raindrop in baileyrd/Daily-Backup-System"
 
@@ -15,3 +17,6 @@ serde_json = "1"
 
 [dev-dependencies]
 mockito = "1"
+
+[lints]
+workspace = true

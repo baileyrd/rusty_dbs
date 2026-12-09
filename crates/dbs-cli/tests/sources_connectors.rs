@@ -9,6 +9,7 @@
 //! cover what the CLI *can* honestly produce today: empty state,
 //! populated config, and a connector `check`/`describe`/`add` failure
 //! surfaced to CLI output — exactly the acceptance checklist's scope.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

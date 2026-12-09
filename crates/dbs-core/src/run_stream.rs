@@ -270,7 +270,15 @@ pub fn run_connector_subprocess_with_progress(
         });
     }
 
-    let stdout = child.stdout.take().expect("stdout was piped");
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(ConnectorRunOutcome {
+            status: RunStatus::Failed,
+            error: Some("connector stdout was not piped".to_string()),
+            ..ConnectorRunOutcome::default()
+        });
+    };
     let mut reader = BufReader::new(stdout);
 
     // `reader.lines()`/`read_line()` below block the calling thread
@@ -293,7 +301,7 @@ pub fn run_connector_subprocess_with_progress(
         let handle = std::thread::spawn(move || {
             while !stop_for_thread.load(std::sync::atomic::Ordering::Relaxed) {
                 if cancel.cancelled() {
-                    let _ = child.lock().unwrap().kill();
+                    let _ = crate::sync::lock(&child).kill();
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -320,7 +328,7 @@ pub fn run_connector_subprocess_with_progress(
             Ok(_) => "connector subprocess exited before writing its handshake line".to_string(),
             Err(e) => format!("failed to read connector handshake line: {e}"),
         };
-        let mut child = child.lock().unwrap();
+        let mut child = crate::sync::lock(&child);
         let _ = child.kill();
         let _ = child.wait();
         return Ok(ConnectorRunOutcome {
@@ -443,7 +451,7 @@ pub fn run_connector_subprocess_with_progress(
     // reading, whatever the reason. Harmless (and ignored) if it has
     // already exited on its own (including via the killer thread above).
     {
-        let mut child = child.lock().unwrap();
+        let mut child = crate::sync::lock(&child);
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -576,7 +584,10 @@ fn report_progress(
 }
 
 fn write_context(child: &mut Child, wire_ctx: &WireRunContext) -> std::io::Result<()> {
-    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("connector stdin was not piped"))?;
     let line = serde_json::to_string(wire_ctx)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     writeln!(stdin, "{line}")?;
