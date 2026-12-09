@@ -101,6 +101,24 @@ fn value_len(value: &str, quoted: Option<char>) -> usize {
     value.len()
 }
 
+/// Parses what sits between a key and its value: an optional closing quote
+/// of the key, optional blanks, `:` or `=`, optional blanks, and an optional
+/// opening quote of the value. Returns its byte length and that quote.
+fn parse_separator(after: &str) -> Option<(usize, Option<char>)> {
+    let blanks = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let mut i = usize::from(after.starts_with(['"', '\'']));
+    i += blanks(&after[i..]);
+    if !after[i..].starts_with([':', '=']) {
+        return None;
+    }
+    i += 1;
+    i += blanks(&after[i..]);
+    match after[i..].chars().next() {
+        Some(q @ ('"' | '\'')) => Some((i + 1, Some(q))),
+        _ => Some((i, None)),
+    }
+}
+
 /// Masks the value of each `key=value`, `key: value`, `key="value"` or
 /// `"key": "value"` pair whose key contains a [`SENSITIVE_KEYS`] entry.
 fn redact_pairs(line: &str) -> String {
@@ -113,20 +131,10 @@ fn redact_pairs(line: &str) -> String {
         out.push_str(key);
         let lower = key.to_ascii_lowercase();
         let sensitive = SENSITIVE_KEYS.iter().any(|k| lower.contains(k));
-        // (separator incl. any opening quote, quote char the value ends at)
-        let sep = [
-            ("\": \"", Some('"')),
-            ("\":\"", Some('"')),
-            ("=\"", Some('"')),
-            ("='", Some('\'')),
-            (": \"", Some('"')),
-            ("=", None),
-            (": ", None),
-        ]
-        .into_iter()
-        .find_map(|(sep, q)| after.strip_prefix(sep).map(|v| (sep, q, v)));
+        let sep = parse_separator(after);
         match (sensitive, sep) {
-            (true, Some((sep, quote, value))) if !value.is_empty() => {
+            (true, Some((sep_len, quote))) if sep_len < after.len() => {
+                let (sep, value) = after.split_at(sep_len);
                 out.push_str(sep);
                 out.push_str(MASK);
                 rest = &value[value_len(value, quote)..];
@@ -211,6 +219,32 @@ mod tests {
             format!(r#"{{"api_key":"{MASK}","x":"y"}}"#)
         );
         assert_eq!(redact("secret='a b' z"), format!("secret='{MASK}' z"));
+    }
+
+    #[test]
+    fn json_whitespace_layouts_are_all_masked() {
+        for layout in [
+            r#"{"password":"dummy"}"#,
+            r#"{"password" : "dummy"}"#,
+            r#"{"password" :"dummy"}"#,
+            "{\"password\":\t\"dummy\"}",
+            r#"{ "password":   "dummy" }"#,
+            r#"{"password": 'dummy'}"#.replace('\'', "\"").as_str(),
+        ] {
+            let out = redact(layout);
+            assert!(!out.contains("dummy"), "{layout:?} -> {out:?}");
+            assert!(out.contains(MASK), "{layout:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact(r#"{"password" : "du\"mmy", "ok" : "keep"}"#),
+            format!(r#"{{"password" : "{MASK}", "ok" : "keep"}}"#)
+        );
+    }
+
+    #[test]
+    fn non_json_text_is_unchanged_by_the_looser_separator() {
+        assert_eq!(redact("the token is expired"), "the token is expired");
+        assert_eq!(redact(r#"say "token" now"#), r#"say "token" now"#);
     }
 
     #[test]
