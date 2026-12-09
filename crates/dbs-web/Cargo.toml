@@ -6,11 +6,16 @@ license.workspace = true
 repository.workspace = true
 description = "Web app skeleton for rusty_dbs, mirroring dbs.web.app in baileyrd/Daily-Backup-System"
 
+[features]
+default = []
+research = ["dep:dbs-research"]
+extras = ["research"]
+
 [dependencies]
 axum = { version = "0.7", features = ["multipart"] }
 chrono = "0.4"
 dbs-core = { path = "../dbs-core" }
-dbs-research = { path = "../dbs-research" }
+dbs-research = { path = "../dbs-research", optional = true }
 futures-util = "0.3"
 # Same version and features dbs-core already builds: downloads thumbnails
 # for the /api/thumb cache.

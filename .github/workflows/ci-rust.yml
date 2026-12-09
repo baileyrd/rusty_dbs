@@ -36,7 +36,9 @@ jobs:
       - name: Clippy
         # Warnings fail the build, matching the "no unwrap/expect outside tests,
         # clippy clean" standard.
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Build
         # `cargo test` only builds each package's own test targets, but
@@ -47,4 +49,6 @@ jobs:
         run: cargo build --workspace --all-features
 
       - name: Test
-        run: cargo test --all-features
+        run: |
+          cargo test
+          cargo test --workspace --all-features

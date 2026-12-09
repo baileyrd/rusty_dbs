@@ -1,3 +1,4 @@
+#![cfg(feature = "research")]
 //! Integration tests for `dbs research youtube`/`youtube-backup` (issue
 //! #77, wired to the real `dbs-research` pipeline in #189).
 //!

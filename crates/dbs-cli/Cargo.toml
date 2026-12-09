@@ -10,13 +10,19 @@ description = "Command-line interface for rusty_dbs, mirroring dbs.cli.__main__/
 name = "dbs"
 path = "src/main.rs"
 
+[features]
+default = []
+# Ad-hoc YouTube-to-NotebookLM research (`dbs research`, web /api/research).
+research = ["dep:dbs-research", "dbs-web/research"]
+extras = ["research"]
+
 [dependencies]
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = "3"
 dbs-core = { path = "../dbs-core" }
-dbs-research = { path = "../dbs-research" }
-dbs-web = { path = "../dbs-web" }
+dbs-research = { path = "../dbs-research", optional = true }
+dbs-web = { path = "../dbs-web", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
