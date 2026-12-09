@@ -191,10 +191,20 @@ fn parse_separator(after: &str) -> Option<(usize, Option<char>)> {
     }
 }
 
-/// An unquoted "value" that is itself `key:`/`key=` is the next key of a
-/// chain, not a credential: leave it to be parsed as a key.
+/// An unquoted "value" that is itself a credential `key:`/`key=` is the next
+/// key of a chain, not a credential: leave it to be parsed as a key. Padded
+/// base64 (`ZHVtbXk=`) is not a key, so it is still masked.
 fn is_key_awaiting_value(value: &str, quote: Option<char>) -> bool {
-    quote.is_none() && value[..value_len(value, None)].ends_with([':', '='])
+    let word = &value[..value_len(value, None)];
+    let Some(key) = word.strip_suffix([':', '=']).filter(|_| quote.is_none()) else {
+        return false;
+    };
+    let lower = key.to_ascii_lowercase();
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && SENSITIVE_KEYS.iter().any(|k| lower.contains(k))
 }
 
 /// Masks the value of each `key=value`, `key: value`, `key="value"` or
@@ -390,6 +400,25 @@ mod tests {
         );
         assert_eq!(r.push("\u{e9}token\n"), None);
         assert_eq!(r.finish().as_deref(), Some("\u{e9}token\n"));
+    }
+
+    #[test]
+    fn padded_base64_values_are_still_masked() {
+        for text in [
+            "token=ZHVtbXk=\n",
+            "token: ZHVtbXk==\n",
+            "{\"secret\": \"ZHVtbXk=\"}\n",
+        ] {
+            let out = redact(text);
+            assert!(!out.contains("ZHVtbXk"), "{text:?} -> {out:?}");
+        }
+        let mut r = StreamRedactor::default();
+        let mut out: Vec<String> = ["token=\n", "ZHVtbXk=\n"]
+            .iter()
+            .filter_map(|l| r.push(l))
+            .collect();
+        out.extend(r.finish());
+        assert!(!out.concat().contains("ZHVtbXk"), "{out:?}");
     }
 
     #[test]
