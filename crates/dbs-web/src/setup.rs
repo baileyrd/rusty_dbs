@@ -620,7 +620,8 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
             .by_index(i)
             .map_err(|e| format!("could not read zip entry {i}: {e}"))?
             .name()
-            .to_string();
+            .map_err(|e| format!("invalid zip entry name at {i}: {e}"))?
+            .into_owned();
         let joined = target_dir.join(&entry_name);
         // The entry needn't exist yet to check containment: walk its
         // components against `base` directly instead of canonicalizing
@@ -650,8 +651,12 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
         }
     }
 
+    // Playwright profiles hold no symlinks: drop them rather than trust
+    // their targets.
+    let options = zip::read::ExtractOptions::default()
+        .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
     archive
-        .extract(target_dir)
+        .extract_with_options(target_dir, options)
         .map_err(|e| format!("failed to extract zip: {e}"))
 }
 
@@ -1072,6 +1077,41 @@ mod tests {
         let err = extract_session_zip(&data, &target).unwrap_err();
         assert!(err.contains("escapes target directory"), "{err}");
         assert!(!dir.join("../etc/passwd").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_session_zip_never_creates_symlinks_or_setuid_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("extract-malicious");
+        let target = dir.join("profile");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let o: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            // Symlink escaping the target, then a file written "through" it.
+            w.add_symlink("link", outside.to_str().unwrap(), o).unwrap();
+            w.start_file("link/pwned", o).unwrap();
+            w.write_all(b"x").unwrap();
+            // SUID + executable file.
+            w.start_file("suid", o.unix_permissions(0o4755)).unwrap();
+            w.write_all(b"x").unwrap();
+            w.finish().unwrap();
+        }
+        // Either outcome is safe; what matters is nothing escapes.
+        let _ = extract_session_zip(&buf.into_inner(), &target);
+        assert!(!outside.join("pwned").exists(), "wrote through symlink");
+        let link = target.join("link");
+        let is_link = std::fs::symlink_metadata(&link)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        assert!(!is_link, "symlink was created");
+        if let Ok(m) = std::fs::metadata(target.join("suid")) {
+            assert_eq!(m.permissions().mode() & 0o7000, 0, "special bits kept");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

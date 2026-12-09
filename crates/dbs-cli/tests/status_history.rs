@@ -4,6 +4,7 @@
 //! to seed genuine run rows directly — no connector-candidate discovery
 //! exists yet (#85-100), so a real `dbs backup` run can never reach a
 //! working connector to produce this history itself.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

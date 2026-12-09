@@ -38,5 +38,12 @@ default-members = [
 
 [workspace.package]
 edition = "2021"
+rust-version = "1.88"
 license = "UNLICENSED"
+publish = false
 repository = "https://github.com/baileyrd/rusty_dbs"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

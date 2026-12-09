@@ -28,7 +28,9 @@ use sha2::{Digest, Sha256};
 pub fn canonical_json(value: &Value) -> String {
     // serde_json's compact `to_string` already matches Python's
     // `separators=(",", ":")` and doesn't escape non-ASCII by default.
-    serde_json::to_string(value).expect("serializing a Value never fails")
+    #[allow(clippy::expect_used)] // a Value has string keys only: serialization is infallible
+    let s = serde_json::to_string(value).expect("serializing a Value never fails");
+    s
 }
 
 /// Returns the SHA-256 hex digest of the canonical form of `projection`.

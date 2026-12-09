@@ -1,5 +1,6 @@
 //! End-to-end batches against fake HTTP servers: each fallback branch,
 //! rate limiting, resume after a crash, dedupe and cancellation.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::fs;
 use std::path::{Path, PathBuf};

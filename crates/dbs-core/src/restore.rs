@@ -121,7 +121,11 @@ pub fn iter_export_rows(path: &Path) -> Result<Vec<Value>, DbsError> {
     let file = std::fs::File::open(path).map_err(io_err)?;
     match zip::ZipArchive::new(file) {
         Ok(mut archive) => {
-            let mut names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+            let mut names: Vec<String> = archive
+                .file_names()
+                .map(|n| n.map(|n| n.into_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(zip_err)?;
             names.retain(|n| n.starts_with("items/") && n.ends_with(".ndjson"));
             names.sort();
             if names.is_empty() {
@@ -264,8 +268,11 @@ pub fn verify_archive(path: &Path) -> Result<ArchiveIntegrity, DbsError> {
 
     let file = std::fs::File::open(path).map_err(io_err)?;
     let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
-    let names: std::collections::BTreeSet<String> =
-        archive.file_names().map(|n| n.to_string()).collect();
+    let names: std::collections::BTreeSet<String> = archive
+        .file_names()
+        .map(|n| n.map(|n| n.into_owned()))
+        .collect::<Result<_, _>>()
+        .map_err(zip_err)?;
 
     let mut sorted_checksums: Vec<(&String, &Value)> = checksums.iter().collect();
     sorted_checksums.sort_by(|a, b| a.0.cmp(b.0));

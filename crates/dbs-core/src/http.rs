@@ -223,10 +223,9 @@ impl ManagedHttpClient {
 
             if status.is_client_error() || status.is_server_error() {
                 let headers = response.headers().clone();
-                return Err(HttpError::Status {
-                    error: response.error_for_status().unwrap_err(),
-                    headers,
-                });
+                #[allow(clippy::unwrap_used)] // status was just checked to be 4xx/5xx
+                let error = response.error_for_status().unwrap_err();
+                return Err(HttpError::Status { error, headers });
             }
             if let Some(limit) = self.max_response_bytes {
                 if let Some(declared) = response.content_length() {
@@ -237,9 +236,9 @@ impl ManagedHttpClient {
             }
             return Ok(response);
         }
-        Err(HttpError::Exhausted(last_err.expect(
-            "the loop always sets last_err before falling through",
-        )))
+        Err(HttpError::Exhausted(last_err.unwrap_or_else(|| {
+            ConnectorError::Transient(format!("{method} {url}: no attempt was made"))
+        })))
     }
 
     fn throttle(&mut self) {

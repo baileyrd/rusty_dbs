@@ -3,6 +3,8 @@ name = "dbs-research"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 description = "Ad-hoc YouTube-to-NotebookLM research pipeline for rusty_dbs, mirroring dbs.research in baileyrd/Daily-Backup-System"
 
@@ -10,3 +12,6 @@ description = "Ad-hoc YouTube-to-NotebookLM research pipeline for rusty_dbs, mir
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[lints]
+workspace = true

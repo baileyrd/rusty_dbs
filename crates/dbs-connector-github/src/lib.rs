@@ -485,6 +485,7 @@ fn gist_item(gist: &Value, gid: &str) -> BackupItem {
             }
         }
     }
+    #[allow(clippy::expect_used)] // prefix makes the id non-empty
     let mut item = BackupItem::new(format!("gist:{gid}"), "gist", gist.clone())
         .expect("gist: prefix is always non-empty");
     item.title = Some(title);

@@ -277,6 +277,7 @@ fn tags_from(status: &Value) -> Vec<String> {
 }
 
 fn to_item(kind: &str, status: &Value, id: &str) -> BackupItem {
+    #[allow(clippy::expect_used)] // prefix makes the id non-empty
     let mut item = BackupItem::new(format!("{kind}:{id}"), kind, status.clone())
         .expect("kind-prefixed id is always non-empty");
     let account = status.get("account").cloned().unwrap_or(Value::Null);

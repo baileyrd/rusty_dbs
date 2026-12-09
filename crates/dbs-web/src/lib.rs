@@ -53,6 +53,7 @@ mod scheduler;
 pub mod setup;
 pub mod thumbs;
 
+pub use auth::Origin;
 use auth::SecurityConfig;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -141,6 +142,9 @@ pub struct ServeOptions {
     pub allow_setup: bool,
     /// `dbs serve --schedule`.
     pub schedule: bool,
+    /// `dbs serve --public-origin`: the origin a TLS-terminating proxy
+    /// serves this app at; `None` when reached directly over plain HTTP.
+    pub public_origin: Option<Origin>,
 }
 
 /// Builds the full app router: `GET /` (the SPA shell), `GET /static/<name>`
@@ -150,7 +154,7 @@ pub struct ServeOptions {
 /// every `/api` request is unauthenticated (fine for the loopback-only
 /// default; refused at the `dbs serve` CLI layer otherwise).
 pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
-    let security_config = Arc::new(SecurityConfig::new(token));
+    let security_config = Arc::new(SecurityConfig::new(token, opts.public_origin.clone()));
     let job_manager = Arc::new(jobs::JobManager::new());
     #[cfg(feature = "research")]
     let research_job_manager = Arc::new(jobs::JobManager::new());
@@ -320,6 +324,7 @@ mod tests {
             config: test_config(),
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         }
     }
 
@@ -478,6 +483,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/items").await;
         assert_eq!(status, StatusCode::OK);
@@ -492,6 +498,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/items?q=body+two").await;
         assert_eq!(status, StatusCode::OK);
@@ -508,6 +515,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) =
             get_json(router(None, opts), &format!("/api/items/{image_item_id}")).await;
@@ -534,6 +542,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -572,6 +581,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -595,6 +605,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -698,6 +709,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -776,6 +788,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = get_json(router.clone(), "/api/sources/yt/tags").await;
@@ -802,6 +815,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let ids = |body: &serde_json::Value| {
@@ -860,6 +874,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, _) =
             get_json(router(None, opts), &format!("/api/thumb/{plain_item_id}")).await;
@@ -1113,6 +1128,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/vpn").await;
         assert_eq!(status, StatusCode::OK);
@@ -1177,6 +1193,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/connectors").await;
         assert_eq!(status, StatusCode::OK);
@@ -1219,6 +1236,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/sources").await;
         assert_eq!(status, StatusCode::OK);
@@ -1293,6 +1311,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -1336,6 +1355,7 @@ mod tests {
                 config,
                 allow_setup: true,
                 schedule: false,
+                public_origin: None,
             },
         );
         let (status, _) = post_json(
@@ -1454,6 +1474,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = delete_json(router(None, opts), "/api/sources/a").await;
         assert_eq!(status, StatusCode::OK);
@@ -1471,6 +1492,7 @@ mod tests {
                 config,
                 allow_setup: true,
                 schedule: false,
+                public_origin: None,
             },
         );
         let (status, _) = delete_json(app.clone(), "/api/sources/a").await;
@@ -1493,6 +1515,7 @@ mod tests {
                 config,
                 allow_setup: true,
                 schedule: false,
+                public_origin: None,
             },
         );
         let (status, _) = patch_json(
@@ -1524,6 +1547,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = patch_json(
             router(None, opts),
@@ -1596,6 +1620,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/secrets").await;
         assert_eq!(status, StatusCode::OK);
@@ -1620,6 +1645,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/secrets").await;
         assert_eq!(status, StatusCode::OK);
@@ -1656,6 +1682,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/secrets").await;
         assert_eq!(status, StatusCode::OK);
@@ -1676,6 +1703,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -1716,6 +1744,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
 
@@ -1748,6 +1777,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -1775,6 +1805,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -1867,6 +1898,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -1900,6 +1932,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -1939,6 +1972,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -1973,6 +2007,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -2095,6 +2130,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2131,6 +2167,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -2158,6 +2195,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2216,6 +2254,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2320,6 +2359,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let cookies = b"# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tsid\tabc\n";
@@ -2366,6 +2406,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_multipart_file(
             router(None, opts),
@@ -2384,6 +2425,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_multipart_file(
             router(None, opts),
@@ -2405,6 +2447,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -2547,6 +2590,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/export/profiles").await;
         assert_eq!(status, StatusCode::OK);
@@ -2570,6 +2614,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -2740,6 +2785,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/research/meta").await;
         assert_eq!(status, StatusCode::OK);
@@ -2764,6 +2810,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/research/meta").await;
         assert_eq!(status, StatusCode::OK);
@@ -2791,6 +2838,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2859,6 +2907,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -2895,6 +2944,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, _) = post_json(
             router(None, opts),
@@ -2912,6 +2962,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, _) = post_json(
             router(None, opts),
@@ -2936,6 +2987,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("dedicated Playwright script"));
+    }
+
+    /// The browser flow: bearer-authenticated login installs the cookie,
+    /// which alone (as `EventSource`/`<img>` send it) then reaches a
+    /// stream route that answers 401 without it.
+    #[tokio::test]
+    async fn login_cookie_authenticates_an_event_stream_request() {
+        let router = router(Some("secret".to_string()), {
+            let mut opts = test_opts();
+            opts.public_origin = Some("https://dbs.example.com".parse().unwrap());
+            opts
+        });
+        let get = |cookie: Option<String>| {
+            let mut b = Request::builder()
+                .uri("/api/backup/999/stream")
+                .header(header::HOST, "127.0.0.1:8000");
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        let res = router.clone().oneshot(get(None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let login = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(login).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let set_cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("Secure"), "{set_cookie}");
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+        // Authenticated: reaches the handler, which has no such job.
+        let res = router.oneshot(get(Some(cookie))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

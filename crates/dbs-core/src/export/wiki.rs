@@ -818,7 +818,11 @@ mod tests {
         };
         let (mut archive, result) = write_zip(&source, &query);
         assert_eq!(result.item_count, 1);
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert!(names.contains(&"pages/source-raindrop.md".to_string()));
         assert!(names.contains(&"pages/tag-rust.md".to_string()));
         let source_page = read_entry(&mut archive, "pages/source-raindrop.md");
@@ -845,7 +849,11 @@ mod tests {
         };
         let (mut archive, result) = write_zip(&source, &query);
         assert_eq!(result.item_count, 1);
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert!(names.contains(&"pages/solo-item.md".to_string()));
         assert!(!names.iter().any(|n| n.starts_with("pages/source-")));
         let page = read_entry(&mut archive, "pages/solo-item.md");
@@ -877,7 +885,11 @@ mod tests {
         };
         let (archive, result) = write_zip(&source, &query);
         assert_eq!(result.item_count, 2);
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert!(names.contains(&"pages/tag-rust.md".to_string()));
         assert!(names.contains(&"pages/tag-backup.md".to_string()));
         assert_eq!(result.extra.get("pages"), Some(&Value::from(3)));

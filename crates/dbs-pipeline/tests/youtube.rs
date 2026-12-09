@@ -5,6 +5,7 @@
 //!
 //! Unix only: the fake yt-dlp is a `#!/bin/sh` script, as in
 //! `dbs-connector-youtube`'s own tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 #![cfg(unix)]
 
 use std::fs;

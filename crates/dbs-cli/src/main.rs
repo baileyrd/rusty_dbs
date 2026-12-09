@@ -343,6 +343,13 @@ enum Command {
         /// Read the bearer token from this file (first line, trimmed).
         #[arg(long, conflicts_with = "token")]
         token_file: Option<PathBuf>,
+        /// The origin browsers use when a TLS-terminating reverse proxy
+        /// fronts this server, e.g. https://dbs.example.com. Cookie-
+        /// authenticated writes must come from exactly this origin and
+        /// the session cookie is `Secure` iff it is https. Forwarded
+        /// headers are never trusted. Unset: direct plain-HTTP access.
+        #[arg(long)]
+        public_origin: Option<dbs_web::Origin>,
         /// Allow binding a non-loopback address, where the token travels
         /// in plain HTTP. Prefer binding 127.0.0.1 behind a TLS reverse
         /// proxy.
@@ -573,6 +580,7 @@ fn main() {
             no_setup,
             token,
             token_file,
+            public_origin,
             insecure_http,
             schedule,
             no_schedule: _,
@@ -586,6 +594,7 @@ fn main() {
                 token_file,
                 insecure_http,
             },
+            public_origin,
             schedule,
         ),
         Command::Capture { target, out } => cmd_capture(&cli.config, &target, out),
@@ -842,7 +851,10 @@ fn cmd_backup(
         };
     }
 
-    let name = source.expect("checked above: source is Some when not --all");
+    let Some(name) = source else {
+        eprintln!("error: a source name is required unless --all is given");
+        return 2;
+    };
     let opts = BackupSourceOptions {
         mode: "auto".to_string(),
         force_full,
@@ -1021,11 +1033,7 @@ fn parse_date_arg(value: Option<&str>) -> Result<Option<chrono::DateTime<chrono:
         return Ok(Some(dt));
     }
     match chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        Ok(date) => Ok(Some(
-            date.and_hms_opt(0, 0, 0)
-                .expect("midnight is always a valid time")
-                .and_utc(),
-        )),
+        Ok(date) => Ok(date.and_hms_opt(0, 0, 0).map(|t| t.and_utc())),
         Err(e) => Err(format!("Invalid date {text:?}: {e}")),
     }
 }
@@ -2608,6 +2616,7 @@ fn cmd_serve(
     port: u16,
     allow_setup: bool,
     auth: ServeAuth,
+    public_origin: Option<dbs_web::Origin>,
     schedule: bool,
 ) -> i32 {
     let token = match resolve_token(&auth) {
@@ -2662,6 +2671,7 @@ fn cmd_serve(
         config: cfg,
         allow_setup,
         schedule,
+        public_origin,
     };
     match rt.block_on(dbs_web::serve(&host, port, token, opts)) {
         Ok(()) => 0,
