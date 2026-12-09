@@ -305,16 +305,27 @@ pub fn capture_login(
 
     let script_out = match spec.kind.as_str() {
         "browser_session" => target_path.to_path_buf(),
-        "browser_cookies" | "browser_storage_state" => std::env::temp_dir().join(format!(
-            "dbs-capture-{}-{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )),
+        "browser_cookies" | "browser_storage_state" => {
+            let dir = std::env::temp_dir().join(format!(
+                "dbs-capture-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            create_private_dir(&dir)
+                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            dir.join("state.json")
+        }
         other => return Err(format!("unsupported capture kind: {other:?}")),
     };
+    if spec.kind == "browser_session" {
+        // Private before the browser writes cookies into it, and on failure too.
+        create_private_dir(target_path)
+            .map_err(|e| format!("could not create {}: {e}", target_path.display()))?;
+        restrict_strict(target_path, 0o700)?;
+    }
     let argv = capture_argv(python, spec, &script_out);
 
     emit(format!("Opening {} on the server host.", spec.login_url));
@@ -331,7 +342,9 @@ pub fn capture_login(
         return Ok(());
     }
     let result = save_captured_state(&spec.kind, &script_out, target_path);
-    std::fs::remove_file(&script_out).ok();
+    if let Some(dir) = script_out.parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
     result?;
     emit(format!("Saved to {}.", target_path.display()));
     Ok(())
@@ -370,11 +383,80 @@ fn save_captured_state(kind: &str, script_out: &Path, target_path: &Path) -> Res
         _ => text,
     };
     if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent)
+        create_private_dir(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
     }
-    std::fs::write(target_path, contents)
+    write_private(target_path, &contents)
         .map_err(|e| format!("could not write {}: {e}", target_path.display()))
+}
+
+/// `chmod mode` on unix, failing if it cannot be set (a no-op elsewhere).
+fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("could not secure {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Creates `dir` (and parents) with mode 0700 on unix, so captured
+/// credentials are not listable by other local users.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// Writes `contents` to `path` as mode 0600 on unix: into a fresh
+/// owner-only sibling file that is then renamed over `path`, so an
+/// existing, more permissive file is replaced rather than rewritten
+/// in place. Errors propagate; nothing is left behind on failure.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            // Someone else's file: leave it alone and pick another name.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    // Only this call's own file is cleaned up, and only once it exists.
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    result
 }
 
 /// `pip install playwright` through `python`.
@@ -448,11 +530,17 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
         text
     });
     if let Some(stdout) = child.stdout.take() {
+        let mut redactor = dbs_core::redact::StreamRedactor::default();
         for line in std::io::BufReader::new(stdout)
             .lines()
             .map_while(Result::ok)
         {
-            emit(line);
+            if let Some(text) = redactor.push(&format!("{line}\n")) {
+                emit(text.trim_end_matches('\n').to_string());
+            }
+        }
+        if let Some(text) = redactor.finish() {
+            emit(text.trim_end_matches('\n').to_string());
         }
     }
     let status = child
@@ -462,13 +550,14 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
     if status.success() {
         return Ok(());
     }
+    let stderr_text = dbs_core::redact::redact(&stderr_text);
     let reason = stderr_text
         .lines()
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let reason = reason.to_string();
     Err(StepFailure::Exit(status.code(), reason))
 }
 
@@ -562,8 +651,17 @@ pub fn to_netscape_cookies(cookies: &[serde_json::Value]) -> String {
 /// format [`extract_session_zip`] and the server's Import take. Entry
 /// names are relative to `dir`, with `/` separators.
 pub fn zip_dir(dir: &Path, out: &Path) -> Result<(), String> {
-    let file = std::fs::File::create(out)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600); // the zip holds a logged-in browser profile
+    }
+    let file = opts
+        .open(out)
         .map_err(|e| format!("could not create {}: {e}", out.display()))?;
+    restrict_strict(out, 0o600)?; // before any profile data is written
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -842,6 +940,48 @@ mod tests {
         let path = dir.join("state.json");
         std::fs::write(&path, state.to_string()).unwrap();
         path
+    }
+
+    #[test]
+    fn a_failed_private_write_leaves_other_files_and_its_own_temp_behind_no_trace() {
+        let dir = std::env::temp_dir().join(format!("dbs-wp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bystander = dir.join(format!("c.tmp-{}-0", std::process::id()));
+        std::fs::write(&bystander, "keep me").unwrap();
+        let target = dir.join("c");
+        std::fs::create_dir(&target).unwrap(); // rename onto a directory fails
+        assert!(write_private(&target, "secret").is_err());
+        assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "keep me");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}"); // bystander + target dir only
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_capture_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dbs-perm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_out = dir.join("out.json");
+        std::fs::write(
+            &script_out,
+            r#"{"cookies":[{"name":"s","value":"v","domain":".x.com","path":"/","expires":-1,"secure":true}],"origins":[]}"#,
+        )
+        .unwrap();
+        let target = dir.join("captures").join("c.json");
+        save_captured_state("browser_storage_state", &script_out, &target).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(target.parent().unwrap()), 0o700);
+        // replacing a world-readable file yields an owner-only one
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_captured_state("browser_storage_state", &script_out, &target).unwrap();
+        assert_eq!(mode(&target), 0o600);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

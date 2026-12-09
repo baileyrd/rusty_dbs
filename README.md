@@ -7,12 +7,43 @@ database, with a CLI, an optional local web UI, and 14 connectors.
 
 ## Status
 
-Full feature parity with the pinned reference — every module in
-[`gap-analysis.md`](./gap-analysis.md) is marked Done, including all 14
-connectors, the CLI, the web UI, export formats, and the plugin/config
-machinery described in [`docs/adr/`](./docs/adr/). See
-[`RELEASE_NOTES.md`](./RELEASE_NOTES.md) for the detailed history of how it
-got there.
+Feature parity with the pinned reference — every module in
+[`gap-analysis.md`](./gap-analysis.md) is marked Done (14 connectors, CLI,
+web UI, exports, plugin/config machinery from [`docs/adr/`](./docs/adr/)).
+Recent changes: [`RELEASE_NOTES.md`](./RELEASE_NOTES.md); older history is in
+`git log`.
+
+## Quickstart: Raindrop, Reddit, YouTube
+
+```bash
+cargo build --workspace            # dbs + the connector binaries
+export PATH="$PWD/target/debug:$PATH"   # connectors are found on PATH (or set connectors_dir in dbs.toml)
+cargo run -p dbs-cli -- init       # writes dbs.toml, .env.example, the DB
+cp .env.example .env
+```
+
+`dbs.toml` already has an active `[sources.raindrop]` block (set
+`RAINDROP_TOKEN` in `.env`; the token is under raindrop.io > Settings >
+Integrations). Uncomment the `[sources.reddit]` and `[sources.youtube]` blocks
+that `init` wrote next to it. Reddit needs Python 3 + Playwright for its browser
+login; YouTube needs yt-dlp. Secrets never go in `dbs.toml`.
+
+Then sign in and run:
+
+```bash
+# Reddit and YouTube need a logged-in browser session. Easiest: start the web
+# UI and use Sources > <source> > Log in; the session path is written to .env.
+cargo run -p dbs-cli -- serve --allow-setup
+# (headless host: `dbs capture <source>` on a desktop makes a file to Import)
+
+cargo run -p dbs-cli -- backup --all     # first run is full, later runs incremental
+cargo run -p dbs-cli -- status
+```
+
+Captured sessions are credentials for your accounts: keep them out of version
+control and restrict access to the directory yourself. Run
+`dbs connectors describe <type>` for each source's options. Reddit's saved
+listing stops at about 1,000 items.
 
 ## Getting started
 
@@ -37,7 +68,7 @@ cargo run -p dbs-cli -- status
 cargo run -p dbs-cli -- items --limit 20
 
 # Optional local web UI (dashboard, setup wizard, browser-login capture)
-cargo run -p dbs-cli -- serve
+cargo run -p dbs-cli -- serve --allow-setup
 ```
 
 The `dbs` binary (`crates/dbs-cli`) is a thin renderer over `dbs-core`;
