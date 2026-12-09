@@ -226,7 +226,9 @@ fn dedup_and_filter(videos: Vec<VideoMeta>, months: Option<u32>) -> Vec<VideoMet
                 true
             }
             Some(date) => match chrono::NaiveDate::parse_from_str(date, "%Y%m%d") {
-                Ok(d) => d.and_hms_opt(0, 0, 0).unwrap().and_utc() >= cutoff,
+                Ok(d) => d
+                    .and_hms_opt(0, 0, 0)
+                    .is_some_and(|t| t.and_utc() >= cutoff),
                 Err(_) => {
                     eprintln!(
                         "research: {} ({:?}) has unparseable upload_date {date:?}; keeping anyway",

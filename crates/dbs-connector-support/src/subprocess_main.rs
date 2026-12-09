@@ -198,7 +198,10 @@ fn error_outcome(e: &ConnectorError) -> WireOutcome {
 }
 
 fn write_line(line: &WireLine) {
-    println!("{}", serde_json::to_string(line).unwrap());
+    match serde_json::to_string(line) {
+        Ok(s) => println!("{s}"),
+        Err(e) => eprintln!("failed to encode wire line: {e}"),
+    }
     let _ = std::io::stdout().flush();
 }
 

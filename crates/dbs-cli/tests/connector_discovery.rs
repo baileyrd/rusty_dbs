@@ -6,6 +6,7 @@
 //! point `[dbs] connectors_dir` at a directory holding a real,
 //! compiled `dbs-connector-raindrop` binary and confirm the CLI
 //! actually finds and handshakes with it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

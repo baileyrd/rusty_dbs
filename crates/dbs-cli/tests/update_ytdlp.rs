@@ -7,6 +7,7 @@
 //! first on `PATH` — real enough to exercise `find_python`'s
 //! `--version` probe and this command's exit-code/message branching,
 //! without touching the network or a real interpreter.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::path::PathBuf;
 use std::process::Command;

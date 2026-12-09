@@ -10,6 +10,7 @@
 //! source here fails the same way regardless of `--parallel` — these
 //! tests just confirm the flag is wired end to end and doesn't change
 //! *which* sources run, only how.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

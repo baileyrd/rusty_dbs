@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
 //! Fixture pages, one per kind in #763's first batch: an article with
 //! boilerplate, a GitHub repo page, a gist with a comment thread, an
 //! arXiv abstract page, a redirect target (share.google), a

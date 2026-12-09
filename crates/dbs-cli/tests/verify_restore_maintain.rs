@@ -7,6 +7,7 @@
 //! same convention as `export_decrypt.rs` — since no connector-
 //! candidate discovery exists to produce data through a real `dbs
 //! backup` run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

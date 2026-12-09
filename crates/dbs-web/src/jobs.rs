@@ -168,7 +168,7 @@ impl Job {
     }
 
     pub fn status(&self) -> JobStatus {
-        self.state.lock().unwrap().status
+        dbs_core::sync::lock(&self.state).status
     }
 
     /// Broadcasts one progress event to every live subscriber and
@@ -178,7 +178,7 @@ impl Job {
     /// has finished (a work closure that emits after returning would
     /// otherwise "corrupt" an already-closed stream).
     pub fn emit(&self, event: Value) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = dbs_core::sync::lock(&self.state);
         if state.status != JobStatus::Running {
             return;
         }
@@ -194,11 +194,11 @@ impl Job {
     }
 
     pub fn record_result(&self, result: Value) {
-        self.state.lock().unwrap().results.push(result);
+        dbs_core::sync::lock(&self.state).results.push(result);
     }
 
     fn finish(&self, outcome: Result<(), String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = dbs_core::sync::lock(&self.state);
         match outcome {
             Ok(()) => state.status = JobStatus::Done,
             Err(e) => {
@@ -211,7 +211,7 @@ impl Job {
     }
 
     pub fn snapshot(&self) -> JobSnapshot {
-        let state = self.state.lock().unwrap();
+        let state = dbs_core::sync::lock(&self.state);
         JobSnapshot {
             id: self.id,
             spec: self.spec.clone(),
@@ -254,7 +254,7 @@ impl Job {
                 // broadcast subscribe so no event emitted concurrently
                 // can be missed (subscribed too late) or delivered
                 // twice (subscribed too early, then also replayed).
-                let state = job.state.lock().unwrap();
+                let state = dbs_core::sync::lock(&job.state);
                 let buffered = state.events.clone();
                 let live_rx = (state.status == JobStatus::Running).then(|| job.tx.subscribe());
                 (buffered, live_rx)
@@ -338,7 +338,7 @@ impl JobManager {
     where
         F: FnOnce(Arc<Job>) -> Result<(), String> + Send + 'static,
     {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = dbs_core::sync::lock(&self.inner);
         if let Some(current) = inner.current.and_then(|id| inner.by_id.get(&id)) {
             if current.status() == JobStatus::Running {
                 return Err(JobAlreadyRunning);
@@ -390,7 +390,7 @@ impl JobManager {
     /// token is set; the job itself decides when it's safe to notice).
     /// `true` iff `job_id` names a currently-running job.
     pub fn cancel(&self, job_id: u64) -> bool {
-        match self.inner.lock().unwrap().by_id.get(&job_id) {
+        match dbs_core::sync::lock(&self.inner).by_id.get(&job_id) {
             Some(job) if job.status() == JobStatus::Running => {
                 job.cancel.cancel();
                 true
@@ -400,11 +400,14 @@ impl JobManager {
     }
 
     pub fn get(&self, job_id: u64) -> Option<Arc<Job>> {
-        self.inner.lock().unwrap().by_id.get(&job_id).cloned()
+        dbs_core::sync::lock(&self.inner)
+            .by_id
+            .get(&job_id)
+            .cloned()
     }
 
     pub fn current(&self) -> Option<Arc<Job>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = dbs_core::sync::lock(&self.inner);
         inner.current.and_then(|id| inner.by_id.get(&id).cloned())
     }
 }

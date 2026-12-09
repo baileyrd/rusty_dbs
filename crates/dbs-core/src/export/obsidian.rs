@@ -523,7 +523,11 @@ mod tests {
         };
         let (archive, result) = write_zip(&source, &ExportQuery::default());
         assert_eq!(result.item_count, 2);
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert!(names.contains(&"notes/same.md".to_string()));
         assert!(names.contains(&"notes/same-e2.md".to_string()));
     }
@@ -546,7 +550,11 @@ mod tests {
         };
         let (mut archive, result) = write_zip(&source, &ExportQuery::default());
         assert_eq!(result.extra.get("media"), Some(&Value::from(1)));
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert!(names.iter().any(|n| n.starts_with("media/raindrop/e1/")));
         let note = read_entry(&mut archive, "notes/with_media.md");
         assert!(note.contains("## Archived copy"));
@@ -565,7 +573,10 @@ mod tests {
         };
         let (archive, result) = write_zip(&source, &ExportQuery::default());
         assert_eq!(result.extra.get("media"), Some(&Value::from(0)));
-        assert!(archive.file_names().all(|n| !n.starts_with("media/")));
+        assert!(archive
+            .file_names()
+            .flatten()
+            .all(|n| !n.starts_with("media/")));
     }
 
     #[test]

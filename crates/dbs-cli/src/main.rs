@@ -827,7 +827,10 @@ fn cmd_backup(
         };
     }
 
-    let name = source.expect("checked above: source is Some when not --all");
+    let Some(name) = source else {
+        eprintln!("error: a source name is required unless --all is given");
+        return 2;
+    };
     let opts = BackupSourceOptions {
         mode: "auto".to_string(),
         force_full,
@@ -1006,11 +1009,7 @@ fn parse_date_arg(value: Option<&str>) -> Result<Option<chrono::DateTime<chrono:
         return Ok(Some(dt));
     }
     match chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        Ok(date) => Ok(Some(
-            date.and_hms_opt(0, 0, 0)
-                .expect("midnight is always a valid time")
-                .and_utc(),
-        )),
+        Ok(date) => Ok(date.and_hms_opt(0, 0, 0).map(|t| t.and_utc())),
         Err(e) => Err(format!("Invalid date {text:?}: {e}")),
     }
 }

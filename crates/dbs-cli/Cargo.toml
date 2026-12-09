@@ -3,6 +3,8 @@ name = "dbs-cli"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 description = "Command-line interface for rusty_dbs, mirroring dbs.cli.__main__/cli.py in baileyrd/Daily-Backup-System"
 
@@ -31,3 +33,6 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # (CARGO_BIN_EXE_dbs-connector-raindrop) to exercise issue #160's real
 # discovery against, instead of only ever finding nothing.
 dbs-connector-raindrop = { path = "../dbs-connector-raindrop" }
+
+[lints]
+workspace = true

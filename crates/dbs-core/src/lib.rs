@@ -27,6 +27,7 @@ pub mod run_stream;
 pub mod secrets;
 pub mod service;
 pub mod storage;
+pub mod sync;
 pub mod templates;
 pub mod timeutil;
 pub mod versioning;

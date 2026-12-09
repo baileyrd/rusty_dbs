@@ -22,6 +22,7 @@
 //! connector-level error back through the real subprocess boundary.
 //! Which exact error is environment-dependent, so only the
 //! non-empty-error and no-items-committed invariants are asserted.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::collections::HashMap;
 use std::path::PathBuf;

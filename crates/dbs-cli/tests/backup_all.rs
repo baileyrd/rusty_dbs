@@ -6,6 +6,7 @@
 //! "some sources not due" case, since `is_due` compares against the
 //! real wall clock and no connector exists yet to produce that history
 //! through an actual backup run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

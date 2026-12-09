@@ -6,6 +6,7 @@
 //! here — the ok-path secrets/VPN/staleness checks are covered at the
 //! `dbs-core` unit-test level in `service.rs` (which builds a real
 //! registry entry via `ConnectorRegistry::from_resolved`).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

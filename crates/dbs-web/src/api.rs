@@ -337,13 +337,7 @@ fn parse_date_param(
         return Ok(Some(dt));
     }
     chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
-        .map(|d| {
-            Some(
-                d.and_hms_opt(0, 0, 0)
-                    .expect("midnight is always a valid time")
-                    .and_utc(),
-            )
-        })
+        .map(|d| d.and_hms_opt(0, 0, 0).map(|t| t.and_utc()))
         .map_err(|e| {
             ApiError(
                 StatusCode::BAD_REQUEST,
