@@ -381,18 +381,7 @@ fn save_captured_state(kind: &str, script_out: &Path, target_path: &Path) -> Res
         .map_err(|e| format!("could not write {}: {e}", target_path.display()))
 }
 
-/// `chmod mode` on unix (best effort; a no-op elsewhere).
-fn restrict(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
-}
-
-/// Like [`restrict`] but fails if the mode cannot be set.
+/// `chmod mode` on unix, failing if it cannot be set (a no-op elsewhere).
 fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
