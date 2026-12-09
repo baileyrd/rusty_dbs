@@ -120,6 +120,7 @@ pub(crate) struct AppState {
     /// `results`); sharing the generic manager would risk
     /// `/api/research/current` reporting back an unrelated backup or
     /// connector-install job that happened to start more recently.
+    #[cfg(feature = "research")]
     pub(crate) research_job_manager: Arc<jobs::JobManager>,
 }
 
@@ -151,6 +152,7 @@ pub struct ServeOptions {
 pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
     let security_config = Arc::new(SecurityConfig { token });
     let job_manager = Arc::new(jobs::JobManager::new());
+    #[cfg(feature = "research")]
     let research_job_manager = Arc::new(jobs::JobManager::new());
     let config = config_handle::ConfigHandle::new(opts.config);
     if opts.schedule {
@@ -166,6 +168,7 @@ pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
         allow_setup: opts.allow_setup,
         scheduler_enabled: opts.schedule,
         job_manager: job_manager.clone(),
+        #[cfg(feature = "research")]
         research_job_manager,
     };
     Router::new()
@@ -2622,6 +2625,7 @@ mod tests {
 
     // -- /api/research (issue #177) ---------------------------------------
 
+    #[cfg(feature = "research")]
     /// A configured `youtube`-type source with one backed-up video
     /// whose `raw` carries a real video id/channel/view/duration —
     /// unlike `seed_youtube_item` (whose `raw_json` is `"{}"`, fine for
@@ -2692,6 +2696,7 @@ mod tests {
         config
     }
 
+    #[cfg(feature = "research")]
     async fn wait_until_research_job_done(router: Router, id: u64) -> serde_json::Value {
         for _ in 0..200 {
             let (status, body) = get_json(router.clone(), "/api/research/current").await;
@@ -2704,6 +2709,7 @@ mod tests {
         panic!("research job {id} never finished");
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_meta_reports_a_well_formed_response() {
         let (status, body) = get_json(router(None, test_opts()), "/api/research/meta").await;
@@ -2718,6 +2724,7 @@ mod tests {
         assert_eq!(body["default_questions"].as_array().unwrap().len(), 5);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_meta_lists_only_youtube_type_sources() {
         let mut config = test_config();
@@ -2763,6 +2770,7 @@ mod tests {
         assert_eq!(body["youtube_sources"], serde_json::json!(["yt"]));
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_meta_reports_auth_configured_from_a_captured_storage_state() {
         let mut config = test_config();
@@ -2786,6 +2794,7 @@ mod tests {
         assert_eq!(body["auth"]["configured"], true);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_start_research_requires_a_topic() {
         let (status, body) = post_json(
@@ -2798,6 +2807,7 @@ mod tests {
         assert!(body["detail"].as_str().unwrap().contains("topic"));
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_start_research_backup_mode_fails_cleanly_pending_the_notebooklm_adapter() {
         let config = seed_research_youtube_source("backup-mode");
@@ -2833,6 +2843,7 @@ mod tests {
         assert_eq!(report_status, StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_start_research_backup_mode_errors_when_nothing_matched() {
         let router = router(None, test_opts());
@@ -2849,6 +2860,7 @@ mod tests {
         assert!(snap["error"].as_str().unwrap().contains("nothing to send"));
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_current_is_null_when_nothing_has_run() {
         let (status, body) = get_json(router(None, test_opts()), "/api/research/current").await;
@@ -2856,12 +2868,14 @@ mod tests {
         assert_eq!(body, serde_json::Value::Null);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_report_404s_for_an_unknown_job() {
         let (status, _) = get_json(router(None, test_opts()), "/api/research/999999/report").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_stream_ends_with_the_reshaped_final_snapshot() {
         let config = seed_research_youtube_source("stream");
@@ -2898,6 +2912,7 @@ mod tests {
         assert!(!sse_body.contains("\"results\""), "{sse_body}");
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_install_is_forbidden_when_setup_is_disabled() {
         let opts = ServeOptions {
@@ -2914,6 +2929,7 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_login_is_forbidden_when_setup_is_disabled() {
         let opts = ServeOptions {
@@ -2930,6 +2946,7 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    #[cfg(feature = "research")]
     #[tokio::test]
     async fn api_research_login_fails_cleanly_and_streams_via_the_shared_setup_mount() {
         let router = router(None, test_opts());

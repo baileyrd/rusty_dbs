@@ -10,6 +10,14 @@ yet, so everything so far is under Unreleased.
 
 ## [Unreleased]
 
+### Changed
+- **Default build is the backup path only.** Workspace `default-members`
+  now cover core, CLI, web and the Raindrop/Reddit/YouTube connectors;
+  other connectors, `dbs-pipeline` and `dbs-clip` build with `--workspace`
+  or `-p`. `dbs research` and web `/api/research` sit behind the
+  `research` feature (alias `extras`). Nothing was removed; CI runs
+  default and `--workspace --all-features`.
+
 ### Added
 - **Reddit backlog and followed subreddits** (`dbs-pipeline --source
   reddit`, #1665, #1666): `--export DIR` imports a Reddit data export's

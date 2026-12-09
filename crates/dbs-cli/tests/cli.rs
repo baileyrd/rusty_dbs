@@ -50,10 +50,10 @@ fn help_lists_every_subcommand() {
         "version",
         "sources",
         "connectors",
-        "research",
     ] {
         assert!(stdout.contains(name), "missing subcommand: {name}");
     }
+    assert_eq!(stdout.contains("research"), cfg!(feature = "research"));
 }
 
 #[test]

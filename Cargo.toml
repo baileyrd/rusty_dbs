@@ -24,6 +24,18 @@ members = [
     "crates/dbs-connector-youtube",
 ]
 
+# Backup path only: what plain `cargo build/test/clippy` covers. Every other
+# member still builds with `--workspace` (or `-p <crate>`); see README "Cargo features".
+default-members = [
+    "crates/dbs-core",
+    "crates/dbs-connector-support",
+    "crates/dbs-cli",
+    "crates/dbs-web",
+    "crates/dbs-connector-raindrop",
+    "crates/dbs-connector-reddit",
+    "crates/dbs-connector-youtube",
+]
+
 [workspace.package]
 edition = "2021"
 license = "UNLICENSED"

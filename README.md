@@ -17,8 +17,10 @@ got there.
 ## Getting started
 
 ```bash
-# Build everything
-cargo build --workspace
+# Build the backup path (core, CLI, web UI, Reddit/YouTube/Raindrop connectors)
+cargo build
+# ...or everything, extras included
+# cargo build --workspace --all-features
 
 # Scaffold a config + .env.example, and initialize the database
 cargo run -p dbs-cli -- init
@@ -54,12 +56,26 @@ shows what's discoverable on `PATH`/the configured connectors directory.
 
 ## Connectors
 
-Raindrop, GitHub (stars/gists), Pinboard, Readwise, Mastodon, Bluesky,
+**Default build:** Raindrop, Reddit, YouTube.
+
+**Extras** (built with `--workspace`, or one at a time with
+`cargo build -p dbs-connector-<name>`): GitHub (stars/gists), Pinboard, Readwise, Mastodon, Bluesky,
 Spotify, Pocket Casts, generic Podcast (RSS/Atom + OPML), Vimeo, Udemy,
-Reddit, Skool, and YouTube. Each connector's config schema and
+and Skool, plus the non-backup tools `dbs-pipeline` and `dbs-clip`. Each connector's config schema and
 capabilities are inspectable via `dbs connectors describe <type>`; see
 `dbs.toml`'s comments (written by `dbs init`) for a working example of
 each.
+
+### Cargo features
+
+Plain `cargo build/test/clippy` covers only the workspace's
+`default-members` (the backup path). Everything else is opt-in, nothing is removed:
+
+| What | How to build |
+|------|--------------|
+| Extra connectors, `dbs-pipeline`, `dbs-clip` | `--workspace` or `-p <crate>` (separate binaries, so they are workspace members rather than features) |
+| `dbs research` + web `/api/research` | feature `research` on `dbs-cli`/`dbs-web` (e.g. `cargo build -p dbs-cli --features research`) |
+| Everything | `--workspace --all-features` (feature `extras` = all code-level extras) |
 
 ## Architecture
 
@@ -73,8 +89,8 @@ data flow.
 ## Development
 
 ```bash
-cargo build --workspace --all-targets
-cargo test --workspace --all-features
+cargo build --workspace --all-targets --all-features
+cargo test && cargo test --workspace --all-features   # default, then everything
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all
 ```
