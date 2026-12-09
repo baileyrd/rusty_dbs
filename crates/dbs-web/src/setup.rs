@@ -521,11 +521,17 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
         text
     });
     if let Some(stdout) = child.stdout.take() {
+        let mut redactor = dbs_core::redact::StreamRedactor::default();
         for line in std::io::BufReader::new(stdout)
             .lines()
             .map_while(Result::ok)
         {
-            emit(dbs_core::redact::redact(&line).into_owned());
+            if let Some(text) = redactor.push(&format!("{line}\n")) {
+                emit(text.trim_end_matches('\n').to_string());
+            }
+        }
+        if let Some(text) = redactor.finish() {
+            emit(text.trim_end_matches('\n').to_string());
         }
     }
     let status = child
@@ -535,13 +541,14 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
     if status.success() {
         return Ok(());
     }
+    let stderr_text = dbs_core::redact::redact(&stderr_text);
     let reason = stderr_text
         .lines()
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let reason = dbs_core::redact::redact(reason).into_owned();
+    let reason = reason.to_string();
     Err(StepFailure::Exit(status.code(), reason))
 }
 

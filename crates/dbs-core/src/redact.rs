@@ -56,6 +56,56 @@ fn redact_line(line: &str) -> Cow<'_, str> {
     }
 }
 
+/// Redacts a stream line by line without losing multi-line context.
+///
+/// A line that ends on a credential key (or on its `:`/`=`) is held back and
+/// joined with the following line(s), so a value printed on the next line is
+/// still masked. Everything else is emitted as soon as it arrives.
+#[derive(Debug, Default)]
+pub struct StreamRedactor {
+    held: String,
+    held_lines: usize,
+}
+
+/// Most lines one pending key may wait for its value.
+const MAX_HELD_LINES: usize = 8;
+
+impl StreamRedactor {
+    /// Feeds one line (with or without its newline). Returns redacted text
+    /// ready to emit, or `None` while the line is held for context.
+    pub fn push(&mut self, line: &str) -> Option<String> {
+        self.held.push_str(line);
+        self.held_lines += 1;
+        if self.held_lines < MAX_HELD_LINES && ends_awaiting_value(&self.held) {
+            return None;
+        }
+        Some(self.take())
+    }
+
+    /// Flushes whatever is still held (call at end of stream).
+    pub fn finish(&mut self) -> Option<String> {
+        (!self.held.is_empty()).then(|| self.take())
+    }
+
+    fn take(&mut self) -> String {
+        self.held_lines = 0;
+        redact(&std::mem::take(&mut self.held)).into_owned()
+    }
+}
+
+/// True if `text` ends on a credential key, optionally followed by a closing
+/// quote, blanks and a `:`/`=`: its value has not arrived yet.
+fn ends_awaiting_value(text: &str) -> bool {
+    let t = text.trim_end();
+    let t = t.strip_suffix([':', '=']).unwrap_or(t).trim_end();
+    let t = t.strip_suffix(['"', '\'']).unwrap_or(t);
+    let key_start = t
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .map_or(0, |i| i + 1);
+    let key = t[key_start..].to_ascii_lowercase();
+    !key.is_empty() && SENSITIVE_KEYS.iter().any(|k| key.contains(k))
+}
+
 /// A Netscape cookie row has 7 tab-separated fields; the last is the value.
 fn redact_cookie_row(line: &str) -> Option<String> {
     let fields: Vec<&str> = line.split('\t').collect();
@@ -254,6 +304,33 @@ mod tests {
             assert!(out.contains(MASK), "{text:?} -> {out:?}");
         }
         assert!(redact("{\n  \"ok\": \"keep\"\n}").contains("keep"));
+    }
+
+    #[test]
+    fn a_stream_redactor_masks_values_arriving_on_later_lines() {
+        let feed = |lines: &[&str]| {
+            let mut r = StreamRedactor::default();
+            let mut out: Vec<String> = lines.iter().filter_map(|l| r.push(l)).collect();
+            out.extend(r.finish());
+            out.concat()
+        };
+        let out = feed(&[
+            "{\n",
+            "  \"password\":\n",
+            "  \"dummy-value\",\n",
+            "  \"ok\": 1\n",
+            "}\n",
+        ]);
+        assert!(!out.contains("dummy-value"), "{out:?}");
+        assert!(out.contains("\"ok\": 1"), "{out:?}");
+        let out = feed(&["token\n", "=\n", "dummy-value\n"]);
+        assert!(!out.contains("dummy-value"), "{out:?}");
+        // ordinary lines pass straight through, one per push
+        let mut r = StreamRedactor::default();
+        assert_eq!(r.push("progress 1\n").as_deref(), Some("progress 1\n"));
+        // a dangling key at end of stream is flushed
+        assert_eq!(r.push("my token\n"), None);
+        assert_eq!(r.finish().as_deref(), Some("my token\n"));
     }
 
     #[test]
