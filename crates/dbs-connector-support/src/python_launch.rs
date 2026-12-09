@@ -178,11 +178,20 @@ fn echo_lines(stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
         let mut kept = Vec::new();
         let mut reader = BufReader::new(stderr);
         let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let mut redactor = dbs_core::redact::StreamRedactor::default();
+        let echo = |text: &str| {
             let mut out = std::io::stderr().lock();
-            let _ = out.write_all(&line);
+            let _ = out.write_all(text.as_bytes());
             let _ = out.flush();
+        };
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if let Some(text) = redactor.push(&String::from_utf8_lossy(&line)) {
+                echo(&text);
+            }
             kept.append(&mut line);
+        }
+        if let Some(text) = redactor.finish() {
+            echo(&text);
         }
         kept
     })
