@@ -312,5 +312,5 @@ in-repo `dbs-connector-reddit`.
 
 ---
 
-Older entries were pruned from this file; the full history is in `git log`
-(each entry corresponded to one merged PR) and in `CHANGELOG.md`.
+Older entries are in the [full release notes before pruning](https://github.com/baileyrd/rusty_dbs/blob/da5f37e5aa6994af7ab39cabf2a1f72b68a9d19e/RELEASE_NOTES.md).
+See also `CHANGELOG.md` and the Git history.
