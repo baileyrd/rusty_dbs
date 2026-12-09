@@ -1988,6 +1988,12 @@ fn save_cursor_on(
     Ok(())
 }
 
+/// SQLite integers are signed 64-bit; rusqlite no longer binds `u64`.
+/// Counters never approach `i64::MAX`, so saturate rather than fail.
+fn sql_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3238,10 +3244,4 @@ mod tests {
         assert!(err.to_string().contains("already exists"));
         std::fs::remove_dir_all(&dir).ok();
     }
-}
-
-/// SQLite integers are signed 64-bit; rusqlite no longer binds `u64`.
-/// Counters never approach `i64::MAX`, so saturate rather than fail.
-fn sql_i64(v: u64) -> i64 {
-    i64::try_from(v).unwrap_or(i64::MAX)
 }
