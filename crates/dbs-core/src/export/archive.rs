@@ -396,7 +396,11 @@ mod tests {
         let (mut archive, result) = write_zip(&source, &ExportQuery::default());
         assert_eq!(result.item_count, 0);
         assert_eq!(result.format, "archive");
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert_eq!(names, vec!["manifest.json".to_string()]);
         let manifest = read_entry(&mut archive, "manifest.json");
         let parsed: Value = serde_json::from_str(&manifest).unwrap();
@@ -451,6 +455,7 @@ mod tests {
         assert_eq!(result_off.revision_count, 0);
         assert!(!archive_off
             .file_names()
+            .flatten()
             .any(|n| n.starts_with("revisions/")));
 
         let query_on = ExportQuery {
@@ -461,6 +466,7 @@ mod tests {
         assert_eq!(result_on.revision_count, 1);
         assert!(archive_on
             .file_names()
+            .flatten()
             .any(|n| n == "revisions/raindrop.ndjson"));
     }
 
@@ -477,7 +483,11 @@ mod tests {
         };
         let (archive, result) = write_zip(&source, &ExportQuery::default());
         assert_eq!(result.item_count, 3);
-        let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .flatten()
+            .map(|n| n.to_string())
+            .collect();
         assert!(names.contains(&"items/a.ndjson".to_string()));
         assert!(names.contains(&"items/b.ndjson".to_string()));
         assert_eq!(
@@ -534,7 +544,7 @@ mod tests {
         // Every zip entry name must be free of literal ".." path
         // components -- proves the dot-only inputs were neutralized
         // rather than surviving into the archive entry name verbatim.
-        for name in archive.file_names() {
+        for name in archive.file_names().flatten() {
             assert!(
                 !name.split('/').any(|segment| segment == ".."),
                 "traversal-shaped entry name: {name}"
@@ -542,6 +552,7 @@ mod tests {
         }
         assert!(archive
             .file_names()
+            .flatten()
             .any(|n| n.starts_with("media/raindrop/source/")));
     }
 
