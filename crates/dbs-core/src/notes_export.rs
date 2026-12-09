@@ -254,8 +254,9 @@ pub fn export_notes(
             let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
             let names: Vec<String> = archive
                 .file_names()
-                .filter_map(|n| n.ok().map(|n| n.into_owned()))
-                .collect();
+                .map(|n| n.map(|n| n.into_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(zip_err)?;
             for name in names {
                 if !(name.starts_with("notes/") && name.ends_with(".md")) {
                     continue; // media/ and manifest.json aren't notes
@@ -397,8 +398,9 @@ fn unpack_wiki_zip(tmp_zip: &Path, out_dir: &Path) -> Result<(u64, u64), DbsErro
     let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
     let names: Vec<String> = archive
         .file_names()
-        .filter_map(|n| n.ok().map(|n| n.into_owned()))
-        .collect();
+        .map(|n| n.map(|n| n.into_owned()))
+        .collect::<Result<_, _>>()
+        .map_err(zip_err)?;
 
     let mut pages: u64 = 0;
     let mut files: u64 = 0;
