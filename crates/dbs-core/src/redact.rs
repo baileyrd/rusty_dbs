@@ -29,10 +29,9 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// `key=value` / `"key": "value"` pairs whose key names a credential.
 /// Borrows when nothing needed masking.
 pub fn redact(text: &str) -> Cow<'_, str> {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        out.push_str(&redact_line(line));
-    }
+    // Rows and headers are line-shaped; pairs may span lines (pretty JSON).
+    let by_line: String = text.split_inclusive('\n').map(redact_line).collect();
+    let out = redact_pairs(&by_line);
     if out == text {
         Cow::Borrowed(text)
     } else {
@@ -40,6 +39,7 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Masks the line-shaped credentials: cookie rows and credential headers.
 fn redact_line(line: &str) -> Cow<'_, str> {
     let (body, eol) = match line.strip_suffix('\n') {
         Some(b) => (b, "\n"),
@@ -48,7 +48,7 @@ fn redact_line(line: &str) -> Cow<'_, str> {
     if let Some(masked) = redact_cookie_row(body) {
         return Cow::Owned(format!("{masked}{eol}"));
     }
-    let masked = redact_pairs(&redact_headers(body));
+    let masked = redact_headers(body);
     if masked == body {
         Cow::Borrowed(line)
     } else {
@@ -105,7 +105,7 @@ fn value_len(value: &str, quoted: Option<char>) -> usize {
 /// of the key, optional blanks, `:` or `=`, optional blanks, and an optional
 /// opening quote of the value. Returns its byte length and that quote.
 fn parse_separator(after: &str) -> Option<(usize, Option<char>)> {
-    let blanks = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let blanks = |s: &str| s.len() - s.trim_start_matches([' ', '\t', '\r', '\n']).len();
     let mut i = usize::from(after.starts_with(['"', '\'']));
     i += blanks(&after[i..]);
     if !after[i..].starts_with([':', '=']) {
@@ -239,6 +239,21 @@ mod tests {
             redact(r#"{"password" : "du\"mmy", "ok" : "keep"}"#),
             format!(r#"{{"password" : "{MASK}", "ok" : "keep"}}"#)
         );
+    }
+
+    #[test]
+    fn json_values_across_line_breaks_are_masked() {
+        for text in [
+            "{\"password\":\n\"dummy-value\"}",
+            "{\"password\":\r\"dummy-value\"}",
+            "{\"password\":\r\n  \"dummy-value\"}",
+            "{\n  \"password\"\n  :\n  \"dummy-value\",\n  \"ok\": 1\n}",
+        ] {
+            let out = redact(text);
+            assert!(!out.contains("dummy-value"), "{text:?} -> {out:?}");
+            assert!(out.contains(MASK), "{text:?} -> {out:?}");
+        }
+        assert!(redact("{\n  \"ok\": \"keep\"\n}").contains("keep"));
     }
 
     #[test]
