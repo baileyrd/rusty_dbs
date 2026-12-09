@@ -104,31 +104,47 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
 /// Brute-force guard: counts rejected credentials per client IP (one
 /// shared bucket when the peer address is unknown) in a fixed window.
 #[derive(Default)]
-struct FailureLimiter(Mutex<HashMap<Option<IpAddr>, (u32, Instant)>>);
+struct FailureLimiter(Mutex<Failures>);
+
+type Failures = HashMap<Option<IpAddr>, (u32, Instant)>;
 
 impl FailureLimiter {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<Option<IpAddr>, (u32, Instant)>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, Failures> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The bucket `key` counts in: its own, or the shared unknown-peer
+    /// bucket once the table is full and `key` is new.
+    fn bucket(map: &Failures, key: Option<IpAddr>) -> Option<IpAddr> {
+        if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
+            None
+        } else {
+            key
+        }
+    }
+
     fn is_blocked(&self, key: Option<IpAddr>) -> bool {
-        matches!(self.map().get(&key), Some((n, t)) if *n >= MAX_FAILURES && t.elapsed() < LIMIT_WINDOW)
+        let map = self.map();
+        matches!(
+            map.get(&Self::bucket(&map, key)),
+            Some((n, t)) if *n >= MAX_FAILURES && t.elapsed() < LIMIT_WINDOW
+        )
     }
 
     /// Counts one failure. Expired entries are swept only when the table
-    /// is full; if it still is, new clients share the unknown-peer
-    /// bucket, so memory and per-failure work stay bounded.
+    /// is full and `key` is new; if it still is, `key` falls into the
+    /// shared bucket (see [`Self::bucket`]), so memory and per-failure
+    /// work stay bounded. An expired entry starts a fresh window.
     fn record(&self, key: Option<IpAddr>) {
         let mut map = self.map();
         if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
             map.retain(|_, (_, t)| t.elapsed() < LIMIT_WINDOW);
         }
-        let key = if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
-            None
-        } else {
-            key
-        };
+        let key = Self::bucket(&map, key);
         let entry = map.entry(key).or_insert((0, Instant::now()));
+        if entry.1.elapsed() >= LIMIT_WINDOW {
+            *entry = (0, Instant::now());
+        }
         entry.0 += 1;
     }
 }
@@ -185,13 +201,27 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     Some(raw[7..].trim().to_string())
 }
 
+/// Cookie values are hex of the token: any token valid in an
+/// `Authorization` header (`;`, `=`, spaces...) stays cookie-safe.
+fn hex_encode(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<String> {
+    let bytes = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// The session cookie [`login`] set, if the request carries one.
 fn cookie_token(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|kv| kv.trim().split_once('='))
         .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_string())
+        .and_then(|(_, v)| hex_decode(v))
 }
 
 /// `true` iff both are set, non-empty-supplied, and equal.
@@ -223,6 +253,7 @@ pub async fn login(
             .get("x-forwarded-proto")
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
         let secure = if https { "; Secure" } else { "" };
+        let token = hex_encode(token);
         let cookie = format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict{secure}");
         if let Ok(value) = header::HeaderValue::from_str(&cookie) {
             response.headers_mut().insert(header::SET_COOKIE, value);
@@ -477,7 +508,7 @@ mod tests {
     #[tokio::test]
     async fn the_session_cookie_authenticates_a_get() {
         let req = get_api(
-            Some((header::COOKIE, "x=1; dbs_session_8000=secret")),
+            Some((header::COOKIE, "x=1; dbs_session_8000=736563726574")),
             "/api/thing",
         );
         assert_eq!(status(secret_app(), req).await, StatusCode::OK);
@@ -490,7 +521,7 @@ mod tests {
             .uri("/api/thing")
             .header(header::HOST, "127.0.0.1:8000")
             .header(header::ORIGIN, "https://evil.example")
-            .header(header::COOKIE, "dbs_session_8000=secret")
+            .header(header::COOKIE, "dbs_session_8000=736563726574")
             .body(Body::empty())
             .unwrap();
         assert_eq!(status(secret_app(), req).await, StatusCode::FORBIDDEN);
@@ -501,7 +532,7 @@ mod tests {
             .method(Method::POST)
             .uri("/api/thing")
             .header(header::HOST, "dbs.example.com:8000")
-            .header(header::COOKIE, "dbs_session_8000=secret");
+            .header(header::COOKIE, "dbs_session_8000=736563726574");
         if let Some(o) = origin {
             b = b.header(header::ORIGIN, o);
         }
@@ -532,6 +563,49 @@ mod tests {
         assert_eq!(session_cookie_name("dbs.example.com"), "dbs_session");
     }
 
+    #[tokio::test]
+    async fn a_token_with_cookie_special_characters_round_trips() {
+        let token = "a;b=c d";
+        let app = app(SecurityConfig::new(Some(token.to_string())));
+        let req = get_api(
+            Some((
+                header::COOKIE,
+                &format!("dbs_session_8000={}", hex_encode(token)),
+            )),
+            "/api/thing",
+        );
+        assert_eq!(status(app, req).await, StatusCode::OK);
+        assert_eq!(hex_decode("zz"), None);
+    }
+
+    fn ip(i: u32) -> Option<IpAddr> {
+        Some(IpAddr::from(i.to_be_bytes()))
+    }
+
+    #[test]
+    fn clients_past_capacity_are_still_limited_via_the_shared_bucket() {
+        let limiter = FailureLimiter::default();
+        for i in 0..MAX_TRACKED as u32 {
+            limiter.record(ip(i));
+        }
+        let newcomer = ip(MAX_TRACKED as u32 + 1);
+        for _ in 0..MAX_FAILURES {
+            limiter.record(newcomer);
+        }
+        assert!(limiter.is_blocked(newcomer));
+    }
+
+    #[test]
+    fn an_expired_window_restarts_the_count() {
+        let limiter = FailureLimiter::default();
+        let old = Instant::now() - LIMIT_WINDOW * 2;
+        limiter.map().insert(ip(1), (MAX_FAILURES, old));
+        assert!(!limiter.is_blocked(ip(1)));
+        limiter.record(ip(1));
+        assert_eq!(limiter.map()[&ip(1)].0, 1);
+        assert!(!limiter.is_blocked(ip(1)));
+    }
+
     #[test]
     fn the_limiter_stays_bounded_under_many_clients() {
         let limiter = FailureLimiter::default();
@@ -559,7 +633,10 @@ mod tests {
         let res = router.clone().oneshot(req(None)).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
-        assert!(cookie.starts_with("dbs_session_8000=secret"), "{cookie}");
+        assert!(
+            cookie.starts_with("dbs_session_8000=736563726574"),
+            "{cookie}"
+        );
         assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
         assert!(!cookie.contains("Secure"));
         let res = router.oneshot(req(Some("https"))).await.unwrap();
