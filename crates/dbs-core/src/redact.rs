@@ -86,8 +86,23 @@ fn redact_headers(line: &str) -> String {
     }
 }
 
-/// Masks the value of each `key=value`, `key: value` or `"key": "value"`
-/// pair whose key contains a [`SENSITIVE_KEYS`] entry.
+/// Length of the value at the start of `value`: through the closing quote
+/// (honouring `\\` escapes) when `quoted`, else up to a delimiter.
+fn value_len(value: &str, quoted: Option<char>) -> usize {
+    let mut escaped = false;
+    for (i, c) in value.char_indices() {
+        match quoted {
+            Some(q) if !escaped && c == q => return i,
+            Some(_) => escaped = c == '\\' && !escaped,
+            None if c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'') => return i,
+            None => {}
+        }
+    }
+    value.len()
+}
+
+/// Masks the value of each `key=value`, `key: value`, `key="value"` or
+/// `"key": "value"` pair whose key contains a [`SENSITIVE_KEYS`] entry.
 fn redact_pairs(line: &str) -> String {
     let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     let mut out = String::with_capacity(line.len());
@@ -98,20 +113,23 @@ fn redact_pairs(line: &str) -> String {
         out.push_str(key);
         let lower = key.to_ascii_lowercase();
         let sensitive = SENSITIVE_KEYS.iter().any(|k| lower.contains(k));
-        let sep = after
-            .strip_prefix("\": \"")
-            .map(|v| ("\": \"", v))
-            .or_else(|| after.strip_prefix("\":\"").map(|v| ("\":\"", v)))
-            .or_else(|| after.strip_prefix('=').map(|v| ("=", v)))
-            .or_else(|| after.strip_prefix(": ").map(|v| (": ", v)));
+        // (separator incl. any opening quote, quote char the value ends at)
+        let sep = [
+            ("\": \"", Some('"')),
+            ("\":\"", Some('"')),
+            ("=\"", Some('"')),
+            ("='", Some('\'')),
+            (": \"", Some('"')),
+            ("=", None),
+            (": ", None),
+        ]
+        .into_iter()
+        .find_map(|(sep, q)| after.strip_prefix(sep).map(|v| (sep, q, v)));
         match (sensitive, sep) {
-            (true, Some((sep, value))) if !value.is_empty() => {
-                let end = value
-                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\''))
-                    .unwrap_or(value.len());
+            (true, Some((sep, quote, value))) if !value.is_empty() => {
                 out.push_str(sep);
                 out.push_str(MASK);
-                rest = &value[end..];
+                rest = &value[value_len(value, quote)..];
             }
             _ => {
                 let mut chars = after.chars();
@@ -176,6 +194,23 @@ mod tests {
             redact("reddit_session=abc;"),
             format!("reddit_session={MASK};")
         );
+    }
+
+    #[test]
+    fn quoted_values_are_consumed_through_the_closing_quote() {
+        assert_eq!(
+            redact(r#"token="dummy secret" ok"#),
+            format!(r#"token="{MASK}" ok"#)
+        );
+        assert_eq!(
+            redact(r#"{"Authorization": "Basic dummy-credential", "n": 1}"#),
+            format!(r#"{{"Authorization": "{MASK}", "n": 1}}"#)
+        );
+        assert_eq!(
+            redact(r#"{"api_key":"a\"b c","x":"y"}"#),
+            format!(r#"{{"api_key":"{MASK}","x":"y"}}"#)
+        );
+        assert_eq!(redact("secret='a b' z"), format!("secret='{MASK}' z"));
     }
 
     #[test]

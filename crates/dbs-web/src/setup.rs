@@ -311,6 +311,12 @@ pub fn capture_login(
         }
         other => return Err(format!("unsupported capture kind: {other:?}")),
     };
+    if spec.kind == "browser_session" {
+        // Private before the browser writes cookies into it, and on failure too.
+        create_private_dir(target_path)
+            .map_err(|e| format!("could not create {}: {e}", target_path.display()))?;
+        restrict_strict(target_path, 0o700)?;
+    }
     let argv = capture_argv(python, spec, &script_out);
 
     emit(format!("Opening {} on the server host.", spec.login_url));
@@ -324,7 +330,6 @@ pub fn capture_login(
     }
 
     if spec.kind == "browser_session" {
-        restrict(target_path, 0o700);
         return Ok(());
     }
     let result = save_captured_state(&spec.kind, &script_out, target_path);
@@ -387,6 +392,21 @@ fn restrict(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
+/// Like [`restrict`] but fails if the mode cannot be set.
+fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("could not secure {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
 /// Creates `dir` (and parents) with mode 0700 on unix, so captured
 /// credentials are not listable by other local users.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -402,20 +422,28 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Writes `contents` to `path` as mode 0600 on unix, created that way
-/// (never briefly world-readable) and tightened if it already existed.
+/// Writes `contents` to `path` as mode 0600 on unix: into a fresh
+/// owner-only sibling file that is then renamed over `path`, so an
+/// existing, more permissive file is replaced rather than rewritten
+/// in place. Errors propagate; nothing is left behind on failure.
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)?.write_all(contents.as_bytes())?;
-    restrict(path, 0o600);
-    Ok(())
+    let result = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    result
 }
 
 /// `pip install playwright` through `python`.
@@ -613,7 +641,7 @@ pub fn zip_dir(dir: &Path, out: &Path) -> Result<(), String> {
     let file = opts
         .open(out)
         .map_err(|e| format!("could not create {}: {e}", out.display()))?;
-    restrict(out, 0o600);
+    restrict_strict(out, 0o600)?; // before any profile data is written
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -906,6 +934,10 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&target), 0o600);
         assert_eq!(mode(target.parent().unwrap()), 0o700);
+        // replacing a world-readable file yields an owner-only one
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_captured_state("browser_storage_state", &script_out, &target).unwrap();
+        assert_eq!(mode(&target), 0o600);
         std::fs::remove_dir_all(&dir).ok();
     }
 
