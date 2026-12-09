@@ -74,12 +74,28 @@ impl StreamRedactor {
     /// Feeds one line (with or without its newline). Returns redacted text
     /// ready to emit, or `None` while the line is held for context.
     pub fn push(&mut self, line: &str) -> Option<String> {
-        self.held.push_str(line);
-        self.held_lines += 1;
-        if self.held_lines < MAX_HELD_LINES && ends_awaiting_value(&self.held) {
+        // While a key waits for its value, blank lines only collapse into one
+        // separator: they cost no budget and no memory.
+        if !self.held.is_empty() && line.trim().is_empty() {
+            if !self.held.ends_with(char::is_whitespace) {
+                self.held.push('\n');
+            }
             return None;
         }
-        Some(self.take())
+        self.held.push_str(line);
+        self.held_lines += 1;
+        match awaiting_value_at(&self.held) {
+            None => Some(self.take()),
+            Some(_) if self.held_lines < MAX_HELD_LINES => None,
+            // Out of budget but the key is still unanswered: emit what came
+            // before it and keep waiting on the key itself.
+            Some(key_start) => {
+                let tail = self.held.split_off(key_start);
+                let out = redact(&std::mem::replace(&mut self.held, tail)).into_owned();
+                self.held_lines = 1;
+                (!out.is_empty()).then_some(out)
+            }
+        }
     }
 
     /// Flushes whatever is still held (call at end of stream).
@@ -93,17 +109,23 @@ impl StreamRedactor {
     }
 }
 
-/// True if `text` ends on a credential key, optionally followed by a closing
-/// quote, blanks and a `:`/`=`: its value has not arrived yet.
-fn ends_awaiting_value(text: &str) -> bool {
+/// If `text` ends on a credential key, optionally followed by a closing
+/// quote, blanks and a `:`/`=` (its value has not arrived yet), the byte
+/// index where that key starts.
+fn awaiting_value_at(text: &str) -> Option<usize> {
     let t = text.trim_end();
     let t = t.strip_suffix([':', '=']).unwrap_or(t).trim_end();
     let t = t.strip_suffix(['"', '\'']).unwrap_or(t);
+    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     let key_start = t
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_key(c))
+        .last()
+        .map_or(t.len(), |(i, _)| i);
     let key = t[key_start..].to_ascii_lowercase();
-    !key.is_empty() && SENSITIVE_KEYS.iter().any(|k| key.contains(k))
+    let sensitive = !key.is_empty() && SENSITIVE_KEYS.iter().any(|k| key.contains(k));
+    sensitive.then_some(key_start)
 }
 
 /// A Netscape cookie row has 7 tab-separated fields; the last is the value.
@@ -169,6 +191,12 @@ fn parse_separator(after: &str) -> Option<(usize, Option<char>)> {
     }
 }
 
+/// An unquoted "value" that is itself `key:`/`key=` is the next key of a
+/// chain, not a credential: leave it to be parsed as a key.
+fn is_key_awaiting_value(value: &str, quote: Option<char>) -> bool {
+    quote.is_none() && value[..value_len(value, None)].ends_with([':', '='])
+}
+
 /// Masks the value of each `key=value`, `key: value`, `key="value"` or
 /// `"key": "value"` pair whose key contains a [`SENSITIVE_KEYS`] entry.
 fn redact_pairs(line: &str) -> String {
@@ -183,7 +211,9 @@ fn redact_pairs(line: &str) -> String {
         let sensitive = SENSITIVE_KEYS.iter().any(|k| lower.contains(k));
         let sep = parse_separator(after);
         match (sensitive, sep) {
-            (true, Some((sep_len, quote))) if sep_len < after.len() => {
+            (true, Some((sep_len, quote)))
+                if sep_len < after.len() && !is_key_awaiting_value(&after[sep_len..], quote) =>
+            {
                 let (sep, value) = after.split_at(sep_len);
                 out.push_str(sep);
                 out.push_str(MASK);
@@ -331,6 +361,35 @@ mod tests {
         // a dangling key at end of stream is flushed
         assert_eq!(r.push("my token\n"), None);
         assert_eq!(r.finish().as_deref(), Some("my token\n"));
+    }
+
+    #[test]
+    fn a_stream_redactor_survives_blank_runs_and_the_line_budget() {
+        let run = |lines: Vec<String>| {
+            let mut r = StreamRedactor::default();
+            let mut out: Vec<String> = lines.iter().filter_map(|l| r.push(l)).collect();
+            out.extend(r.finish());
+            out.concat()
+        };
+        let mut blanks = vec!["\"password\":\n".to_string()];
+        blanks.extend(std::iter::repeat_n("\n".to_string(), 50));
+        blanks.push("\"dummy-value\"\n".to_string());
+        assert!(!run(blanks).contains("dummy-value"));
+
+        let mut keys: Vec<String> = std::iter::repeat_n("token:\n".to_string(), 20).collect();
+        keys.push("dummy-value\n".to_string());
+        assert!(!run(keys).contains("dummy-value"));
+    }
+
+    #[test]
+    fn a_stream_redactor_handles_multibyte_text() {
+        let mut r = StreamRedactor::default();
+        assert_eq!(
+            r.push("progress \u{1f980}\n").as_deref(),
+            Some("progress \u{1f980}\n")
+        );
+        assert_eq!(r.push("\u{e9}token\n"), None);
+        assert_eq!(r.finish().as_deref(), Some("\u{e9}token\n"));
     }
 
     #[test]
