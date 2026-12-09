@@ -71,8 +71,35 @@ impl SecurityConfig {
 /// Wrong-credential attempts allowed per client within [`LIMIT_WINDOW`].
 const MAX_FAILURES: u32 = 10;
 const LIMIT_WINDOW: Duration = Duration::from_secs(60);
-/// Name of the session cookie [`login`] sets.
-const SESSION_COOKIE: &str = "dbs_session";
+/// Most distinct clients the limiter tracks at once.
+const MAX_TRACKED: usize = 4096;
+
+/// Session cookie name for a `Host`: suffixed with its port, because
+/// cookies aren't port-scoped and two instances on one hostname would
+/// otherwise overwrite each other's session.
+fn session_cookie_name(host: &str) -> String {
+    match host.rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("dbs_session_{port}")
+        }
+        _ => "dbs_session".to_string(),
+    }
+}
+
+/// `true` iff `origin`'s host and port equal the request's `Host`.
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some(url) = url::Url::parse(origin).ok() else {
+        return false;
+    };
+    let Some(name) = url.host_str() else {
+        return false;
+    };
+    let authority = match url.port() {
+        Some(port) => format!("{name}:{port}"),
+        None => name.to_string(),
+    };
+    authority.eq_ignore_ascii_case(host.trim())
+}
 
 /// Brute-force guard: counts rejected credentials per client IP (one
 /// shared bucket when the peer address is unknown) in a fixed window.
@@ -88,9 +115,19 @@ impl FailureLimiter {
         matches!(self.map().get(&key), Some((n, t)) if *n >= MAX_FAILURES && t.elapsed() < LIMIT_WINDOW)
     }
 
+    /// Counts one failure. Expired entries are swept only when the table
+    /// is full; if it still is, new clients share the unknown-peer
+    /// bucket, so memory and per-failure work stay bounded.
     fn record(&self, key: Option<IpAddr>) {
         let mut map = self.map();
-        map.retain(|_, (_, t)| t.elapsed() < LIMIT_WINDOW);
+        if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
+            map.retain(|_, (_, t)| t.elapsed() < LIMIT_WINDOW);
+        }
+        let key = if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
+            None
+        } else {
+            key
+        };
         let entry = map.entry(key).or_insert((0, Instant::now()));
         entry.0 += 1;
     }
@@ -149,11 +186,11 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
 }
 
 /// The session cookie [`login`] set, if the request carries one.
-fn cookie_token(headers: &axum::http::HeaderMap) -> Option<String> {
+fn cookie_token(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == SESSION_COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
 }
 
@@ -172,11 +209,21 @@ fn json_error(status: StatusCode, detail: &str) -> Response {
 /// `POST /api/login`: behind the gate, so reaching it means the bearer
 /// token was valid. Sets an `HttpOnly`, `SameSite=Strict` session
 /// cookie so `EventSource`, `<img>` and download links authenticate
-/// without the token ever appearing in a URL. No-op without a token.
-pub async fn login(State(config): State<Arc<SecurityConfig>>) -> Response {
+/// without the token ever appearing in a URL. `Secure` when a TLS
+/// proxy says so (`X-Forwarded-Proto: https`). No-op without a token.
+pub async fn login(
+    State(config): State<Arc<SecurityConfig>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     if let Some(token) = config.token.as_deref() {
-        let cookie = format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict");
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        let name = session_cookie_name(host.unwrap_or(""));
+        let https = headers
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+        let secure = if https { "; Secure" } else { "" };
+        let cookie = format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict{secure}");
         if let Ok(value) = header::HeaderValue::from_str(&cookie) {
             response.headers_mut().insert(header::SET_COOKIE, value);
         }
@@ -206,29 +253,33 @@ pub async fn security_gate(
 
     let configured = config.token.as_deref();
     let bearer = bearer_token(request.headers());
-    let cookie = cookie_token(request.headers());
+    let cookie = cookie_token(request.headers(), &session_cookie_name(host));
     // Only the header proves the caller can set headers, which a
-    // cross-site request can't; a cookie is ambient, so it still faces
-    // the Origin check below.
+    // cross-site request can't; a cookie is ambient, so cookie-authed
+    // writes must be strictly same-origin (Origin == Host).
     let header_ok = token_matches(bearer.as_deref(), configured);
-    let authenticated = header_ok || token_matches(cookie.as_deref(), configured);
+    let cookie_ok = token_matches(cookie.as_deref(), configured);
+    let authenticated = header_ok || cookie_ok;
 
     if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     ) && !header_ok
     {
-        if let Some(origin) = request
+        let origin = request
             .headers()
             .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        {
-            if !origin_is_local(origin) {
-                return json_error(
-                    StatusCode::FORBIDDEN,
-                    "cross-origin requests are not allowed",
-                );
-            }
+            .and_then(|v| v.to_str().ok());
+        let allowed = if cookie_ok {
+            origin.is_some_and(|o| origin_matches_host(o, host))
+        } else {
+            origin.map_or(true, origin_is_local)
+        };
+        if !allowed {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "cross-origin requests are not allowed",
+            );
         }
     }
 
@@ -426,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn the_session_cookie_authenticates_a_get() {
         let req = get_api(
-            Some((header::COOKIE, "x=1; dbs_session=secret")),
+            Some((header::COOKIE, "x=1; dbs_session_8000=secret")),
             "/api/thing",
         );
         assert_eq!(status(secret_app(), req).await, StatusCode::OK);
@@ -439,10 +490,55 @@ mod tests {
             .uri("/api/thing")
             .header(header::HOST, "127.0.0.1:8000")
             .header(header::ORIGIN, "https://evil.example")
-            .header(header::COOKIE, "dbs_session=secret")
+            .header(header::COOKIE, "dbs_session_8000=secret")
             .body(Body::empty())
             .unwrap();
         assert_eq!(status(secret_app(), req).await, StatusCode::FORBIDDEN);
+    }
+
+    fn cookie_post(origin: Option<&str>) -> axum::http::Request<Body> {
+        let mut b = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/thing")
+            .header(header::HOST, "dbs.example.com:8000")
+            .header(header::COOKIE, "dbs_session_8000=secret");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cookie_authenticated_post_must_be_exactly_same_origin() {
+        let ok = cookie_post(Some("https://dbs.example.com:8000"));
+        assert_eq!(status(secret_app(), ok).await, StatusCode::OK);
+        // Another local port is not this origin.
+        let other_port = cookie_post(Some("http://dbs.example.com:9000"));
+        assert_eq!(
+            status(secret_app(), other_port).await,
+            StatusCode::FORBIDDEN
+        );
+        // A cookie write with no Origin at all is refused.
+        assert_eq!(
+            status(secret_app(), cookie_post(None)).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn the_session_cookie_is_namespaced_by_port() {
+        assert_eq!(session_cookie_name("localhost:8000"), "dbs_session_8000");
+        assert_eq!(session_cookie_name("[::1]:9"), "dbs_session_9");
+        assert_eq!(session_cookie_name("dbs.example.com"), "dbs_session");
+    }
+
+    #[test]
+    fn the_limiter_stays_bounded_under_many_clients() {
+        let limiter = FailureLimiter::default();
+        for i in 0..(MAX_TRACKED as u32 + 100) {
+            limiter.record(Some(IpAddr::from(i.to_be_bytes())));
+        }
+        assert!(limiter.map().len() <= MAX_TRACKED + 1); // + the shared overflow bucket
     }
 
     #[tokio::test]
@@ -450,15 +546,25 @@ mod tests {
         let router = Router::new()
             .route("/api/login", axum::routing::post(login))
             .with_state(Arc::new(SecurityConfig::new(Some("secret".into()))));
-        let req = axum::http::Request::builder()
-            .method(Method::POST)
-            .uri("/api/login")
-            .body(Body::empty())
-            .unwrap();
-        let res = router.oneshot(req).await.unwrap();
+        let req = |proto: Option<&str>| {
+            let mut b = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/login")
+                .header(header::HOST, "127.0.0.1:8000");
+            if let Some(p) = proto {
+                b = b.header("x-forwarded-proto", p);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        let res = router.clone().oneshot(req(None)).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("dbs_session_8000=secret"), "{cookie}");
         assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("Secure"));
+        let res = router.oneshot(req(Some("https"))).await.unwrap();
+        let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("; Secure"), "{cookie}");
     }
 
     #[tokio::test]

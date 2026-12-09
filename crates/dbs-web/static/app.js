@@ -29,11 +29,16 @@ const TOKEN_KEY = "dbs-token";
     localStorage.setItem(TOKEN_KEY, t);
     history.replaceState(null, "", location.pathname + location.search);
   }
+})();
+
+// Resolves once the session cookie is installed (or there is no token), so
+// nothing that needs it — EventSource, images, downloads — starts earlier.
+const loginReady = (async () => {
   const stored = localStorage.getItem(TOKEN_KEY);
-  if (stored) {
-    fetch("/api/login", { method: "POST", headers: { Authorization: "Bearer " + stored } })
-      .catch(() => {});
-  }
+  if (!stored) return;
+  try {
+    await fetch("/api/login", { method: "POST", headers: { Authorization: "Bearer " + stored } });
+  } catch (_) {}
 })();
 
 async function api(path, opts = {}) {
@@ -2221,7 +2226,9 @@ async function resumeIfRunning() {
 
 // --- boot ------------------------------------------------------------------
 
-loadMeta();
-loadDashboard();
-resumeIfRunning();
-resumeResearchIfRunning();
+loginReady.then(() => {
+  loadMeta();
+  loadDashboard();
+  resumeIfRunning();
+  resumeResearchIfRunning();
+});
