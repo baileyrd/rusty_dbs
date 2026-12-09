@@ -20,6 +20,7 @@ pub mod models;
 pub mod netns;
 pub mod notes_export;
 pub mod process;
+pub mod redact;
 pub mod registry;
 pub mod restore;
 pub mod run_stream;

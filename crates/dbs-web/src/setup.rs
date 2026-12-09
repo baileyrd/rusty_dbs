@@ -296,14 +296,19 @@ pub fn capture_login(
 
     let script_out = match spec.kind.as_str() {
         "browser_session" => target_path.to_path_buf(),
-        "browser_cookies" | "browser_storage_state" => std::env::temp_dir().join(format!(
-            "dbs-capture-{}-{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )),
+        "browser_cookies" | "browser_storage_state" => {
+            let dir = std::env::temp_dir().join(format!(
+                "dbs-capture-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            create_private_dir(&dir)
+                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            dir.join("state.json")
+        }
         other => return Err(format!("unsupported capture kind: {other:?}")),
     };
     let argv = capture_argv(python, spec, &script_out);
@@ -319,10 +324,13 @@ pub fn capture_login(
     }
 
     if spec.kind == "browser_session" {
+        restrict(target_path, 0o700);
         return Ok(());
     }
     let result = save_captured_state(&spec.kind, &script_out, target_path);
-    std::fs::remove_file(&script_out).ok();
+    if let Some(dir) = script_out.parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
     result?;
     emit(format!("Saved to {}.", target_path.display()));
     Ok(())
@@ -361,11 +369,53 @@ fn save_captured_state(kind: &str, script_out: &Path, target_path: &Path) -> Res
         _ => text,
     };
     if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent)
+        create_private_dir(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
     }
-    std::fs::write(target_path, contents)
+    write_private(target_path, &contents)
         .map_err(|e| format!("could not write {}: {e}", target_path.display()))
+}
+
+/// `chmod mode` on unix (best effort; a no-op elsewhere).
+fn restrict(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Creates `dir` (and parents) with mode 0700 on unix, so captured
+/// credentials are not listable by other local users.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// Writes `contents` to `path` as mode 0600 on unix, created that way
+/// (never briefly world-readable) and tightened if it already existed.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(contents.as_bytes())?;
+    restrict(path, 0o600);
+    Ok(())
 }
 
 /// `pip install playwright` through `python`.
@@ -443,7 +493,7 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
             .lines()
             .map_while(Result::ok)
         {
-            emit(line);
+            emit(dbs_core::redact::redact(&line).into_owned());
         }
     }
     let status = child
@@ -458,8 +508,8 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let reason = dbs_core::redact::redact(reason).into_owned();
     Err(StepFailure::Exit(status.code(), reason))
 }
 
@@ -553,8 +603,17 @@ pub fn to_netscape_cookies(cookies: &[serde_json::Value]) -> String {
 /// format [`extract_session_zip`] and the server's Import take. Entry
 /// names are relative to `dir`, with `/` separators.
 pub fn zip_dir(dir: &Path, out: &Path) -> Result<(), String> {
-    let file = std::fs::File::create(out)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600); // the zip holds a logged-in browser profile
+    }
+    let file = opts
+        .open(out)
         .map_err(|e| format!("could not create {}: {e}", out.display()))?;
+    restrict(out, 0o600);
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -828,6 +887,26 @@ mod tests {
         let path = dir.join("state.json");
         std::fs::write(&path, state.to_string()).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_capture_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dbs-perm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_out = dir.join("out.json");
+        std::fs::write(
+            &script_out,
+            r#"{"cookies":[{"name":"s","value":"v","domain":".x.com","path":"/","expires":-1,"secure":true}],"origins":[]}"#,
+        )
+        .unwrap();
+        let target = dir.join("captures").join("c.json");
+        save_captured_state("browser_storage_state", &script_out, &target).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(target.parent().unwrap()), 0o700);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -1,0 +1,186 @@
+//! Masks credentials in text bound for logs, job output or stored errors.
+//!
+//! Connectors and the browser-login script talk to sites with cookies and
+//! tokens; their stderr and error messages are echoed to the terminal, the
+//! web job log and the run's `error` column. [`redact`] is the one choke
+//! point those paths go through.
+
+use std::borrow::Cow;
+
+/// What a masked value is replaced with.
+pub const MASK: &str = "[redacted]";
+
+/// Key names (lowercase substrings) whose value is a credential.
+const SENSITIVE_KEYS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "session",
+    "cookie",
+    "authorization",
+    "client_secret",
+];
+
+/// Returns `text` with credential values replaced by [`MASK`]: Netscape
+/// cookie rows, `Cookie:`/`Authorization:` headers, `Bearer` tokens and
+/// `key=value` / `"key": "value"` pairs whose key names a credential.
+/// Borrows when nothing needed masking.
+pub fn redact(text: &str) -> Cow<'_, str> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        out.push_str(&redact_line(line));
+    }
+    if out == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(out)
+    }
+}
+
+fn redact_line(line: &str) -> Cow<'_, str> {
+    let (body, eol) = match line.strip_suffix('\n') {
+        Some(b) => (b, "\n"),
+        None => (line, ""),
+    };
+    if let Some(masked) = redact_cookie_row(body) {
+        return Cow::Owned(format!("{masked}{eol}"));
+    }
+    let masked = redact_pairs(&redact_headers(body));
+    if masked == body {
+        Cow::Borrowed(line)
+    } else {
+        Cow::Owned(format!("{masked}{eol}"))
+    }
+}
+
+/// A Netscape cookie row has 7 tab-separated fields; the last is the value.
+fn redact_cookie_row(line: &str) -> Option<String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != 7 || line.starts_with('#') && !line.starts_with("#HttpOnly_") {
+        return None;
+    }
+    Some(format!("{}\t{MASK}", fields[..6].join("\t")))
+}
+
+/// Masks everything after `Cookie:`, `Set-Cookie:`, `Authorization:` and
+/// the token after `Bearer `.
+fn redact_headers(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    for header in ["set-cookie:", "cookie:", "authorization:"] {
+        if let Some(i) = lower.find(header) {
+            return format!("{} {MASK}", &line[..i + header.len()]);
+        }
+    }
+    match lower.find("bearer ") {
+        Some(i) => {
+            let start = i + "bearer ".len();
+            let end = line[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .map_or(line.len(), |n| start + n);
+            format!("{}{MASK}{}", &line[..start], &line[end..])
+        }
+        None => line.to_string(),
+    }
+}
+
+/// Masks the value of each `key=value`, `key: value` or `"key": "value"`
+/// pair whose key contains a [`SENSITIVE_KEYS`] entry.
+fn redact_pairs(line: &str) -> String {
+    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let key_end = rest.find(|c: char| !is_key(c)).unwrap_or(rest.len());
+        let (key, after) = rest.split_at(key_end);
+        out.push_str(key);
+        let lower = key.to_ascii_lowercase();
+        let sensitive = SENSITIVE_KEYS.iter().any(|k| lower.contains(k));
+        let sep = after
+            .strip_prefix("\": \"")
+            .map(|v| ("\": \"", v))
+            .or_else(|| after.strip_prefix("\":\"").map(|v| ("\":\"", v)))
+            .or_else(|| after.strip_prefix('=').map(|v| ("=", v)))
+            .or_else(|| after.strip_prefix(": ").map(|v| (": ", v)));
+        match (sensitive, sep) {
+            (true, Some((sep, value))) if !value.is_empty() => {
+                let end = value
+                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\''))
+                    .unwrap_or(value.len());
+                out.push_str(sep);
+                out.push_str(MASK);
+                rest = &value[end..];
+            }
+            _ => {
+                let mut chars = after.chars();
+                match chars.next() {
+                    Some(c) => {
+                        out.push(c);
+                        rest = chars.as_str();
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_text_is_borrowed() {
+        assert!(matches!(redact("fetched 20 items\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn netscape_cookie_row_keeps_everything_but_the_value() {
+        let row = ".reddit.com\tTRUE\t/\tTRUE\t0\treddit_session\tabc123\n";
+        assert_eq!(
+            redact(row),
+            format!(".reddit.com\tTRUE\t/\tTRUE\t0\treddit_session\t{MASK}\n")
+        );
+    }
+
+    #[test]
+    fn comment_lines_in_a_cookie_file_survive() {
+        let header = "# Netscape HTTP Cookie File\n";
+        assert_eq!(redact(header), header);
+    }
+
+    #[test]
+    fn headers_are_masked() {
+        assert_eq!(redact("Cookie: a=1; b=2"), format!("Cookie: {MASK}"));
+        assert_eq!(
+            redact("> Authorization: Bearer xyz"),
+            format!("> Authorization: {MASK}")
+        );
+        assert_eq!(redact("got Bearer xyz ok"), format!("got Bearer {MASK} ok"));
+    }
+
+    #[test]
+    fn credential_pairs_are_masked_and_others_kept() {
+        assert_eq!(
+            redact("GET /x?limit=5&access_token=s3cr3t&after=t3_1"),
+            format!("GET /x?limit=5&access_token={MASK}&after=t3_1")
+        );
+        assert_eq!(
+            redact(r#"{"refresh_token": "abc", "name": "bob"}"#),
+            format!(r#"{{"refresh_token": "{MASK}", "name": "bob"}}"#)
+        );
+        assert_eq!(
+            redact("reddit_session=abc;"),
+            format!("reddit_session={MASK};")
+        );
+    }
+
+    #[test]
+    fn a_key_with_no_value_is_left_alone() {
+        assert_eq!(redact("missing token"), "missing token");
+        assert_eq!(redact("token="), "token=");
+    }
+}

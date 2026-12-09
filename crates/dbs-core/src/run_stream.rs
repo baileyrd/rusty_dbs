@@ -157,6 +157,7 @@ pub enum WireErrorKind {
 
 impl From<(WireErrorKind, String)> for ConnectorError {
     fn from((kind, message): (WireErrorKind, String)) -> Self {
+        let message = crate::redact::redact(&message).into_owned();
         match kind {
             WireErrorKind::Config => ConnectorError::Config(message),
             WireErrorKind::Auth => ConnectorError::Auth(message),

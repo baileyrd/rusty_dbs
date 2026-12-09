@@ -180,7 +180,8 @@ fn echo_lines(stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
             let mut out = std::io::stderr().lock();
-            let _ = out.write_all(&line);
+            let _ =
+                out.write_all(dbs_core::redact::redact(&String::from_utf8_lossy(&line)).as_bytes());
             let _ = out.flush();
             kept.append(&mut line);
         }
