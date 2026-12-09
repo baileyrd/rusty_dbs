@@ -350,9 +350,14 @@ pub fn run_connector_subprocess_with_progress(
 
     macro_rules! flush {
         ($cursor:expr) => {{
-            let result =
-                storage.upsert_items(source_id, run_id, &buffer, store_media, max_media_bytes)?;
-            storage.save_cursor(source_id, $cursor, result.max_updated_at.as_deref(), run_id)?;
+            let result = storage.commit_batch(
+                source_id,
+                run_id,
+                &buffer,
+                $cursor,
+                store_media,
+                max_media_bytes,
+            )?;
             stats.merge(&result);
             committed_any = true;
             buffer.clear();

@@ -82,7 +82,7 @@ pub fn commit_checkpoint(
         source_id,
         run_id,
         buffered_items,
-        &checkpoint.cursor,
+        Some(&checkpoint.cursor),
         store_media,
         max_media_bytes,
     )

@@ -497,7 +497,7 @@ impl Storage for SqliteStorage {
         source_id: i64,
         run_id: i64,
         items: &[PreparedItem],
-        cursor: &Cursor,
+        cursor: Option<&Cursor>,
         store_media: bool,
         max_media_bytes: u64,
     ) -> Result<BatchResult, DbsError> {
@@ -1084,8 +1084,9 @@ impl Storage for SqliteStorage {
 }
 
 impl SqliteStorage {
-    /// Shared body of `upsert_items`/`commit_batch`; `cursor` is saved in
-    /// the same transaction when given.
+    /// Shared body of `upsert_items`/`commit_batch`. `cursor` is `None` to
+    /// leave the cursor alone, or `Some(c)` to save `c` (itself possibly
+    /// `None`, which clears it) in the same transaction.
     fn upsert_in_tx(
         &mut self,
         source_id: i64,
@@ -1093,13 +1094,13 @@ impl SqliteStorage {
         items: &[PreparedItem],
         store_media: bool,
         max_media_bytes: u64,
-        cursor: Option<&Cursor>,
+        cursor: Option<Option<&Cursor>>,
     ) -> Result<BatchResult, DbsError> {
         let mut res = BatchResult::default();
         if items.is_empty() {
             // Nothing to batch: still advance the cursor.
             if let Some(c) = cursor {
-                save_cursor_on(&self.conn, &self.now(), source_id, Some(c), None, run_id)?;
+                save_cursor_on(&self.conn, &self.now(), source_id, c, None, run_id)?;
             }
             return Ok(res);
         }
@@ -1147,7 +1148,7 @@ impl SqliteStorage {
                 &tx,
                 &now,
                 source_id,
-                Some(c),
+                c,
                 res.max_updated_at.as_deref(),
                 run_id,
             )?;
@@ -2182,7 +2183,14 @@ mod tests {
             value: serde_json::json!({"after": "x"}),
         };
         let res = storage
-            .commit_batch(source.id, run_id, &[prepared("1", "h")], &cursor, false, 0)
+            .commit_batch(
+                source.id,
+                run_id,
+                &[prepared("1", "h")],
+                Some(&cursor),
+                false,
+                0,
+            )
             .unwrap();
         assert_eq!(res.created, 1);
         let (loaded, watermark) = storage.load_cursor(source.id).unwrap();
@@ -2208,7 +2216,14 @@ mod tests {
             value: serde_json::json!(1),
         };
         assert!(storage
-            .commit_batch(source.id, run_id, &[prepared("1", "h")], &cursor, false, 0)
+            .commit_batch(
+                source.id,
+                run_id,
+                &[prepared("1", "h")],
+                Some(&cursor),
+                false,
+                0
+            )
             .is_err());
         assert_eq!(storage.item_counts(source.id).unwrap(), (0, 0, 0));
         assert_eq!(storage.load_cursor(source.id).unwrap().0, None);
@@ -2225,7 +2240,7 @@ mod tests {
             value: serde_json::json!(2),
         };
         storage
-            .commit_batch(source.id, run_id, &[], &cursor, false, 0)
+            .commit_batch(source.id, run_id, &[], Some(&cursor), false, 0)
             .unwrap();
         assert_eq!(storage.load_cursor(source.id).unwrap().0, Some(cursor));
     }
