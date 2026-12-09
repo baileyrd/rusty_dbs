@@ -199,12 +199,14 @@ fn is_key_awaiting_value(value: &str, quote: Option<char>) -> bool {
     let Some(key) = word.strip_suffix([':', '=']).filter(|_| quote.is_none()) else {
         return false;
     };
-    let lower = key.to_ascii_lowercase();
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        && SENSITIVE_KEYS.iter().any(|k| lower.contains(k))
+    // Same notion of "key" as `redact_pairs`: the trailing run of key chars,
+    // so a dotted `auth.token:` chains like a plain `token:`.
+    let segment = key
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !segment.is_empty() && SENSITIVE_KEYS.iter().any(|k| segment.contains(k))
 }
 
 /// Masks the value of each `key=value`, `key: value`, `key="value"` or
@@ -419,6 +421,19 @@ mod tests {
             .collect();
         out.extend(r.finish());
         assert!(!out.concat().contains("ZHVtbXk"), "{out:?}");
+    }
+
+    #[test]
+    fn dotted_key_chains_are_masked_like_plain_ones() {
+        let text = "password:\nauth.token:\ndummy-value\n";
+        assert!(!redact(text).contains("dummy-value"));
+        let mut r = StreamRedactor::default();
+        let mut out: Vec<String> = text
+            .split_inclusive('\n')
+            .filter_map(|l| r.push(l))
+            .collect();
+        out.extend(r.finish());
+        assert!(!out.concat().contains("dummy-value"), "{out:?}");
     }
 
     #[test]
