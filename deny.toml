@@ -7,8 +7,6 @@ version = 2
 # Known, tracked gaps: each needs a major-version bump (follow-up cards).
 # Remove an entry as soon as its fix lands; do not add new ones lightly.
 ignore = [
-    # libsqlite3-sys via rusqlite 0.32: only exposed when opening an untrusted DB file.
-    "RUSTSEC-2026-0459",
     # chrono is unmaintained (no fix; migrate to jiff/time someday).
     "RUSTSEC-2026-0543",
 ]
