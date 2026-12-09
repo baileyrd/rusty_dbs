@@ -273,7 +273,7 @@ pub async fn security_gate(
         let allowed = if cookie_ok {
             origin.is_some_and(|o| origin_matches_host(o, host))
         } else {
-            origin.map_or(true, origin_is_local)
+            origin.is_none_or(origin_is_local)
         };
         if !allowed {
             return json_error(
