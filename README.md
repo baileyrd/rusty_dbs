@@ -33,7 +33,7 @@ Then sign in and run:
 ```bash
 # Reddit and YouTube need a logged-in browser session. Easiest: start the web
 # UI and use Sources > <source> > Log in; the session path is written to .env.
-cargo run -p dbs-cli -- serve
+cargo run -p dbs-cli -- serve --allow-setup
 # (headless host: `dbs capture <source>` on a desktop makes a file to Import)
 
 cargo run -p dbs-cli -- backup --all     # first run is full, later runs incremental
@@ -68,7 +68,7 @@ cargo run -p dbs-cli -- status
 cargo run -p dbs-cli -- items --limit 20
 
 # Optional local web UI (dashboard, setup wizard, browser-login capture)
-cargo run -p dbs-cli -- serve
+cargo run -p dbs-cli -- serve --allow-setup
 ```
 
 The `dbs` binary (`crates/dbs-cli`) is a thin renderer over `dbs-core`;
