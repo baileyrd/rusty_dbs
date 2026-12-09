@@ -22,15 +22,21 @@
 //!    role when configured), so this is the reference's actual CSRF
 //!    defense — not a separate issued-and-validated token.
 //! 3. **Bearer token**, once `--token` is configured: required on
-//!    every `/api` request (`Authorization: Bearer <token>` or a
-//!    `?token=` query parameter, for `EventSource`/download links that
-//!    can't set headers). The static SPA itself stays reachable
-//!    without one so it can load and prompt for the token.
+//!    every `/api` request: `Authorization: Bearer <token>`, or the
+//!    `HttpOnly` session cookie `POST /api/login` sets (for
+//!    `EventSource`/download links that can't set headers — never a
+//!    URL parameter, which would leak into logs, history and
+//!    `Referer`). Repeated wrong credentials get `429`. The static SPA
+//!    itself stays reachable without one so it can load and prompt for
+//!    the token.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
@@ -47,9 +53,47 @@ const LOCAL_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1", "testserver"];
 /// mirrors `dbs serve --token`; `None` means the DNS-rebinding Host
 /// check is strict (loopback only) and no `/api` request needs a
 /// token.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct SecurityConfig {
     pub token: Option<String>,
+    failures: FailureLimiter,
+}
+
+impl SecurityConfig {
+    pub fn new(token: Option<String>) -> Self {
+        Self {
+            token,
+            failures: FailureLimiter::default(),
+        }
+    }
+}
+
+/// Wrong-credential attempts allowed per client within [`LIMIT_WINDOW`].
+const MAX_FAILURES: u32 = 10;
+const LIMIT_WINDOW: Duration = Duration::from_secs(60);
+/// Name of the session cookie [`login`] sets.
+const SESSION_COOKIE: &str = "dbs_session";
+
+/// Brute-force guard: counts rejected credentials per client IP (one
+/// shared bucket when the peer address is unknown) in a fixed window.
+#[derive(Default)]
+struct FailureLimiter(Mutex<HashMap<Option<IpAddr>, (u32, Instant)>>);
+
+impl FailureLimiter {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<Option<IpAddr>, (u32, Instant)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_blocked(&self, key: Option<IpAddr>) -> bool {
+        matches!(self.map().get(&key), Some((n, t)) if *n >= MAX_FAILURES && t.elapsed() < LIMIT_WINDOW)
+    }
+
+    fn record(&self, key: Option<IpAddr>) {
+        let mut map = self.map();
+        map.retain(|_, (_, t)| t.elapsed() < LIMIT_WINDOW);
+        let entry = map.entry(key).or_insert((0, Instant::now()));
+        entry.0 += 1;
+    }
 }
 
 /// The `Host` header's hostname, local-ness per [`LOCAL_HOSTS`].
@@ -104,34 +148,40 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     Some(raw[7..].trim().to_string())
 }
 
-fn query_token(uri: &axum::http::Uri) -> Option<String> {
-    let query = uri.query()?;
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == "token")
-        .map(|(_, v)| v.into_owned())
+/// The session cookie [`login`] set, if the request carries one.
+fn cookie_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';')
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == SESSION_COOKIE)
+        .map(|(_, v)| v.to_string())
 }
 
-/// `true` iff `configured` is set and the request supplies it (as a
-/// bearer header, falling back to a `?token=` query parameter),
-/// matching exactly. `false` whenever no token is configured at all —
-/// mirrors the reference's `_token_ok`.
-fn token_ok(
-    headers: &axum::http::HeaderMap,
-    uri: &axum::http::Uri,
-    configured: Option<&str>,
-) -> bool {
-    let Some(configured) = configured else {
-        return false;
-    };
-    let supplied = bearer_token(headers).or_else(|| query_token(uri));
-    match supplied {
-        Some(supplied) if !supplied.is_empty() => constant_time_eq(&supplied, configured),
+/// `true` iff both are set, non-empty-supplied, and equal.
+fn token_matches(supplied: Option<&str>, configured: Option<&str>) -> bool {
+    match (supplied, configured) {
+        (Some(s), Some(c)) if !s.is_empty() => constant_time_eq(s, c),
         _ => false,
     }
 }
 
 fn json_error(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+/// `POST /api/login`: behind the gate, so reaching it means the bearer
+/// token was valid. Sets an `HttpOnly`, `SameSite=Strict` session
+/// cookie so `EventSource`, `<img>` and download links authenticate
+/// without the token ever appearing in a URL. No-op without a token.
+pub async fn login(State(config): State<Arc<SecurityConfig>>) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Some(token) = config.token.as_deref() {
+        let cookie = format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict");
+        if let Ok(value) = header::HeaderValue::from_str(&cookie) {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+    response
 }
 
 /// The security gate, as an [`axum::middleware::from_fn_with_state`]
@@ -154,12 +204,19 @@ pub async fn security_gate(
         );
     }
 
-    let authenticated = token_ok(request.headers(), request.uri(), config.token.as_deref());
+    let configured = config.token.as_deref();
+    let bearer = bearer_token(request.headers());
+    let cookie = cookie_token(request.headers());
+    // Only the header proves the caller can set headers, which a
+    // cross-site request can't; a cookie is ambient, so it still faces
+    // the Origin check below.
+    let header_ok = token_matches(bearer.as_deref(), configured);
+    let authenticated = header_ok || token_matches(cookie.as_deref(), configured);
 
     if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) && !authenticated
+    ) && !header_ok
     {
         if let Some(origin) = request
             .headers()
@@ -175,8 +232,20 @@ pub async fn security_gate(
         }
     }
 
-    if config.token.is_some() && request.uri().path().starts_with("/api") && !authenticated {
-        return json_error(StatusCode::UNAUTHORIZED, "missing or invalid token");
+    if configured.is_some() && request.uri().path().starts_with("/api") {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        if config.failures.is_blocked(peer) {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
+        }
+        if !authenticated {
+            if bearer.is_some() || cookie.is_some() {
+                config.failures.record(peer);
+            }
+            return json_error(StatusCode::UNAUTHORIZED, "missing or invalid token");
+        }
     }
 
     next.run(request).await
@@ -251,9 +320,7 @@ mod tests {
             .header(header::HOST, "dbs.example.com")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
+        let config = SecurityConfig::new(Some("secret".to_string()));
         assert_eq!(status(app(config), req).await, StatusCode::OK);
     }
 
@@ -308,9 +375,7 @@ mod tests {
             .header(header::HOST, "127.0.0.1:8000")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
+        let config = SecurityConfig::new(Some("secret".to_string()));
         assert_eq!(status(app(config), req).await, StatusCode::UNAUTHORIZED);
     }
 
@@ -322,9 +387,7 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer wrong")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
+        let config = SecurityConfig::new(Some("secret".to_string()));
         assert_eq!(status(app(config), req).await, StatusCode::UNAUTHORIZED);
     }
 
@@ -336,23 +399,88 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer secret")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
+        let config = SecurityConfig::new(Some("secret".to_string()));
         assert_eq!(status(app(config), req).await, StatusCode::OK);
     }
 
+    fn secret_app() -> Router {
+        app(SecurityConfig::new(Some("secret".to_string())))
+    }
+
+    fn get_api(extra: Option<(header::HeaderName, &str)>, uri: &str) -> axum::http::Request<Body> {
+        let mut b = axum::http::Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000");
+        if let Some((k, v)) = extra {
+            b = b.header(k, v);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
     #[tokio::test]
-    async fn an_api_request_with_the_token_as_a_query_param_succeeds() {
+    async fn the_token_as_a_query_param_is_rejected() {
+        let req = get_api(None, "/api/thing?token=secret");
+        assert_eq!(status(secret_app(), req).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_session_cookie_authenticates_a_get() {
+        let req = get_api(
+            Some((header::COOKIE, "x=1; dbs_session=secret")),
+            "/api/thing",
+        );
+        assert_eq!(status(secret_app(), req).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_cookie_authenticated_cross_origin_post_is_still_rejected() {
         let req = axum::http::Request::builder()
-            .uri("/api/thing?token=secret")
+            .method(Method::POST)
+            .uri("/api/thing")
             .header(header::HOST, "127.0.0.1:8000")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::COOKIE, "dbs_session=secret")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
-        assert_eq!(status(app(config), req).await, StatusCode::OK);
+        assert_eq!(status(secret_app(), req).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn login_sets_an_httponly_strict_cookie() {
+        let router = Router::new()
+            .route("/api/login", axum::routing::post(login))
+            .with_state(Arc::new(SecurityConfig::new(Some("secret".into()))));
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_tokens_are_rate_limited_even_for_the_right_one() {
+        let router = secret_app();
+        for _ in 0..MAX_FAILURES {
+            let req = get_api(Some((header::AUTHORIZATION, "Bearer nope")), "/api/thing");
+            assert_eq!(status(router.clone(), req).await, StatusCode::UNAUTHORIZED);
+        }
+        let req = get_api(Some((header::AUTHORIZATION, "Bearer secret")), "/api/thing");
+        assert_eq!(status(router, req).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn requests_with_no_credential_are_not_counted_as_failures() {
+        let router = secret_app();
+        for _ in 0..(MAX_FAILURES + 2) {
+            let req = get_api(None, "/api/thing");
+            assert_eq!(status(router.clone(), req).await, StatusCode::UNAUTHORIZED);
+        }
+        let req = get_api(Some((header::AUTHORIZATION, "Bearer secret")), "/api/thing");
+        assert_eq!(status(router, req).await, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -365,9 +493,7 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer secret")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
+        let config = SecurityConfig::new(Some("secret".to_string()));
         assert_eq!(status(app(config), req).await, StatusCode::OK);
     }
 
@@ -378,9 +504,7 @@ mod tests {
             .header(header::HOST, "127.0.0.1:8000")
             .body(Body::empty())
             .unwrap();
-        let config = SecurityConfig {
-            token: Some("secret".to_string()),
-        };
+        let config = SecurityConfig::new(Some("secret".to_string()));
         assert_eq!(status(app(config), req).await, StatusCode::OK);
     }
 

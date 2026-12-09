@@ -41,7 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 
 pub mod api;
@@ -150,7 +150,7 @@ pub struct ServeOptions {
 /// every `/api` request is unauthenticated (fine for the loopback-only
 /// default; refused at the `dbs serve` CLI layer otherwise).
 pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
-    let security_config = Arc::new(SecurityConfig { token });
+    let security_config = Arc::new(SecurityConfig::new(token));
     let job_manager = Arc::new(jobs::JobManager::new());
     #[cfg(feature = "research")]
     let research_job_manager = Arc::new(jobs::JobManager::new());
@@ -172,6 +172,10 @@ pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
         research_job_manager,
     };
     Router::new()
+        .route(
+            "/api/login",
+            post(auth::login).with_state(security_config.clone()),
+        )
         .route("/", get(index))
         .route("/static/:name", get(static_asset))
         .merge(api::router())
@@ -231,7 +235,11 @@ pub async fn serve(
         host
     };
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    axum::serve(listener, router(token, opts)).await
+    axum::serve(
+        listener,
+        router(token, opts).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
 /// `cargo test` on Windows prepends this crate's own build-output
@@ -273,7 +281,14 @@ pub(crate) fn sanitize_test_path() {
         let Some(path_var) = std::env::var_os("PATH") else {
             return;
         };
-        let filtered: Vec<_> = std::env::split_paths(&path_var)
+        let dirs: Vec<_> = std::env::split_paths(&path_var).collect();
+        // Nothing injected (every non-Windows run): leave the
+        // environment untouched.
+        if !dirs.contains(&own_output_dir) {
+            return;
+        }
+        let filtered: Vec<_> = dirs
+            .into_iter()
             .filter(|dir| dir != &own_output_dir)
             .collect();
         let Ok(joined) = std::env::join_paths(filtered) else {
@@ -2058,7 +2073,7 @@ mod tests {
         dir
     }
 
-    /// Points [`crate::setup::CAPTURE_PYTHON_ENV`] at a fake Python for
+    /// Points [`crate::setup::TEST_PYTHON`] at a fake Python for
     /// the whole test process, so capture tests never open a browser or
     /// install anything. "import playwright" succeeds; a capture prints
     /// a line and writes what the real script would: a profile directory
@@ -2088,9 +2103,7 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // SAFETY: runs once per process (inside `get_or_init`), and
-            // only capture tests read this variable.
-            unsafe { std::env::set_var(crate::setup::CAPTURE_PYTHON_ENV, &path) };
+            let _ = crate::setup::TEST_PYTHON.set(path.to_string_lossy().into_owned());
         });
     }
 

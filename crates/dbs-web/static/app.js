@@ -16,27 +16,25 @@ const el = (tag, props = {}, ...kids) => {
 };
 
 // --- auth token (dbs serve --token) -----------------------------------------
-// Picked up once from ?token=... (then scrubbed from the URL), stored locally,
-// attached to every api() call; URL-based consumers (EventSource, downloads)
-// carry it as a query parameter via withToken() since they can't set headers.
+// Picked up once from the URL fragment (#token=..., never sent to the server or
+// logged), stored locally and sent as a Bearer header on every api() call.
+// POST /api/login then trades it for an HttpOnly session cookie, which is what
+// authenticates URL-based consumers (EventSource, <img>, downloads) that can't
+// set headers — the token itself never appears in a request URL.
 
 const TOKEN_KEY = "dbs-token";
 (function pickupToken() {
-  const params = new URLSearchParams(location.search);
-  const t = params.get("token");
+  const t = new URLSearchParams(location.hash.slice(1)).get("token");
   if (t) {
     localStorage.setItem(TOKEN_KEY, t);
-    params.delete("token");
-    const qs = params.toString();
-    history.replaceState(null, "", location.pathname + (qs ? "?" + qs : ""));
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  const stored = localStorage.getItem(TOKEN_KEY);
+  if (stored) {
+    fetch("/api/login", { method: "POST", headers: { Authorization: "Bearer " + stored } })
+      .catch(() => {});
   }
 })();
-
-function withToken(path) {
-  const t = localStorage.getItem(TOKEN_KEY);
-  if (!t) return path;
-  return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(t);
-}
 
 async function api(path, opts = {}) {
   const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
@@ -661,7 +659,7 @@ function listTag(it) {
 // derives its thumbnail from the video id.
 function thumbUrl(it) {
   const derivable = it.type === "youtube" && it.url && /[?&]v=[\w-]{11}/.test(it.url);
-  return it.thumbnail || derivable ? withToken(`/api/thumb/${it.id}`) : null;
+  return it.thumbnail || derivable ? `/api/thumb/${it.id}` : null;
 }
 
 function itemCard(it) {
@@ -876,11 +874,11 @@ async function openItemDrawer(id) {
     item.media.forEach((m) => {
       const isImage = m.has_data && (m.mime || "").startsWith("image/");
       if (isImage) {
-        mediaBox.append(el("img", { src: withToken(`/api/media/${m.id}`), alt: m.filename || "", className: "media-thumb" }));
+        mediaBox.append(el("img", { src: `/api/media/${m.id}`, alt: m.filename || "", className: "media-thumb" }));
       } else {
         const label = `${m.filename || m.kind} (${m.byte_size != null ? fmtBytes(m.byte_size) : "not stored"})`;
         mediaBox.append(m.has_data
-          ? el("a", { href: withToken(`/api/media/${m.id}`), textContent: label })
+          ? el("a", { href: `/api/media/${m.id}`, textContent: label })
           : el("span", { className: "tag", textContent: label }));
       }
     });
@@ -1322,7 +1320,7 @@ function streamSetup(jobId, title) {
   $("#setup-log-title").textContent = title;
   log.textContent = "";
   card.classList.remove("hidden");
-  setupES = new EventSource(withToken(`/api/setup/${jobId}/stream`));
+  setupES = new EventSource(`/api/setup/${jobId}/stream`);
   setupES.onmessage = (m) => {
     const { line } = JSON.parse(m.data);
     log.textContent += line + "\n";
@@ -1799,7 +1797,7 @@ $("#export-form").addEventListener("submit", (e) => {
   if ($("#export-deleted").checked) qs.set("include_deleted", "true");
   if ($("#export-revisions").checked) qs.set("include_revisions", "true");
   if ($("#export-noraw").checked) qs.set("no_raw", "true");
-  window.location.assign(withToken("/api/export?" + qs.toString()));
+  window.location.assign("/api/export?" + qs.toString());
 });
 
 $("#notes-export-form").addEventListener("submit", async (e) => {
@@ -1958,7 +1956,7 @@ function openResearchProgress(job) {
   log.textContent = "";
   panel.classList.remove("hidden");
 
-  researchES = new EventSource(withToken(`/api/research/${job.id}/stream`));
+  researchES = new EventSource(`/api/research/${job.id}/stream`);
   researchES.onmessage = (m) => {
     const { line } = JSON.parse(m.data);
     log.textContent += line + "\n";
@@ -1970,7 +1968,7 @@ function openResearchProgress(job) {
     const snap = JSON.parse(m.data);
     if (snap.status === "done" && snap.result) {
       $("#research-report").textContent = snap.result.report;
-      $("#research-download").href = withToken(`/api/research/${snap.id}/report`);
+      $("#research-download").href = `/api/research/${snap.id}/report`;
       $("#research-result").classList.remove("hidden");
       toast(`Research complete — ${snap.result.indexed}/${snap.result.total} videos indexed.`, "ok");
     } else {
@@ -2111,7 +2109,7 @@ function openProgress(job) {
   renderProgressClock();
   progressTicker = setInterval(renderProgressClock, 1000);
 
-  activeES = new EventSource(withToken(`/api/backup/${job.id}/stream`));
+  activeES = new EventSource(`/api/backup/${job.id}/stream`);
   activeES.onmessage = (m) => {
     const ev = JSON.parse(m.data);
     if (ev.source_total) total = ev.source_total;

@@ -10,6 +10,19 @@ yet, so everything so far is under Unreleased.
 
 ## [Unreleased]
 
+### Security
+- **`dbs serve` auth hardening.** `?token=` is no longer accepted in any
+  URL: `POST /api/login` trades the bearer token for an `HttpOnly`,
+  `SameSite=Strict` session cookie that authenticates `EventSource`,
+  images and downloads (the UI now reads `#token=` from the URL
+  fragment). Wrong credentials are rate-limited (10 per minute per
+  client, then `429`). A non-loopback bind now needs `--insecure-http`
+  as well as a token, since the server speaks plain HTTP. The token can
+  come from `$DBS_TOKEN` or `--token-file` (`--token` shows in `ps`).
+- `dbs-web` no longer calls `set_var` outside a Windows-only test
+  workaround, and a panicked job thread no longer poisons job state for
+  every later request.
+
 ### Changed
 - **Default build is the backup path only.** Workspace `default-members`
   now cover core, CLI, web and the Raindrop/Reddit/YouTube connectors;

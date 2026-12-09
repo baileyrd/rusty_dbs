@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, State};
@@ -50,6 +50,14 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
+
+/// Locks `m`, recovering the data if a panicking holder poisoned it.
+/// Job state is plain data (status, buffered events), so it stays
+/// consistent after a panic; one crashed job thread must not cascade
+/// into every later request.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const MAX_BUFFERED_EVENTS: usize = 1000;
 const MAX_FINISHED_JOBS: usize = 20;
@@ -168,7 +176,7 @@ impl Job {
     }
 
     pub fn status(&self) -> JobStatus {
-        self.state.lock().unwrap().status
+        lock(&self.state).status
     }
 
     /// Broadcasts one progress event to every live subscriber and
@@ -178,7 +186,7 @@ impl Job {
     /// has finished (a work closure that emits after returning would
     /// otherwise "corrupt" an already-closed stream).
     pub fn emit(&self, event: Value) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if state.status != JobStatus::Running {
             return;
         }
@@ -194,11 +202,11 @@ impl Job {
     }
 
     pub fn record_result(&self, result: Value) {
-        self.state.lock().unwrap().results.push(result);
+        lock(&self.state).results.push(result);
     }
 
     fn finish(&self, outcome: Result<(), String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         match outcome {
             Ok(()) => state.status = JobStatus::Done,
             Err(e) => {
@@ -211,7 +219,7 @@ impl Job {
     }
 
     pub fn snapshot(&self) -> JobSnapshot {
-        let state = self.state.lock().unwrap();
+        let state = lock(&self.state);
         JobSnapshot {
             id: self.id,
             spec: self.spec.clone(),
@@ -254,7 +262,7 @@ impl Job {
                 // broadcast subscribe so no event emitted concurrently
                 // can be missed (subscribed too late) or delivered
                 // twice (subscribed too early, then also replayed).
-                let state = job.state.lock().unwrap();
+                let state = lock(&job.state);
                 let buffered = state.events.clone();
                 let live_rx = (state.status == JobStatus::Running).then(|| job.tx.subscribe());
                 (buffered, live_rx)
@@ -338,7 +346,7 @@ impl JobManager {
     where
         F: FnOnce(Arc<Job>) -> Result<(), String> + Send + 'static,
     {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if let Some(current) = inner.current.and_then(|id| inner.by_id.get(&id)) {
             if current.status() == JobStatus::Running {
                 return Err(JobAlreadyRunning);
@@ -390,7 +398,7 @@ impl JobManager {
     /// token is set; the job itself decides when it's safe to notice).
     /// `true` iff `job_id` names a currently-running job.
     pub fn cancel(&self, job_id: u64) -> bool {
-        match self.inner.lock().unwrap().by_id.get(&job_id) {
+        match lock(&self.inner).by_id.get(&job_id) {
             Some(job) if job.status() == JobStatus::Running => {
                 job.cancel.cancel();
                 true
@@ -400,11 +408,11 @@ impl JobManager {
     }
 
     pub fn get(&self, job_id: u64) -> Option<Arc<Job>> {
-        self.inner.lock().unwrap().by_id.get(&job_id).cloned()
+        lock(&self.inner).by_id.get(&job_id).cloned()
     }
 
     pub fn current(&self) -> Option<Arc<Job>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = lock(&self.inner);
         inner.current.and_then(|id| inner.by_id.get(&id).cloned())
     }
 }

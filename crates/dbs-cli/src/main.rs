@@ -336,9 +336,18 @@ enum Command {
         #[arg(long)]
         no_setup: bool,
         /// Require this bearer token on every API call. Mandatory when
-        /// binding to a non-localhost address.
-        #[arg(long)]
+        /// binding to a non-localhost address. Visible in `ps` when
+        /// passed here: prefer $DBS_TOKEN or --token-file.
+        #[arg(long, env = "DBS_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Read the bearer token from this file (first line, trimmed).
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+        /// Allow binding a non-loopback address, where the token travels
+        /// in plain HTTP. Prefer binding 127.0.0.1 behind a TLS reverse
+        /// proxy.
+        #[arg(long)]
+        insecure_http: bool,
         /// Run backups automatically while the server is up.
         #[arg(long, conflicts_with = "no_schedule")]
         schedule: bool,
@@ -563,6 +572,8 @@ fn main() {
             allow_setup,
             no_setup,
             token,
+            token_file,
+            insecure_http,
             schedule,
             no_schedule: _,
         } => cmd_serve(
@@ -570,7 +581,11 @@ fn main() {
             host,
             port,
             allow_setup && !no_setup,
-            token,
+            ServeAuth {
+                token,
+                token_file,
+                insecure_http,
+            },
             schedule,
         ),
         Command::Capture { target, out } => cmd_capture(&cli.config, &target, out),
@@ -2540,20 +2555,70 @@ fn is_local_host(host: &str) -> bool {
 /// `cmd_*` function — and hands it to [`dbs_web::serve`] via
 /// [`dbs_web::ServeOptions`] (issue #170) so the `/api` layer has real
 /// `Config`/`Storage` access instead of running against nothing.
+/// `dbs serve`'s auth-related flags.
+struct ServeAuth {
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    insecure_http: bool,
+}
+
+/// The effective token (flag/env, or the first line of `--token-file`),
+/// refusing an empty one.
+fn resolve_token(auth: &ServeAuth) -> Result<Option<String>, String> {
+    let token = match &auth.token_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read --token-file {}: {e}", path.display()))?;
+            Some(raw.lines().next().unwrap_or("").trim().to_string())
+        }
+        None => auth.token.clone(),
+    };
+    match token {
+        Some(t) if t.is_empty() => Err("the token is empty".to_string()),
+        t => Ok(t),
+    }
+}
+
+/// Refuses a non-loopback bind without a token, or with one but no
+/// explicit `--insecure-http` (the server speaks plain HTTP only).
+fn check_bind(host: &str, token: Option<&str>, insecure_http: bool) -> Result<(), String> {
+    if is_local_host(host) {
+        return Ok(());
+    }
+    if token.is_none() {
+        return Err(format!(
+            "Refusing to bind to {host} without a token: the API is otherwise unauthenticated \
+             (it can read your backups and write secrets).\nBind to 127.0.0.1 (the default), or \
+             set $DBS_TOKEN / --token-file."
+        ));
+    }
+    if !insecure_http {
+        return Err(format!(
+            "Refusing to bind to {host}: the server speaks plain HTTP, so the token and your \
+             data would cross the network in the clear.\nBind 127.0.0.1 behind a TLS reverse \
+             proxy, or pass --insecure-http to accept that risk."
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_serve(
     config_path: &Path,
     host: String,
     port: u16,
     allow_setup: bool,
-    token: Option<String>,
+    auth: ServeAuth,
     schedule: bool,
 ) -> i32 {
-    if !is_local_host(&host) && token.is_none() {
-        eprintln!(
-            "Refusing to bind to {host} without --token: the API is otherwise unauthenticated \
-             (it can read your backups and write secrets).\nBind to 127.0.0.1 (the default), or \
-             pass --token <secret>."
-        );
+    let token = match resolve_token(&auth) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("dbs serve: {e}");
+            return CONFIG_ERROR_EXIT_CODE;
+        }
+    };
+    if let Err(e) = check_bind(&host, token.as_deref(), auth.insecure_http) {
+        eprintln!("{e}");
         return CONFIG_ERROR_EXIT_CODE;
     }
     let cfg = match load_config(config_path) {
@@ -2931,5 +2996,37 @@ mod serve_tests {
         for host in ["0.0.0.0", "192.168.1.5", "example.com", "10.0.0.1"] {
             assert!(!is_local_host(host), "{host:?} should not be local");
         }
+    }
+
+    #[test]
+    fn check_bind_requires_a_token_and_insecure_http_off_loopback() {
+        assert!(check_bind("127.0.0.1", None, false).is_ok());
+        assert!(check_bind("0.0.0.0", None, true).is_err());
+        assert!(check_bind("0.0.0.0", Some("t"), false).is_err());
+        assert!(check_bind("0.0.0.0", Some("t"), true).is_ok());
+    }
+
+    #[test]
+    fn resolve_token_reads_the_first_line_of_a_file_and_rejects_empty() {
+        let dir = std::env::temp_dir().join(format!("dbs-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t");
+        let auth = |token: Option<&str>, f: bool| ServeAuth {
+            token: token.map(str::to_string),
+            token_file: f.then(|| file.clone()),
+            insecure_http: false,
+        };
+        std::fs::write(&file, "secret\nignored\n").unwrap();
+        assert_eq!(resolve_token(&auth(None, true)), Ok(Some("secret".into())));
+        std::fs::write(&file, "\n").unwrap();
+        assert!(resolve_token(&auth(None, true)).is_err());
+        assert!(resolve_token(&auth(Some(""), false)).is_err());
+        assert_eq!(resolve_token(&auth(None, false)), Ok(None));
+        assert!(resolve_token(&ServeAuth {
+            token_file: Some(dir.join("missing")),
+            ..auth(None, false)
+        })
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,7 @@
 //! Integration tests for `dbs serve` (issues #75 flag wiring, #79 web
 //! app skeleton, #81 auth gate).
 //!
-//! Every accepted bind — loopback, or non-loopback with `--token` now
+//! Every accepted bind — loopback, or non-loopback with `--token --insecure-http` now
 //! that the auth gate (#81) actually enforces it — spawns the real
 //! binary, polls the port until it answers, checks a real HTTP
 //! response, then kills the child. The off-localhost-without-token
@@ -260,11 +260,30 @@ fn binding_off_localhost_without_a_token_is_refused() {
 }
 
 #[test]
+fn binding_off_localhost_with_a_token_but_without_insecure_http_is_refused() {
+    let output = Command::new(dbs_bin())
+        .args(["serve", "--host", "0.0.0.0", "--token", "secret"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--insecure-http"), "{stderr}");
+}
+
+#[test]
 fn binding_off_localhost_with_a_token_is_actually_served_and_the_token_is_enforced() {
     let mut server = Server::start(
         "token-enforced",
         18127,
-        &["--host", "0.0.0.0", "--port", "18127", "--token", "secret"],
+        &[
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "18127",
+            "--token",
+            "secret",
+            "--insecure-http",
+        ],
     );
 
     // The static frontend stays reachable without the token...

@@ -88,9 +88,18 @@ fn playwright_importable(python: &str) -> bool {
 /// `PATH`.
 pub const CAPTURE_PYTHON_ENV: &str = "DBS_CAPTURE_PYTHON";
 
+/// Test-only stand-in for [`CAPTURE_PYTHON_ENV`], so tests never mutate
+/// the process environment (`set_var` is unsound under threads).
+#[cfg(test)]
+pub(crate) static TEST_PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// The Python to run login capture with: [`CAPTURE_PYTHON_ENV`] if set,
 /// else the one on `PATH`.
 fn capture_python() -> Option<String> {
+    #[cfg(test)]
+    if let Some(p) = TEST_PYTHON.get() {
+        return Some(p.clone());
+    }
     std::env::var(CAPTURE_PYTHON_ENV)
         .ok()
         .filter(|p| !p.trim().is_empty())
