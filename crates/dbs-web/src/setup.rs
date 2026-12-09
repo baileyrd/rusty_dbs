@@ -417,17 +417,32 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// in place. Errors propagate; nothing is left behind on failure.
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let result = opts
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(contents.as_bytes()))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            // Someone else's file: leave it alone and pick another name.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    // Only this call's own file is cleaned up, and only once it exists.
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         std::fs::remove_file(&tmp).ok();
@@ -904,6 +919,24 @@ mod tests {
         let path = dir.join("state.json");
         std::fs::write(&path, state.to_string()).unwrap();
         path
+    }
+
+    #[test]
+    fn a_failed_private_write_leaves_other_files_and_its_own_temp_behind_no_trace() {
+        let dir = std::env::temp_dir().join(format!("dbs-wp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bystander = dir.join(format!("c.tmp-{}-0", std::process::id()));
+        std::fs::write(&bystander, "keep me").unwrap();
+        let target = dir.join("c");
+        std::fs::create_dir(&target).unwrap(); // rename onto a directory fails
+        assert!(write_private(&target, "secret").is_err());
+        assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "keep me");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}"); // bystander + target dir only
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
