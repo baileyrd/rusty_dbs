@@ -17,30 +17,22 @@ Recent changes: [`RELEASE_NOTES.md`](./RELEASE_NOTES.md); older history is in
 
 ```bash
 cargo build --workspace            # dbs + the connector binaries
+export PATH="$PWD/target/debug:$PATH"   # connectors are found on PATH (or set connectors_dir in dbs.toml)
 cargo run -p dbs-cli -- init       # writes dbs.toml, .env.example, the DB
 cp .env.example .env
 ```
 
-Add the three sources to `dbs.toml` (secrets never go in this file):
-
-```toml
-[sources.raindrop]
-type = "raindrop"
-token_env = "RAINDROP_TOKEN"      # token from raindrop.io > Settings > Integrations
-
-[sources.reddit]
-type = "reddit"                   # browser login; needs Python 3 + Playwright
-
-[sources.youtube]
-type = "youtube"                  # needs yt-dlp; cookies for private playlists
-```
+`dbs.toml` already has an active `[sources.raindrop]` block (set
+`RAINDROP_TOKEN` in `.env`; the token is under raindrop.io > Settings >
+Integrations). Uncomment the `[sources.reddit]` and `[sources.youtube]` blocks
+that `init` wrote next to it. Reddit needs Python 3 + Playwright for its browser
+login; YouTube needs yt-dlp. Secrets never go in `dbs.toml`.
 
 Then sign in and run:
 
 ```bash
 # Reddit and YouTube need a logged-in browser session. Easiest: start the web
-# UI, open Sources > <source> > Log in; the session is stored owner-only
-# (0700/0600) and its path written to .env.
+# UI and use Sources > <source> > Log in; the session path is written to .env.
 cargo run -p dbs-cli -- serve
 # (headless host: `dbs capture <source>` on a desktop makes a file to Import)
 
@@ -48,9 +40,10 @@ cargo run -p dbs-cli -- backup --all     # first run is full, later runs increme
 cargo run -p dbs-cli -- status
 ```
 
-Only metadata and links are stored unless a source opts into media download.
-Run `dbs connectors describe <type>` for each source's options. Reddit's
-saved listing stops at about 1,000 items.
+Captured sessions are credentials for your accounts: keep them out of version
+control and restrict access to the directory yourself. Run
+`dbs connectors describe <type>` for each source's options. Reddit's saved
+listing stops at about 1,000 items.
 
 ## Getting started
 
