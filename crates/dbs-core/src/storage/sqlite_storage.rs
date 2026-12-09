@@ -487,52 +487,28 @@ impl Storage for SqliteStorage {
         store_media: bool,
         max_media_bytes: u64,
     ) -> Result<BatchResult, DbsError> {
-        let mut res = BatchResult::default();
-        if items.is_empty() {
-            return Ok(res);
-        }
-        let now = self.now();
-        let external_ids: Vec<&str> = items.iter().map(|it| it.external_id.as_str()).collect();
-        let mut existing = self.existing_index(source_id, &external_ids)?;
+        self.upsert_in_tx(source_id, run_id, items, store_media, max_media_bytes, None)
+    }
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| storage_err("failed to begin upsert_items transaction", e))?;
-        for it in items {
-            track_watermark(&mut res, it.item_updated_at.as_deref());
-            match existing.remove(&it.external_id) {
-                None => {
-                    let inserted = insert_item(
-                        &tx,
-                        source_id,
-                        run_id,
-                        it,
-                        &now,
-                        &mut res,
-                        store_media,
-                        max_media_bytes,
-                    )?;
-                    existing.insert(it.external_id.clone(), inserted);
-                }
-                Some(ex) => {
-                    let updated = update_item(
-                        &tx,
-                        run_id,
-                        &ex,
-                        it,
-                        &now,
-                        &mut res,
-                        store_media,
-                        max_media_bytes,
-                    )?;
-                    existing.insert(it.external_id.clone(), updated);
-                }
-            }
-        }
-        tx.commit()
-            .map_err(|e| storage_err("failed to commit upsert_items transaction", e))?;
-        Ok(res)
+    /// Upserts the batch and saves the cursor in ONE transaction: a crash
+    /// can never leave the cursor ahead of (or behind) its batch.
+    fn commit_batch(
+        &mut self,
+        source_id: i64,
+        run_id: i64,
+        items: &[PreparedItem],
+        cursor: &Cursor,
+        store_media: bool,
+        max_media_bytes: u64,
+    ) -> Result<BatchResult, DbsError> {
+        self.upsert_in_tx(
+            source_id,
+            run_id,
+            items,
+            store_media,
+            max_media_bytes,
+            Some(cursor),
+        )
     }
 
     fn soft_delete_missing(
@@ -670,28 +646,14 @@ impl Storage for SqliteStorage {
         watermark: Option<&str>,
         run_id: i64,
     ) -> Result<(), DbsError> {
-        let now = self.now();
-        let cursor_json = cursor
-            .map(|c| serde_json::to_string(&c.value))
-            .transpose()
-            .map_err(|e| DbsError::Storage(format!("failed to encode cursor: {e}")))?;
-        self.conn
-            .execute(
-                "INSERT INTO sync_state(source_id, cursor_json, watermark, run_count, updated_at, updated_run_id)
-                 VALUES (?1, ?2, ?3, COALESCE((SELECT run_count FROM sync_state WHERE source_id=?1), 0), ?4, ?5)
-                 ON CONFLICT(source_id) DO UPDATE SET
-                     cursor_json=excluded.cursor_json,
-                     watermark=CASE
-                         WHEN excluded.watermark IS NULL THEN sync_state.watermark
-                         WHEN sync_state.watermark IS NULL THEN excluded.watermark
-                         WHEN excluded.watermark > sync_state.watermark THEN excluded.watermark
-                         ELSE sync_state.watermark END,
-                     updated_at=excluded.updated_at,
-                     updated_run_id=excluded.updated_run_id",
-                params![source_id, cursor_json, watermark, now, run_id],
-            )
-            .map_err(|e| storage_err("failed to save cursor", e))?;
-        Ok(())
+        save_cursor_on(
+            &self.conn,
+            &self.now(),
+            source_id,
+            cursor,
+            watermark,
+            run_id,
+        )
     }
 
     fn load_cursor(
@@ -1122,6 +1084,79 @@ impl Storage for SqliteStorage {
 }
 
 impl SqliteStorage {
+    /// Shared body of `upsert_items`/`commit_batch`; `cursor` is saved in
+    /// the same transaction when given.
+    fn upsert_in_tx(
+        &mut self,
+        source_id: i64,
+        run_id: i64,
+        items: &[PreparedItem],
+        store_media: bool,
+        max_media_bytes: u64,
+        cursor: Option<&Cursor>,
+    ) -> Result<BatchResult, DbsError> {
+        let mut res = BatchResult::default();
+        if items.is_empty() {
+            // Nothing to batch: still advance the cursor.
+            if let Some(c) = cursor {
+                save_cursor_on(&self.conn, &self.now(), source_id, Some(c), None, run_id)?;
+            }
+            return Ok(res);
+        }
+        let now = self.now();
+        let external_ids: Vec<&str> = items.iter().map(|it| it.external_id.as_str()).collect();
+        let mut existing = self.existing_index(source_id, &external_ids)?;
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| storage_err("failed to begin upsert_items transaction", e))?;
+        for it in items {
+            track_watermark(&mut res, it.item_updated_at.as_deref());
+            match existing.remove(&it.external_id) {
+                None => {
+                    let inserted = insert_item(
+                        &tx,
+                        source_id,
+                        run_id,
+                        it,
+                        &now,
+                        &mut res,
+                        store_media,
+                        max_media_bytes,
+                    )?;
+                    existing.insert(it.external_id.clone(), inserted);
+                }
+                Some(ex) => {
+                    let updated = update_item(
+                        &tx,
+                        run_id,
+                        &ex,
+                        it,
+                        &now,
+                        &mut res,
+                        store_media,
+                        max_media_bytes,
+                    )?;
+                    existing.insert(it.external_id.clone(), updated);
+                }
+            }
+        }
+        if let Some(c) = cursor {
+            save_cursor_on(
+                &tx,
+                &now,
+                source_id,
+                Some(c),
+                res.max_updated_at.as_deref(),
+                run_id,
+            )?;
+        }
+        tx.commit()
+            .map_err(|e| storage_err("failed to commit upsert_items transaction", e))?;
+        Ok(res)
+    }
+
     /// Milliseconds from the run's `started_at` to `finished_at`, or
     /// `None` if the start is missing/unparseable — mirrors the
     /// reference's `_run_duration_ms` (derived from stored timestamps so
@@ -1921,6 +1956,38 @@ fn resolve_supplied_media(
     (Some(data.to_vec()), Some(size), Some(sha))
 }
 
+/// Upserts `sync_state` (cursor + monotonic watermark) on `conn`, which may
+/// be an open transaction.
+fn save_cursor_on(
+    conn: &Connection,
+    now: &str,
+    source_id: i64,
+    cursor: Option<&Cursor>,
+    watermark: Option<&str>,
+    run_id: i64,
+) -> Result<(), DbsError> {
+    let cursor_json = cursor
+        .map(|c| serde_json::to_string(&c.value))
+        .transpose()
+        .map_err(|e| DbsError::Storage(format!("failed to encode cursor: {e}")))?;
+    conn.execute(
+        "INSERT INTO sync_state(source_id, cursor_json, watermark, run_count, updated_at, updated_run_id)
+         VALUES (?1, ?2, ?3, COALESCE((SELECT run_count FROM sync_state WHERE source_id=?1), 0), ?4, ?5)
+         ON CONFLICT(source_id) DO UPDATE SET
+             cursor_json=excluded.cursor_json,
+             watermark=CASE
+                 WHEN excluded.watermark IS NULL THEN sync_state.watermark
+                 WHEN sync_state.watermark IS NULL THEN excluded.watermark
+                 WHEN excluded.watermark > sync_state.watermark THEN excluded.watermark
+                 ELSE sync_state.watermark END,
+             updated_at=excluded.updated_at,
+             updated_run_id=excluded.updated_run_id",
+        params![source_id, cursor_json, watermark, now, run_id],
+    )
+    .map_err(|e| storage_err("failed to save cursor", e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2102,6 +2169,65 @@ mod tests {
 
         let (_, watermark) = storage.load_cursor(source.id).unwrap();
         assert_eq!(watermark, parse_iso(Some("2026-01-05T00:00:00Z")));
+    }
+
+    #[test]
+    fn commit_batch_saves_items_and_cursor_together() {
+        let mut storage = open();
+        let source = storage.upsert_source("a", "t", "p", "{}", 1).unwrap();
+        let run_id = storage
+            .begin_run(source.id, "p", "incremental", None)
+            .unwrap();
+        let cursor = Cursor {
+            value: serde_json::json!({"after": "x"}),
+        };
+        let res = storage
+            .commit_batch(source.id, run_id, &[prepared("1", "h")], &cursor, false, 0)
+            .unwrap();
+        assert_eq!(res.created, 1);
+        let (loaded, watermark) = storage.load_cursor(source.id).unwrap();
+        assert_eq!(loaded, Some(cursor));
+        assert_eq!(watermark, parse_iso(Some("2026-01-02T00:00:00Z")));
+    }
+
+    #[test]
+    fn commit_batch_rolls_back_items_when_the_cursor_save_fails() {
+        let mut storage = open();
+        let source = storage.upsert_source("a", "t", "p", "{}", 1).unwrap();
+        let run_id = storage
+            .begin_run(source.id, "p", "incremental", None)
+            .unwrap();
+        storage
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_cursor BEFORE INSERT ON sync_state
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let cursor = Cursor {
+            value: serde_json::json!(1),
+        };
+        assert!(storage
+            .commit_batch(source.id, run_id, &[prepared("1", "h")], &cursor, false, 0)
+            .is_err());
+        assert_eq!(storage.item_counts(source.id).unwrap(), (0, 0, 0));
+        assert_eq!(storage.load_cursor(source.id).unwrap().0, None);
+    }
+
+    #[test]
+    fn commit_batch_with_no_items_still_advances_the_cursor() {
+        let mut storage = open();
+        let source = storage.upsert_source("a", "t", "p", "{}", 1).unwrap();
+        let run_id = storage
+            .begin_run(source.id, "p", "incremental", None)
+            .unwrap();
+        let cursor = Cursor {
+            value: serde_json::json!(2),
+        };
+        storage
+            .commit_batch(source.id, run_id, &[], &cursor, false, 0)
+            .unwrap();
+        assert_eq!(storage.load_cursor(source.id).unwrap().0, Some(cursor));
     }
 
     #[test]

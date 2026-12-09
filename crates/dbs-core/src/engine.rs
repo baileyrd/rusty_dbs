@@ -15,13 +15,10 @@
 //! lagging committed data (safe — the next run re-fetches the overlap
 //! and idempotent upsert dedups it) and never advances the cursor past
 //! data that was never durably written (unsafe — permanent data loss).
-//! The reference wraps both calls in one DB transaction for stronger
-//! guarantees (atomicity *within* the upsert batch itself, not just the
-//! ordering); this round's `Storage` trait deliberately has no
-//! `transaction()` combinator (#11's own scope note), so real
-//! per-backend atomicity is up to the concrete `SqliteStorage` (#36) to
-//! add if/when it proves necessary — the ordering invariant this issue
-//! covers holds either way.
+//! [`Storage::commit_batch`] makes the pair atomic: `SqliteStorage`
+//! overrides it to run the upsert and cursor save in one transaction,
+//! and the trait's default (two ordered calls) keeps the ordering
+//! invariant for any other backend.
 //!
 //! **Issue #17's scope: preparing a `BackupItem` for storage**
 //! ([`prepare`]/[`compute_hash`]) — validating `item_kind` against the
@@ -81,20 +78,14 @@ pub fn commit_checkpoint(
     store_media: bool,
     max_media_bytes: u64,
 ) -> Result<BatchResult, DbsError> {
-    let result = storage.upsert_items(
+    storage.commit_batch(
         source_id,
         run_id,
         buffered_items,
+        &checkpoint.cursor,
         store_media,
         max_media_bytes,
-    )?;
-    storage.save_cursor(
-        source_id,
-        Some(&checkpoint.cursor),
-        result.max_updated_at.as_deref(),
-        run_id,
-    )?;
-    Ok(result)
+    )
 }
 
 /// Converts a connector-emitted [`BackupItem`] into a [`PreparedItem`]
@@ -118,6 +109,7 @@ pub fn prepare(
     }
     let deleted = item.deleted && capabilities.supports_native_deletes;
     let content_hash = compute_hash(item, volatile_fields, deleted);
+    #[allow(clippy::expect_used)] // MediaRef is plain data: serialization is infallible
     let media = if capabilities.produces_media {
         item.media
             .iter()
