@@ -177,6 +177,8 @@ async function loadMeta() {
   try {
     const m = await api("/api/meta");
     META = m;
+    // Research is a compile-time feature; hide its tab when absent.
+    document.querySelector('[data-tab="research"]')?.classList.toggle("hidden", !m.research);
     $("#meta-version").textContent = `dbs v${m.tool_version}`;
     $("#meta").textContent = `core API v${m.core_api_version}\n${m.config_path}`
       + (m.setup_enabled ? "\nsetup enabled" : "")

@@ -132,6 +132,7 @@ async fn meta(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "tool_version": env!("CARGO_PKG_VERSION"),
         "core_api_version": CURRENT_API_VERSION,
+        "research": cfg!(feature = "research"),
         "config_path": state
             .config
             .current()
