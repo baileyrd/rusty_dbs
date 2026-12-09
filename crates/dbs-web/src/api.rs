@@ -31,11 +31,12 @@ use serde_json::{json, Value};
 
 use dbs_core::service::{BackupAllOptions, BackupService, BackupSourceOptions, ProgressSink};
 use dbs_core::{
-    build_registry, get_exporter, in_named_netns, named_netns_exists, AuthCapture, CancelToken,
-    DbsError, ExportQuery, ItemRow, ProgressEvent, SqliteStorage, Storage, SubprocessRunner,
-    VpnGuard, CURRENT_API_VERSION,
+    get_exporter, in_named_netns, named_netns_exists, AuthCapture, CancelToken, DbsError,
+    ExportQuery, ItemRow, ProgressEvent, SqliteStorage, Storage, SubprocessRunner, VpnGuard,
+    CURRENT_API_VERSION,
 };
 
+use crate::build_registry;
 use crate::jobs::{Job, JobAlreadyRunning, JobSnapshot};
 use crate::AppState;
 

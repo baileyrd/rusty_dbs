@@ -22,8 +22,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::build_registry;
 use dbs_core::service::{BackupAllOptions, BackupService};
-use dbs_core::{build_registry, CancelToken, Config, DbsError, SubprocessRunner};
+use dbs_core::{CancelToken, Config, DbsError, SubprocessRunner};
 
 use crate::api::{open_storage, CancelBridge, JobProgressSink};
 use crate::config_handle::ConfigHandle;
@@ -125,10 +126,8 @@ mod tests {
 
     /// A minimal, valid `Config` for scheduler tests — mirrors `lib.rs`'s
     /// own `test_config()` (this module can't reach that one directly;
-    /// it lives in a different `#[cfg(test)] mod tests`), including the
-    /// `sanitize_test_path` call — see that function's doc comment.
+    /// it lives in a different `#[cfg(test)] mod tests`).
     fn test_config(database: &str) -> Config {
-        crate::sanitize_test_path();
         Config {
             database: database.to_string(),
             export_dir: "exports".to_string(),

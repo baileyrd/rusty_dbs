@@ -19,9 +19,8 @@ yet, so everything so far is under Unreleased.
   client, then `429`). A non-loopback bind now needs `--insecure-http`
   as well as a token, since the server speaks plain HTTP. The token can
   come from `$DBS_TOKEN` or `--token-file` (`--token` shows in `ps`).
-- `dbs-web` no longer calls `set_var` outside a Windows-only test
-  workaround, and a panicked job thread no longer poisons job state for
-  every later request.
+- `dbs-web` no longer has any `unsafe` or `set_var`, and a panicked job
+  thread no longer poisons job state for every later request.
 
 ### Changed
 - **Default build is the backup path only.** Workspace `default-members`
