@@ -252,7 +252,10 @@ pub fn export_notes(
         let read_result = write_result.and_then(|_| {
             let file = std::fs::File::open(&tmp_zip).map_err(io_err)?;
             let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
-            let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+            let names: Vec<String> = archive
+                .file_names()
+                .filter_map(|n| n.ok().map(|n| n.into_owned()))
+                .collect();
             for name in names {
                 if !(name.starts_with("notes/") && name.ends_with(".md")) {
                     continue; // media/ and manifest.json aren't notes
@@ -392,7 +395,10 @@ pub fn export_wiki_dir(
 fn unpack_wiki_zip(tmp_zip: &Path, out_dir: &Path) -> Result<(u64, u64), DbsError> {
     let file = std::fs::File::open(tmp_zip).map_err(io_err)?;
     let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
-    let names: Vec<String> = archive.file_names().map(|n| n.to_string()).collect();
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(|n| n.ok().map(|n| n.into_owned()))
+        .collect();
 
     let mut pages: u64 = 0;
     let mut files: u64 = 0;

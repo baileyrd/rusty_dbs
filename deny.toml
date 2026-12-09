@@ -7,10 +7,6 @@ version = 2
 # Known, tracked gaps: each needs a major-version bump (follow-up cards).
 # Remove an entry as soon as its fix lands; do not add new ones lightly.
 ignore = [
-    # zip 2.x -> 9.x (used by dbs-core restore/notes_export and dbs-web setup.rs
-    # `extract`, which handles uploaded archives: prioritise this one).
-    "RUSTSEC-2026-0367", "RUSTSEC-2026-0368", "RUSTSEC-2026-0369",
-    "RUSTSEC-2026-0429", "RUSTSEC-2026-0545", "RUSTSEC-2026-0548",
     # libsqlite3-sys via rusqlite 0.32: only exposed when opening an untrusted DB file.
     "RUSTSEC-2026-0459",
     # chrono is unmaintained (no fix; migrate to jiff/time someday).
