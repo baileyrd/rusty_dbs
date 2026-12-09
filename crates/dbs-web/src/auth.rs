@@ -114,33 +114,35 @@ impl FailureLimiter {
     }
 
     /// The bucket `key` counts in: its own, or the shared unknown-peer
-    /// bucket once the table is full and `key` is new.
-    fn bucket(map: &Failures, key: Option<IpAddr>) -> Option<IpAddr> {
-        if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
-            None
-        } else {
+    /// bucket when the table is full of live entries and `key` is new.
+    /// Expired entries are swept first (only in that full-and-new case,
+    /// so the sweep stays rare), identically for checks and records.
+    fn bucket(map: &mut Failures, key: Option<IpAddr>) -> Option<IpAddr> {
+        if map.len() < MAX_TRACKED || map.contains_key(&key) {
+            return key;
+        }
+        map.retain(|_, (_, t)| t.elapsed() < LIMIT_WINDOW);
+        if map.len() < MAX_TRACKED {
             key
+        } else {
+            None
         }
     }
 
     fn is_blocked(&self, key: Option<IpAddr>) -> bool {
-        let map = self.map();
+        let mut map = self.map();
+        let key = Self::bucket(&mut map, key);
         matches!(
-            map.get(&Self::bucket(&map, key)),
+            map.get(&key),
             Some((n, t)) if *n >= MAX_FAILURES && t.elapsed() < LIMIT_WINDOW
         )
     }
 
-    /// Counts one failure. Expired entries are swept only when the table
-    /// is full and `key` is new; if it still is, `key` falls into the
-    /// shared bucket (see [`Self::bucket`]), so memory and per-failure
-    /// work stay bounded. An expired entry starts a fresh window.
+    /// Counts one failure, bounded in memory and per-failure work (see
+    /// [`Self::bucket`]). An expired entry starts a fresh window.
     fn record(&self, key: Option<IpAddr>) {
         let mut map = self.map();
-        if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
-            map.retain(|_, (_, t)| t.elapsed() < LIMIT_WINDOW);
-        }
-        let key = Self::bucket(&map, key);
+        let key = Self::bucket(&mut map, key);
         let entry = map.entry(key).or_insert((0, Instant::now()));
         if entry.1.elapsed() >= LIMIT_WINDOW {
             *entry = (0, Instant::now());
@@ -593,6 +595,20 @@ mod tests {
             limiter.record(newcomer);
         }
         assert!(limiter.is_blocked(newcomer));
+    }
+
+    #[test]
+    fn expired_entries_free_capacity_before_the_overflow_bucket_is_used() {
+        let limiter = FailureLimiter::default();
+        let old = Instant::now() - LIMIT_WINDOW * 2;
+        {
+            let mut map = limiter.map();
+            for i in 0..MAX_TRACKED as u32 {
+                map.insert(ip(i), (1, old));
+            }
+            map.insert(None, (MAX_FAILURES, Instant::now()));
+        }
+        assert!(!limiter.is_blocked(ip(u32::MAX)));
     }
 
     #[test]
