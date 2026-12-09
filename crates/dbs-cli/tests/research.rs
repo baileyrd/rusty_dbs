@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 #![cfg(feature = "research")]
 //! Integration tests for `dbs research youtube`/`youtube-backup` (issue
 //! #77, wired to the real `dbs-research` pipeline in #189).

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 //! Test-only fixture: a fake `dbs-connector-*` subprocess for exercising
 //! `dbs_core::registry`'s handshake protocol and `dbs_core::run_stream`'s
 //! run/stream protocol end-to-end without needing a real connector

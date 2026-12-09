@@ -27,6 +27,7 @@
 //! (missing Playwright vs. missing interpreter vs. a dead session) is
 //! environment-dependent, so this only asserts the invariant that
 //! holds regardless: some error, and no items committed.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::collections::HashMap;
 use std::path::PathBuf;

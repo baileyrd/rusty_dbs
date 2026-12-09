@@ -18,6 +18,7 @@
 //! in `src/lib.rs`, recreated here inline since that helper is private
 //! to the lib crate's `#[cfg(test)]` module and not reachable from an
 //! external integration test binary).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::collections::HashMap;
 use std::path::PathBuf;

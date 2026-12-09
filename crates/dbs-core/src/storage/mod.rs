@@ -244,6 +244,24 @@ pub trait Storage: Send {
         max_media_bytes: u64,
     ) -> Result<BatchResult, DbsError>;
 
+    /// Persists the batch, then `cursor` (`None` clears it), so the stored cursor never runs
+    /// ahead of durable data. The default is two ordered calls (a crash
+    /// between them leaves the cursor lagging, which is safe); backends
+    /// with transactions should override it to make the pair atomic.
+    fn commit_batch(
+        &mut self,
+        source_id: i64,
+        run_id: i64,
+        items: &[PreparedItem],
+        cursor: Option<&Cursor>,
+        store_media: bool,
+        max_media_bytes: u64,
+    ) -> Result<BatchResult, DbsError> {
+        let res = self.upsert_items(source_id, run_id, items, store_media, max_media_bytes)?;
+        self.save_cursor(source_id, cursor, res.max_updated_at.as_deref(), run_id)?;
+        Ok(res)
+    }
+
     /// Soft-deletes non-deleted items absent from `live_ids`. Returns the
     /// count. With `tag`, only items carrying that tag are candidates —
     /// the storage half of a tag-scoped `ReconcileMarker`.

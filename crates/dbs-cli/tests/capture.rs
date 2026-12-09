@@ -12,6 +12,7 @@
 //! parsing. The capture itself opens a real browser, so it is tested in
 //! `dbs-web::setup` (`capture_login`, `zip_dir`) and through the web
 //! API with a fake Python.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::io::Write;
 use std::path::PathBuf;

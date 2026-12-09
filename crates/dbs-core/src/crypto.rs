@@ -78,7 +78,10 @@ fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], DbsError> {
 
 fn build_cipher(passphrase: &str, salt: &[u8]) -> Result<Aes256Gcm, DbsError> {
     let key = derive_key(passphrase, salt)?;
-    Ok(Aes256Gcm::new_from_slice(&key).expect("a 32-byte key is always valid for AES-256-GCM"))
+    #[allow(clippy::expect_used)] // derive_key returns exactly 32 bytes
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).expect("a 32-byte key is always valid for AES-256-GCM");
+    Ok(cipher)
 }
 
 fn frame_nonce(prefix: &[u8; 8], counter: u32) -> [u8; 12] {
@@ -220,6 +223,7 @@ pub fn decrypt_stream<R: Read, W: Write>(
         ));
     }
     let salt = &header[8..24];
+    #[allow(clippy::expect_used)] // slice of constant length 8
     let prefix: [u8; 8] = header[24..32].try_into().expect("exactly 8 bytes");
     let gcm = build_cipher(passphrase, salt)?;
 

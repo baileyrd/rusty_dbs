@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
 //! YouTube notes from json3 caption fixtures (#1667): a manual track, an
 //! auto track whose lines roll over, and a video with no captions.
 //!

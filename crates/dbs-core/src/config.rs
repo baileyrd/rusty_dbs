@@ -334,7 +334,7 @@ fn expand_env_str(s: &str) -> String {
                 let name = &s[i + 2..i + end];
                 if !name.is_empty()
                     && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && !name.chars().next().unwrap().is_ascii_digit()
+                    && !name.starts_with(|c: char| c.is_ascii_digit())
                 {
                     out.push_str(&std::env::var(name).unwrap_or_default());
                     for _ in 0..end {
