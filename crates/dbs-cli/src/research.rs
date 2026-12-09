@@ -4,14 +4,15 @@
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use dbs_core::{load_config, BackupService, ItemRow, SqliteStorage, Storage, SubprocessRunner};
+use dbs_core::service::BackupService;
+use dbs_core::{load_config, ItemRow, SqliteStorage, Storage, SubprocessRunner};
 use dbs_research::models::{ResearchError, ResearchResult, VideoMeta};
 use dbs_research::notebooklm::UnimplementedClient;
 use dbs_research::pipeline::{run_pipeline, run_pipeline_for_videos, SynthesisOptions};
 use dbs_research::report::render_report;
 use serde_json::Value;
 
-use crate::CONFIG_ERROR_EXIT_CODE;
+use crate::{build_registry, report_config_error, CONFIG_ERROR_EXIT_CODE};
 
 #[derive(Subcommand)]
 pub enum Command {
