@@ -218,7 +218,7 @@ fn commit_batch_rolls_back_items_when_the_cursor_save_fails() {
         .conn
         .execute_batch(
             "CREATE TRIGGER fail_cursor BEFORE INSERT ON sync_state
-             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
         )
         .unwrap();
     let cursor = Cursor {
