@@ -1028,7 +1028,7 @@ async fn import_secret(
             SessionKind::Dir => "browser_session",
             SessionKind::Cookies => "browser_cookies",
         };
-        install_capture(capture_kind, &data, &path, || {
+        install_capture(capture_kind, &data, &path, &fs_rename, || {
             crate::envfile::set_var(&config.env_file_path(), &name, &path.to_string_lossy())
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         })?;
@@ -1461,14 +1461,24 @@ fn discard(path: &FsPath) {
 
 static IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn fs_rename(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+type Rename<'a> = &'a dyn Fn(&FsPath, &FsPath) -> std::io::Result<()>;
+
 /// Stores a capture at `path` and runs `register`, all or nothing: the upload
-/// is staged beside `path`, swapped in with the previous capture kept aside,
-/// and if `register` fails the previous capture is restored (or the new one
-/// removed), so a failed save never leaves partial credential state.
+/// is staged beside `path`, swapped in with the previous capture kept aside as
+/// `<name>.old`, and if `register` fails the previous capture is restored (or
+/// the new one removed), so a failed save never leaves partial credential
+/// state. A backup that cannot be restored is kept, never deleted, and blocks
+/// later imports until someone resolves it. Errors name files only, never
+/// paths or contents. `rename` is injectable so tests can fail it.
 fn install_capture(
     kind: &str,
     data: &[u8],
     path: &FsPath,
+    rename: Rename,
     register: impl FnOnce() -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
     let sibling = |suffix: &str| {
@@ -1477,36 +1487,57 @@ fn install_capture(
         PathBuf::from(p)
     };
     let (staged, backup) = (sibling(".new"), sibling(".old"));
+    let backup_name = backup
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     // One import at a time: concurrent saves would share the staging paths.
     let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let io = |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "an earlier import left an unresolved backup ({backup_name}) in the captures \
+                 directory; it may be the only copy of the previous capture. Restore it \
+                 (rename it over the capture) or remove it, then import again"
+            ),
+        ));
+    }
     discard(&staged);
-    discard(&backup);
     if let Err(e) = store_capture(kind, data, &staged) {
         discard(&staged);
         return Err(e);
     }
     let had_previous = std::fs::symlink_metadata(path).is_ok();
     if had_previous {
-        std::fs::rename(path, &backup).map_err(|e| {
+        rename(path, &backup).map_err(|e| {
             discard(&staged);
             io(e)
         })?;
     }
-    let restore = || {
+    // Undo the swap. When the previous capture cannot be put back, keep the
+    // backup and say so instead of silently losing it.
+    let restore = |cause: ApiError| {
         discard(path);
-        if had_previous {
-            drop(std::fs::rename(&backup, path));
+        if had_previous && rename(&backup, path).is_err() {
+            return ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "import failed ({}) and the previous capture could not be restored; \
+                     it is preserved as {backup_name}. Rename it back over the capture \
+                     before importing again",
+                    cause.1
+                ),
+            );
         }
+        cause
     };
-    if let Err(e) = std::fs::rename(&staged, path) {
+    if let Err(e) = rename(&staged, path) {
         discard(&staged);
-        restore();
-        return Err(io(e));
+        return Err(restore(io(e)));
     }
     if let Err(e) = register() {
-        restore();
-        return Err(e);
+        return Err(restore(e));
     }
     discard(&backup);
     Ok(())
@@ -1902,7 +1933,14 @@ mod tests {
                 std::thread::spawn(move || {
                     let body =
                         format!("# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tn\t{i}\n");
-                    install_capture("browser_cookies", body.as_bytes(), &path, || Ok(())).unwrap();
+                    install_capture(
+                        "browser_cookies",
+                        body.as_bytes(),
+                        &path,
+                        &fs_rename,
+                        || Ok(()),
+                    )
+                    .unwrap();
                 })
             })
             .collect();
@@ -1915,5 +1953,90 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["cap"], "no staged or backup leftovers");
+    }
+
+    #[cfg(unix)]
+    fn install_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dbs-install-{label}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    const COOKIES: &[u8] = b"# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tn\tv\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restore_keeps_the_backup_and_reports_a_recovery_error() {
+        let dir = install_dir("restore-fails");
+        let path = dir.join("cap");
+        std::fs::write(&path, b"previous-capture").unwrap();
+        // Registration fails, then the rename back from `.old` fails too.
+        let rename = |from: &FsPath, to: &FsPath| {
+            if from.extension().is_some_and(|e| e == "old") {
+                Err(std::io::Error::other("injected"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let err = install_capture("browser_cookies", COOKIES, &path, &rename, || {
+            Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "register failed".into(),
+            ))
+        })
+        .unwrap_err();
+        assert!(err.1.contains("cap.old"), "{}", err.1);
+        assert!(err.1.contains("could not be restored"));
+        assert!(
+            !err.1.contains(dir.to_str().unwrap()),
+            "no paths in the error"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("cap.old")).unwrap(),
+            b"previous-capture"
+        );
+        assert!(!dir.join("cap.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolved_backup_blocks_the_next_import_and_is_never_overwritten() {
+        let dir = install_dir("blocked");
+        let path = dir.join("cap");
+        std::fs::write(dir.join("cap.old"), b"only-copy").unwrap();
+        let err =
+            install_capture("browser_cookies", COOKIES, &path, &fs_rename, || Ok(())).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("cap.old"));
+        assert_eq!(std::fs::read(dir.join("cap.old")).unwrap(), b"only-copy");
+        assert!(
+            !path.exists() && !dir.join("cap.new").exists(),
+            "nothing was staged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_swap_restores_the_previous_capture() {
+        let dir = install_dir("swap-fails");
+        let path = dir.join("cap");
+        std::fs::write(&path, b"previous-capture").unwrap();
+        let rename = |from: &FsPath, to: &FsPath| {
+            if from.extension().is_some_and(|e| e == "new") {
+                Err(std::io::Error::other("injected"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        install_capture("browser_cookies", COOKIES, &path, &rename, || Ok(())).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous-capture");
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["cap"]);
     }
 }
