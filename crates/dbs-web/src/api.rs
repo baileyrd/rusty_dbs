@@ -1317,7 +1317,8 @@ fn write_capture_file(path: &FsPath, data: &[u8]) -> Result<(), ApiError> {
         )
     };
     if let Some(parent) = path.parent() {
-        crate::setup::create_private_dir(parent).map_err(|e| fail("create", parent, e))?;
+        crate::setup::ensure_private_dir(parent)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
     crate::setup::write_private(path, data).map_err(|e| fail("write", path, e))
 }
