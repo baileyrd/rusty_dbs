@@ -1459,6 +1459,8 @@ fn discard(path: &FsPath) {
     }
 }
 
+static IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Stores a capture at `path` and runs `register`, all or nothing: the upload
 /// is staged beside `path`, swapped in with the previous capture kept aside,
 /// and if `register` fails the previous capture is restored (or the new one
@@ -1475,6 +1477,8 @@ fn install_capture(
         PathBuf::from(p)
     };
     let (staged, backup) = (sibling(".new"), sibling(".old"));
+    // One import at a time: concurrent saves would share the staging paths.
+    let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let io = |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     discard(&staged);
     discard(&backup);
@@ -1884,5 +1888,32 @@ mod tests {
         let mut row = json!(["not", "an", "object"]);
         annotate_install_requirements(&mut row, &registry);
         assert_eq!(row, json!(["not", "an", "object"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_installs_of_one_capture_never_interleave() {
+        let dir = std::env::temp_dir().join(format!("dbs-install-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cap");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let body =
+                        format!("# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tn\t{i}\n");
+                    install_capture("browser_cookies", body.as_bytes(), &path, || Ok(())).unwrap();
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Netscape HTTP Cookie File\n.a.com"));
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cap"], "no staged or backup leftovers");
     }
 }
