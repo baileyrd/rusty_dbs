@@ -11,6 +11,15 @@ yet, so everything so far is under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **Sign in from inside the web app.** The capture browser can now run
+  headless on the server and stream to the page (`POST
+  /api/{connectors,sources}/:name/capture?remote=1`, `GET /api/capture/view`,
+  `POST /api/capture/input`): click, type, scroll and paste in the panel, then
+  Save login. Only the session cookies are kept, stored owner-only as before;
+  frames live in memory and are dropped when the capture ends. Needs
+  `--allow-setup` and Playwright's Chromium on the server (installed on first
+  use); no new dependencies. The API keys page's session cards get a "Sign in
+  here" button.
 - **Session keys on the API keys page.** `*_SESSION_DIR` and `*_COOKIES_FILE`
   keys (Reddit, Skool, Udemy, YouTube) now show capture steps, an Import
   button (`POST /api/secrets/:name/import`, a `cookies.txt` or a `dbs capture`

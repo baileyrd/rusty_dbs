@@ -49,6 +49,7 @@ pub mod auth;
 mod config_handle;
 pub mod envfile;
 pub mod jobs;
+mod remote_view;
 mod scheduler;
 pub mod setup;
 pub mod thumbs;
@@ -113,6 +114,8 @@ pub(crate) struct AppState {
     /// they all stream through the same `/api/setup/:id/stream` mount
     /// `app.js`'s `streamSetup` always uses.
     pub(crate) job_manager: Arc<jobs::JobManager>,
+    /// The in-app login capture's browser view (frames out, input in).
+    pub(crate) remote_view: Arc<remote_view::RemoteView>,
     /// A *separate* job manager (issue #177) for the main research
     /// pipeline run (`POST /api/research`) specifically — kept apart
     /// from `job_manager` because `/api/research/current` and the
@@ -172,6 +175,7 @@ pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
         allow_setup: opts.allow_setup,
         scheduler_enabled: opts.schedule,
         job_manager: job_manager.clone(),
+        remote_view: Arc::default(),
         #[cfg(feature = "research")]
         research_job_manager,
     };
@@ -3244,5 +3248,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn capture_view_reports_inactive_and_input_needs_a_running_browser() {
+        let router = router(None, test_opts());
+        let (status, body) = get_json(router.clone(), "/api/capture/view").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["active"], false);
+        assert_eq!(body["jpeg"], serde_json::Value::Null);
+
+        let (status, _) = post_json(
+            router.clone(),
+            "/api/capture/input",
+            serde_json::json!({"t": "done"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = post_json(
+            router.clone(),
+            "/api/capture/input",
+            serde_json::json!({"t": "down", "x": 9999, "y": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post_json(
+            router,
+            "/api/capture/input",
+            serde_json::json!({"t": "eval"}),
+        )
+        .await;
+        assert!(status.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn capture_view_and_input_are_refused_with_no_setup() {
+        let mut opts = test_opts();
+        opts.allow_setup = false;
+        let router = router(None, opts);
+        let (status, _) = get_json(router.clone(), "/api/capture/view").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = post_json(
+            router,
+            "/api/capture/input",
+            serde_json::json!({"t": "done"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }
