@@ -1028,9 +1028,10 @@ async fn import_secret(
             SessionKind::Dir => "browser_session",
             SessionKind::Cookies => "browser_cookies",
         };
-        store_capture(capture_kind, &data, &path)?;
-        crate::envfile::set_var(&config.env_file_path(), &name, &path.to_string_lossy())
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        install_capture(capture_kind, &data, &path, || {
+            crate::envfile::set_var(&config.env_file_path(), &name, &path.to_string_lossy())
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })?;
         Ok(json!({ "note": format!("Imported \u{2014} {name} set.") }))
     })
     .await
@@ -1447,6 +1448,64 @@ fn store_capture(kind: &str, data: &[u8], target_path: &FsPath) -> Result<(), Ap
             write_capture_file(target_path, data)
         }
     }
+}
+
+/// Removes a file or directory we own, never following a symlink.
+fn discard(path: &FsPath) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => drop(std::fs::remove_dir_all(path)),
+        Ok(_) => drop(std::fs::remove_file(path)),
+        Err(_) => {}
+    }
+}
+
+/// Stores a capture at `path` and runs `register`, all or nothing: the upload
+/// is staged beside `path`, swapped in with the previous capture kept aside,
+/// and if `register` fails the previous capture is restored (or the new one
+/// removed), so a failed save never leaves partial credential state.
+fn install_capture(
+    kind: &str,
+    data: &[u8],
+    path: &FsPath,
+    register: impl FnOnce() -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let sibling = |suffix: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    let (staged, backup) = (sibling(".new"), sibling(".old"));
+    let io = |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    discard(&staged);
+    discard(&backup);
+    if let Err(e) = store_capture(kind, data, &staged) {
+        discard(&staged);
+        return Err(e);
+    }
+    let had_previous = std::fs::symlink_metadata(path).is_ok();
+    if had_previous {
+        std::fs::rename(path, &backup).map_err(|e| {
+            discard(&staged);
+            io(e)
+        })?;
+    }
+    let restore = || {
+        discard(path);
+        if had_previous {
+            drop(std::fs::rename(&backup, path));
+        }
+    };
+    if let Err(e) = std::fs::rename(&staged, path) {
+        discard(&staged);
+        restore();
+        return Err(io(e));
+    }
+    if let Err(e) = register() {
+        restore();
+        return Err(e);
+    }
+    discard(&backup);
+    Ok(())
 }
 
 /// Reads the single `file` field of an upload.

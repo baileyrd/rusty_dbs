@@ -1815,6 +1815,59 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn secrets_import_rolls_back_when_the_env_entry_cannot_be_saved() {
+        let config = session_key_config("secret-import-rollback", "FIXTURE_COOKIES_FILE");
+        let captures = config.base_dir.join("captures");
+        let live = captures.join("fixture-cookies-file");
+        std::fs::create_dir_all(&captures).unwrap();
+        std::fs::write(&live, b"# Netscape HTTP Cookie File\nprevious\n").unwrap();
+        // A directory where `.env` should be makes registration fail.
+        std::fs::create_dir_all(config.base_dir.join(".env")).unwrap();
+        let cookies = b"# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tsid\tnew\n";
+        let (status, _) = post_multipart_file(
+            serve(config, true),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "c.txt",
+            cookies,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            b"# Netscape HTTP Cookie File\nprevious\n"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(&captures)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["fixture-cookies-file"],
+            "no staged or backup leftovers"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_leaves_nothing_behind_on_a_failed_first_save() {
+        let config = session_key_config("secret-import-rollback-first", "FIXTURE_COOKIES_FILE");
+        let captures = config.base_dir.join("captures");
+        std::fs::create_dir_all(config.base_dir.join(".env")).unwrap();
+        let cookies = b"# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tsid\tnew\n";
+        let (status, _) = post_multipart_file(
+            serve(config, true),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "c.txt",
+            cookies,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read_dir(&captures).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn secrets_import_extracts_a_session_zip_for_a_session_dir_key() {
         use std::io::Write;
         let config = session_key_config("secret-import-zip", "FIXTURE_SESSION_DIR");
