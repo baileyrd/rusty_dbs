@@ -2499,6 +2499,61 @@ print(json.dumps(result))
         assert_eq!(rec["created_utc"], "2023-11-14T22:13:20Z");
     }
 
+    /// `BackupItem::raw` is stored in the DB. It is a fixed projection of the
+    /// listing, not the upstream object, so credential-looking fields (dummy
+    /// values here) that ride along in a response never reach it.
+    #[test]
+    fn stored_raw_is_a_fixed_projection_that_drops_credential_like_fields() {
+        let mut child = post_child(
+            "t3_abc",
+            "Hello Rust",
+            "/r/rust/comments/abc/hello_rust/",
+            "https://example.com/article",
+            "https://thumb.example.com/x.jpg",
+        );
+        for (key, value) in [
+            ("reddit_session", "dummy-session"),
+            ("cookie", "reddit_session=dummy-session"),
+            ("access_token", "dummy-token"),
+            ("csrf_token", "dummy-csrf"),
+            ("authorization", "Bearer dummy-token"),
+        ] {
+            child["data"][key] = serde_json::json!(value);
+            child[key] = serde_json::json!(value);
+        }
+        let raw = record_from_child(&child, "2024-06-01T00:00:00Z").unwrap();
+        let mut keys: Vec<&str> = raw
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "author",
+                "comment_body",
+                "created_utc",
+                "extracted_at",
+                "flair",
+                "id",
+                "item_type",
+                "num_comments",
+                "permalink",
+                "score",
+                "selftext",
+                "subreddit",
+                "thumbnail",
+                "title",
+                "url"
+            ]
+        );
+        let item = to_item(&RedditConfig::default(), None, false, &raw).unwrap();
+        let stored = serde_json::to_string(&item.raw).unwrap();
+        assert!(!stored.contains("dummy-"), "{stored}");
+    }
+
     #[test]
     fn record_from_child_maps_a_comment() {
         let child = comment_child("t1_xyz", "great point");
