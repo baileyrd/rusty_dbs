@@ -41,7 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 
 pub mod api;
@@ -53,6 +53,7 @@ mod scheduler;
 pub mod setup;
 pub mod thumbs;
 
+pub use auth::Origin;
 use auth::SecurityConfig;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -141,6 +142,9 @@ pub struct ServeOptions {
     pub allow_setup: bool,
     /// `dbs serve --schedule`.
     pub schedule: bool,
+    /// `dbs serve --public-origin`: the origin a TLS-terminating proxy
+    /// serves this app at; `None` when reached directly over plain HTTP.
+    pub public_origin: Option<Origin>,
 }
 
 /// Builds the full app router: `GET /` (the SPA shell), `GET /static/<name>`
@@ -150,7 +154,7 @@ pub struct ServeOptions {
 /// every `/api` request is unauthenticated (fine for the loopback-only
 /// default; refused at the `dbs serve` CLI layer otherwise).
 pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
-    let security_config = Arc::new(SecurityConfig { token });
+    let security_config = Arc::new(SecurityConfig::new(token, opts.public_origin.clone()));
     let job_manager = Arc::new(jobs::JobManager::new());
     #[cfg(feature = "research")]
     let research_job_manager = Arc::new(jobs::JobManager::new());
@@ -172,6 +176,10 @@ pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
         research_job_manager,
     };
     Router::new()
+        .route(
+            "/api/login",
+            post(auth::login).with_state(security_config.clone()),
+        )
         .route("/", get(index))
         .route("/static/:name", get(static_asset))
         .merge(api::router())
@@ -231,67 +239,42 @@ pub async fn serve(
         host
     };
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    axum::serve(listener, router(token, opts)).await
+    axum::serve(
+        listener,
+        router(token, opts).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
-/// `cargo test` on Windows prepends this crate's own build-output
-/// directory (`target/debug`, where this test binary's siblings land)
-/// to the *test process's* `PATH`, so a dynamically-linked test binary
-/// can resolve DLLs there — nothing to do with this crate's own logic.
-/// After a `cargo build --workspace`, that same directory holds every
-/// real `dbs-connector-*` binary this repo ships (they're plain sibling
-/// executables in the same build output). Any test that builds a
-/// `Config` with `connectors_dir: None` and expects a small, known
-/// connector set — or none at all — inherits that injected entry too:
-/// `dbs_core::connector_search_dirs` correctly also scans `PATH`
-/// (matching real `dbs serve`/`dbs backup` behavior), so
-/// `ConnectorRegistry::discover` spawns and handshakes with all ~13 of
-/// them for real. That's genuine extra process-spawn latency no
-/// fixture-only test should pay, easily enough under this binary's
-/// normal thread-parallel test load to blow past a poll loop sized for
-/// "near-instant" work, and it makes any test asserting an *empty*
-/// connector list nondeterministic.
-///
-/// Strips exactly that one injected directory out of the test process's
-/// `PATH`, once, so every test that calls this sees the `PATH` a real
-/// deployment would (never run from inside its own `target/debug`).
-/// Called from every `Config`-building test helper in this crate
-/// (`tests::test_config`, `scheduler::tests::test_config`) before it
-/// builds anything.
-#[cfg(test)]
-pub(crate) fn sanitize_test_path() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // <target>/debug/deps/dbs_web-<hash>.exe -> <target>/debug
-        let Some(own_output_dir) = std::env::current_exe().ok().and_then(|exe| {
+/// `dbs_core::build_registry`, which scans `PATH` for connector
+/// binaries. Under `cargo test` on Windows, `PATH` also carries this
+/// crate's own build-output directory — where `cargo build --workspace`
+/// leaves every real `dbs-connector-*` binary — so a test expecting a
+/// small, known connector set would otherwise spawn and handshake with
+/// all of them. Tests therefore skip that one directory, by filtering
+/// the search list rather than mutating the process environment.
+pub(crate) fn build_registry(
+    cfg: &dbs_core::Config,
+) -> (dbs_core::ConnectorRegistry, dbs_core::LoadReport) {
+    #[cfg(not(test))]
+    return dbs_core::build_registry(cfg);
+    #[cfg(test)]
+    {
+        let own_output_dir = std::env::current_exe().ok().and_then(|exe| {
             exe.parent()
                 .and_then(std::path::Path::parent)
                 .map(std::path::Path::to_path_buf)
-        }) else {
-            return;
-        };
-        let Some(path_var) = std::env::var_os("PATH") else {
-            return;
-        };
-        let filtered: Vec<_> = std::env::split_paths(&path_var)
-            .filter(|dir| dir != &own_output_dir)
-            .collect();
-        let Ok(joined) = std::env::join_paths(filtered) else {
-            return;
-        };
-        // SAFETY: `ONCE` guarantees this body runs exactly once even
-        // under `cargo test`'s multi-threaded harness — the actual data
-        // mutated is `PATH`, and Windows' environment-block API
-        // (`SetEnvironmentVariableW`/`GetEnvironmentVariableW`, what
-        // `std::env` uses on this platform) is safe for concurrent
-        // access: a reader on another thread sees either the old or the
-        // new value, never a torn/corrupted one. A test thread that
-        // spawns a child process concurrently with this call therefore
-        // sees a well-defined (if unspecified-which) `PATH` snapshot,
-        // not memory unsafety — and no test in this crate depends on
-        // *which* snapshot a concurrently-spawned, unrelated child sees.
-        unsafe { std::env::set_var("PATH", joined) };
-    });
+        });
+        let mut dirs = dbs_core::connector_search_dirs(cfg);
+        dirs.retain(|d| Some(d) != own_output_dir.as_ref());
+        let mut registry = dbs_core::ConnectorRegistry::new();
+        let candidates = dbs_core::scan_connector_candidates(&dirs);
+        let overrides = dbs_core::override_map_from_config(&cfg.connectors);
+        let report = registry
+            .discover(&candidates, &overrides, dbs_core::DEFAULT_HANDSHAKE_TIMEOUT)
+            .clone();
+        (registry, report)
+    }
 }
 
 #[cfg(test)]
@@ -312,7 +295,6 @@ mod tests {
     /// impl (every field is meaningful production config), so this is
     /// the one place in the crate that constructs one by hand.
     fn test_config() -> dbs_core::Config {
-        super::sanitize_test_path();
         dbs_core::Config {
             database: ":memory:".to_string(),
             export_dir: "exports".to_string(),
@@ -342,6 +324,7 @@ mod tests {
             config: test_config(),
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         }
     }
 
@@ -500,6 +483,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/items").await;
         assert_eq!(status, StatusCode::OK);
@@ -514,6 +498,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/items?q=body+two").await;
         assert_eq!(status, StatusCode::OK);
@@ -530,6 +515,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) =
             get_json(router(None, opts), &format!("/api/items/{image_item_id}")).await;
@@ -556,6 +542,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -594,6 +581,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -617,6 +605,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -720,6 +709,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -798,6 +788,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = get_json(router.clone(), "/api/sources/yt/tags").await;
@@ -824,6 +815,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let ids = |body: &serde_json::Value| {
@@ -882,6 +874,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, _) =
             get_json(router(None, opts), &format!("/api/thumb/{plain_item_id}")).await;
@@ -1135,6 +1128,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/vpn").await;
         assert_eq!(status, StatusCode::OK);
@@ -1199,6 +1193,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/connectors").await;
         assert_eq!(status, StatusCode::OK);
@@ -1241,6 +1236,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/sources").await;
         assert_eq!(status, StatusCode::OK);
@@ -1315,6 +1311,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -1358,6 +1355,7 @@ mod tests {
                 config,
                 allow_setup: true,
                 schedule: false,
+                public_origin: None,
             },
         );
         let (status, _) = post_json(
@@ -1476,6 +1474,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = delete_json(router(None, opts), "/api/sources/a").await;
         assert_eq!(status, StatusCode::OK);
@@ -1493,6 +1492,7 @@ mod tests {
                 config,
                 allow_setup: true,
                 schedule: false,
+                public_origin: None,
             },
         );
         let (status, _) = delete_json(app.clone(), "/api/sources/a").await;
@@ -1515,6 +1515,7 @@ mod tests {
                 config,
                 allow_setup: true,
                 schedule: false,
+                public_origin: None,
             },
         );
         let (status, _) = patch_json(
@@ -1546,6 +1547,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = patch_json(
             router(None, opts),
@@ -1618,6 +1620,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/secrets").await;
         assert_eq!(status, StatusCode::OK);
@@ -1642,6 +1645,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/secrets").await;
         assert_eq!(status, StatusCode::OK);
@@ -1678,6 +1682,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/secrets").await;
         assert_eq!(status, StatusCode::OK);
@@ -1698,6 +1703,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -1738,6 +1744,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
 
@@ -1770,6 +1777,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -1797,6 +1805,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -1889,6 +1898,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -1922,6 +1932,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -1961,6 +1972,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -1995,6 +2007,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -2058,7 +2071,7 @@ mod tests {
         dir
     }
 
-    /// Points [`crate::setup::CAPTURE_PYTHON_ENV`] at a fake Python for
+    /// Points [`crate::setup::TEST_PYTHON`] at a fake Python for
     /// the whole test process, so capture tests never open a browser or
     /// install anything. "import playwright" succeeds; a capture prints
     /// a line and writes what the real script would: a profile directory
@@ -2088,9 +2101,7 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // SAFETY: runs once per process (inside `get_or_init`), and
-            // only capture tests read this variable.
-            unsafe { std::env::set_var(crate::setup::CAPTURE_PYTHON_ENV, &path) };
+            let _ = crate::setup::TEST_PYTHON.set(path.to_string_lossy().into_owned());
         });
     }
 
@@ -2119,6 +2130,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2155,6 +2167,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -2182,6 +2195,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2240,6 +2254,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2344,6 +2359,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let cookies = b"# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tsid\tabc\n";
@@ -2390,6 +2406,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_multipart_file(
             router(None, opts),
@@ -2408,6 +2425,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_multipart_file(
             router(None, opts),
@@ -2429,6 +2447,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let response = router(None, opts)
             .oneshot(
@@ -2571,6 +2590,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/export/profiles").await;
         assert_eq!(status, StatusCode::OK);
@@ -2594,6 +2614,7 @@ mod tests {
             config: seeded.config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = post_json(
             router(None, opts),
@@ -2764,6 +2785,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/research/meta").await;
         assert_eq!(status, StatusCode::OK);
@@ -2788,6 +2810,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let (status, body) = get_json(router(None, opts), "/api/research/meta").await;
         assert_eq!(status, StatusCode::OK);
@@ -2815,6 +2838,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (status, body) = post_json(
@@ -2883,6 +2907,7 @@ mod tests {
             config,
             allow_setup: true,
             schedule: false,
+            public_origin: None,
         };
         let router = router(None, opts);
         let (_, body) = post_json(
@@ -2919,6 +2944,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, _) = post_json(
             router(None, opts),
@@ -2936,6 +2962,7 @@ mod tests {
             config: test_config(),
             allow_setup: false,
             schedule: false,
+            public_origin: None,
         };
         let (status, _) = post_json(
             router(None, opts),
@@ -2960,6 +2987,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("dedicated Playwright script"));
+    }
+
+    /// The browser flow: bearer-authenticated login installs the cookie,
+    /// which alone (as `EventSource`/`<img>` send it) then reaches a
+    /// stream route that answers 401 without it.
+    #[tokio::test]
+    async fn login_cookie_authenticates_an_event_stream_request() {
+        let router = router(Some("secret".to_string()), {
+            let mut opts = test_opts();
+            opts.public_origin = Some("https://dbs.example.com".parse().unwrap());
+            opts
+        });
+        let get = |cookie: Option<String>| {
+            let mut b = Request::builder()
+                .uri("/api/backup/999/stream")
+                .header(header::HOST, "127.0.0.1:8000");
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        let res = router.clone().oneshot(get(None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let login = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(login).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let set_cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("Secure"), "{set_cookie}");
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+        // Authenticated: reaches the handler, which has no such job.
+        let res = router.oneshot(get(Some(cookie))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
