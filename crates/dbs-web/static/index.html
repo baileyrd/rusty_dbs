@@ -101,19 +101,21 @@
 
     <div class="content">
 
+      <!-- Live login-capture browser: outside the hideable log so it can't be lost mid-sign-in -->
+      <section id="capture-view" class="card pad hidden">
+        <p class="muted">Sign in inside the browser below (click it, then type), then save. Only the resulting session cookies are kept.</p>
+        <img id="capture-frame" alt="Remote browser" tabindex="0" draggable="false">
+        <div class="row" style="gap:0.5rem;margin-top:0.5rem;">
+          <button id="capture-save" class="btn small">Save login</button>
+          <button id="capture-cancel" class="btn ghost small">Cancel</button>
+        </div>
+      </section>
+
       <!-- Setup / capture log (shared across tabs) -->
       <section id="setup-log-card" class="card pad hidden">
         <div class="row between">
           <strong id="setup-log-title">Setup</strong>
           <button id="setup-log-hide" class="btn ghost small">Hide</button>
-        </div>
-        <div id="capture-view" class="hidden">
-          <p class="muted">Sign in inside the browser below (click it, then type), then save. Only the resulting session cookies are kept.</p>
-          <img id="capture-frame" alt="Remote browser" tabindex="0" draggable="false">
-          <div class="row" style="gap:0.5rem;margin-top:0.5rem;">
-            <button id="capture-save" class="btn small">Save login</button>
-            <button id="capture-cancel" class="btn ghost small">Cancel</button>
-          </div>
         </div>
         <pre id="setup-log" class="log"></pre>
       </section>

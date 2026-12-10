@@ -1300,14 +1300,17 @@ function closeCaptureView() {
 
 function openCaptureView() {
   closeCaptureView();
-  captureView = { since: 0, queue: Promise.resolve(), timer: null };
+  captureView = { since: 0, queue: Promise.resolve(), timer: null, seen: false };
   $("#capture-view").classList.remove("hidden");
   captureView.timer = setInterval(async () => {
     const view = captureView;
     if (!view) return;
     try {
       const r = await api(`/api/capture/view?since=${view.since}`);
-      if (captureView !== view || !r.jpeg) return;
+      if (captureView !== view) return;
+      view.seen = view.seen || r.active;
+      if (view.seen && !r.active) return closeCaptureView(); // finished elsewhere
+      if (!r.jpeg) return;
       view.since = r.seq;
       $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;
     } catch (_) { /* transient; the next poll retries */ }
@@ -1343,6 +1346,8 @@ function openCaptureView() {
   });
   $("#capture-save").addEventListener("click", () => sendCapture({ t: "done" }));
   $("#capture-cancel").addEventListener("click", () => sendCapture({ t: "cancel" }));
+  // A reload mid-sign-in: pick the running capture back up.
+  api("/api/capture/view").then((r) => { if (r.active && !captureView) openCaptureView(); }).catch(() => {});
 })();
 
 // Counterpart to live capture for headless servers: `dbs capture <name>` on a
@@ -1490,10 +1495,10 @@ function sessionCard(s) {
     ...(SESSION_HELP[s.session.kind] || []).map((t) => el("li", { textContent: t })));
   const row = el("div", { className: "row wrap", style: "gap:0.5rem;" },
     el("strong", { className: "mono", textContent: s.name }), badge(cls, label));
-  if (META.setup_enabled && s.sources.length) {
+  if (META.setup_enabled && s.capture_source) {
     const signIn = el("button", { className: "btn small", textContent: "Sign in here" });
     signIn.title = "Opens a browser inside this page on the server; only the session cookies are saved";
-    signIn.addEventListener("click", () => sourceCapture(s.sources[0], `${s.name} login`, signIn));
+    signIn.addEventListener("click", () => sourceCapture(s.capture_source, `${s.name} login`, signIn));
     row.append(signIn);
   }
   if (META.setup_enabled) row.append(importControl(`/api/secrets/${encodeURIComponent(s.name)}/import`));
@@ -1512,7 +1517,17 @@ async function loadSecrets() {
   const box = $("#secrets-list");
   box.innerHTML = "";
   try {
-    const data = await api("/api/secrets");
+    const [data, sources, conns] = await Promise.all([
+      api("/api/secrets"),
+      api("/api/sources").catch(() => []),
+      api("/api/connectors").catch(() => []),
+    ]);
+    // Sign in here needs a source whose connector can capture this very key.
+    const captureKey = Object.fromEntries(conns.map((c) => [c.type, c.auth_capture && c.auth_capture.secret_key]));
+    data.secrets.forEach((s) => {
+      const src = sources.find((x) => s.sources.includes(x.name) && captureKey[x.type] === s.name);
+      s.capture_source = src ? src.name : null;
+    });
     $("#secrets-envpath").textContent = data.env_file;
 
     if (data.unresolved_source_types && data.unresolved_source_types.length) {
