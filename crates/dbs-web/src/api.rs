@@ -38,6 +38,7 @@ use dbs_core::{
 
 use crate::build_registry;
 use crate::jobs::{Job, JobAlreadyRunning, JobSnapshot};
+use crate::setup::{session_status, SessionKind};
 use crate::AppState;
 
 /// Export formats `dbs export --format` accepts (`dbs-cli/src/main.rs`'s
@@ -113,6 +114,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/sources/:name/tags", get(source_tags))
         .route("/api/secrets", get(secrets).post(set_secret))
         .route("/api/secrets/:name", delete(delete_secret))
+        .route("/api/secrets/:name/import", post(import_secret))
         .route("/api/backup", post(start_backup))
         .route("/api/backup/current", get(current_backup))
         .route("/api/backup/:id/cancel", post(cancel_backup))
@@ -907,13 +909,24 @@ async fn secrets(State(state): State<AppState>) -> Result<Json<Value>, ApiError>
             .map(|key| {
                 let is_in_env_file = in_env_file.contains(key);
                 let is_in_process_env = std::env::var(key).is_ok();
-                json!({
+                let mut entry = json!({
                     "name": key,
                     "set": is_in_env_file || is_in_process_env,
                     "in_env_file": is_in_env_file,
                     "in_process_env": is_in_process_env,
                     "sources": sources_by_key[key],
-                })
+                });
+                if let Some(kind) = SessionKind::of_key(key) {
+                    let value = crate::envfile::read_value(&env_path, key)
+                        .or_else(|| std::env::var(key).ok().filter(|v| !v.is_empty()));
+                    let status = session_status(kind, value.as_deref(), unix_now());
+                    entry["session"] = json!({
+                        "kind": kind.as_str(),
+                        "state": status.state,
+                        "detail": status.detail,
+                    });
+                }
+                entry
             })
             .collect();
 
@@ -982,6 +995,56 @@ async fn set_secret(
     Ok(Json(
         json!({"name": name, "shadowed_by_process_env": shadowed_by_process_env}),
     ))
+}
+
+/// `POST /api/secrets/:name/import` — uploads a session artifact (a
+/// `cookies.txt` for `*_COOKIES_FILE`, a zipped profile for
+/// `*_SESSION_DIR`) from the user's own machine, stores it owner-only
+/// under `<base_dir>/captures/` and points the key at it. The key must be
+/// a session-style key some registered connector declares.
+async fn import_secret(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    require_setup_enabled(&state)?;
+    let kind = SessionKind::of_key(&name).ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{name:?} is not a session key (*_SESSION_DIR or *_COOKIES_FILE)"),
+        )
+    })?;
+    let data = read_upload(multipart).await?;
+    let config = state.config.current();
+    tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let (allowed, _) = allowed_secret_keys(&config)?;
+        if !allowed.contains(&name) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("{name:?} is not a secret key any registered connector declares"),
+            ));
+        }
+        let file = name.to_ascii_lowercase().replace('_', "-");
+        let path = config.base_dir.join("captures").join(file);
+        let path = PathBuf::from(dbs_core::display_path(&path));
+        let capture_kind = match kind {
+            SessionKind::Dir => "browser_session",
+            SessionKind::Cookies => "browser_cookies",
+        };
+        store_capture(capture_kind, &data, &path)?;
+        crate::envfile::set_var(&config.env_file_path(), &name, &path.to_string_lossy())
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(json!({ "note": format!("Imported \u{2014} {name} set.") }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `DELETE /api/secrets/:name` — removes one secret from the `.env`
@@ -1372,6 +1435,42 @@ fn register_capture(
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Validates an uploaded session artifact for capture `kind` and writes it
+/// to `target_path` (owner-only). Nothing is written when validation fails.
+fn store_capture(kind: &str, data: &[u8], target_path: &FsPath) -> Result<(), ApiError> {
+    let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
+    match kind {
+        "browser_session" => crate::setup::extract_session_zip(data, target_path).map_err(bad),
+        "browser_cookies" => {
+            crate::setup::validate_netscape_cookies(&String::from_utf8_lossy(data)).map_err(bad)?;
+            write_capture_file(target_path, data)
+        }
+        _ => {
+            crate::setup::validate_storage_state(&String::from_utf8_lossy(data)).map_err(bad)?;
+            write_capture_file(target_path, data)
+        }
+    }
+}
+
+/// Reads the single `file` field of an upload.
+async fn read_upload(mut multipart: Multipart) -> Result<Vec<u8>, ApiError> {
+    let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| bad(e.to_string()))?
+    {
+        if field.name() == Some("file") {
+            return Ok(field
+                .bytes()
+                .await
+                .map_err(|e| bad(e.to_string()))?
+                .to_vec());
+        }
+    }
+    Err(bad("no \"file\" field in the upload".to_string()))
+}
+
 /// Shared body for `POST /api/connectors/:type/import` and
 /// `POST /api/sources/:name/import` — `apiUpload`'s (`app.js`)
 /// counterpart to live capture for a headless server: `dbs capture` on
@@ -1387,31 +1486,10 @@ fn register_capture(
 async fn import_capture(
     state: &AppState,
     target: String,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     require_setup_enabled(state)?;
-    let mut data: Option<Vec<u8>> = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?
-    {
-        if field.name() == Some("file") {
-            data = Some(
-                field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?
-                    .to_vec(),
-            );
-        }
-    }
-    let data = data.ok_or_else(|| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            "no \"file\" field in the upload".to_string(),
-        )
-    })?;
+    let data = read_upload(multipart).await?;
 
     let config = state.config.current();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
@@ -1429,22 +1507,7 @@ async fn import_capture(
         }
 
         let target_path = capture_target_path(&config, &target, &spec)?;
-        match spec.kind.as_str() {
-            "browser_session" => crate::setup::extract_session_zip(&data, &target_path)
-                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?,
-            "browser_cookies" => {
-                let text = String::from_utf8_lossy(&data);
-                crate::setup::validate_netscape_cookies(&text)
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                write_capture_file(&target_path, &data)?;
-            }
-            _ => {
-                let text = String::from_utf8_lossy(&data);
-                crate::setup::validate_storage_state(&text)
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                write_capture_file(&target_path, &data)?;
-            }
-        }
+        store_capture(&spec.kind, &data, &target_path)?;
         register_capture(&config, &spec, &target_path)?;
 
         Ok(json!({

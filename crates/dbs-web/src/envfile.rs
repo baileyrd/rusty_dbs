@@ -199,6 +199,16 @@ pub fn read_keys(path: &Path) -> HashSet<String> {
         .collect()
 }
 
+/// The value of `key` in the `.env` at `path`, if set and non-empty.
+/// For server-side checks only (e.g. "does this path exist"): never
+/// send the result to a client.
+pub(crate) fn read_value(path: &Path, key: &str) -> Option<String> {
+    parse_env_file(path)
+        .into_iter()
+        .find(|(k, v)| k == key && !v.is_empty())
+        .map(|(_, v)| v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
