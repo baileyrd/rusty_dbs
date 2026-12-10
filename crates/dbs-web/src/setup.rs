@@ -762,14 +762,18 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
 }
 
 /// Sets every directory under `dir` to 0700 and every file to 0600 (unix).
+/// Symlinks already on disk are neither followed nor changed, so the walk
+/// can never touch anything outside `dir`.
 fn tighten_tree(dir: &Path) -> Result<(), String> {
-    for entry in
-        std::fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?
-    {
-        let path = entry
-            .map_err(|e| format!("could not read {}: {e}", dir.display()))?
-            .path();
-        if path.is_dir() {
+    let read_err = |e: std::io::Error| format!("could not read {}: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(read_err)? {
+        let entry = entry.map_err(read_err)?;
+        let kind = entry.file_type().map_err(read_err)?;
+        let path = entry.path();
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
             restrict_strict(&path, 0o700)?;
             tighten_tree(&path)?;
         } else {
@@ -1214,6 +1218,29 @@ mod tests {
             writer.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightening_never_follows_symlinks_out_of_the_session_dir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("dbs-symlink-perm-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        std::fs::write(&outside_file, "x").unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        symlink(&outside_file, session.join("file-link")).unwrap();
+        symlink(&outside, session.join("dir-link")).unwrap();
+        tighten_tree(&session).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&outside_file), 0o644);
+        assert_eq!(mode(&outside), 0o755);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
