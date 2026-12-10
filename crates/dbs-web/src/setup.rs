@@ -811,8 +811,40 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
 
 /// Sets every directory under `dir` to 0700 and every file to 0600 (unix).
 /// Symlinks already on disk are neither followed nor changed, so the walk
-/// can never touch anything outside `dir`.
+/// can never touch anything outside `dir`. Files with several hard links are
+/// refused up front (before any change): chmod would alter the shared inode,
+/// which may also be reachable from outside `dir`.
 fn tighten_tree(dir: &Path) -> Result<(), String> {
+    reject_shared_files(dir)?;
+    apply_tighten(dir)
+}
+
+#[cfg(unix)]
+fn reject_shared_files(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let read_err = |e: std::io::Error| format!("could not read {}: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(read_err)? {
+        let entry = entry.map_err(read_err)?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(read_err)?;
+        if meta.is_dir() {
+            reject_shared_files(&path)?;
+        } else if meta.is_file() && meta.nlink() > 1 {
+            return Err(format!(
+                "{} has multiple hard links; refusing to change its permissions",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn reject_shared_files(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn apply_tighten(dir: &Path) -> Result<(), String> {
     let read_err = |e: std::io::Error| format!("could not read {}: {e}", dir.display());
     for entry in std::fs::read_dir(dir).map_err(read_err)? {
         let entry = entry.map_err(read_err)?;
@@ -823,7 +855,7 @@ fn tighten_tree(dir: &Path) -> Result<(), String> {
         }
         if kind.is_dir() {
             restrict_strict(&path, 0o700)?;
-            tighten_tree(&path)?;
+            apply_tighten(&path)?;
         } else {
             restrict_strict(&path, 0o600)?;
         }
@@ -1348,6 +1380,28 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&outside_file), 0o644);
         assert_eq!(mode(&outside), 0o755);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_files_are_refused_before_any_permission_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("hardlink");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let other = session.join("other.txt");
+        std::fs::write(&other, "y").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&outside, session.join("linked")).unwrap();
+        let err = tighten_tree(&session).unwrap_err();
+        assert!(err.contains("hard links"), "{err}");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&outside), 0o644);
+        assert_eq!(mode(&other), 0o644);
         std::fs::remove_dir_all(&dir).ok();
     }
 
