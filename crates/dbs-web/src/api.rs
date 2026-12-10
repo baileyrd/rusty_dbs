@@ -837,17 +837,14 @@ type SecretKeysByType = HashMap<String, Vec<String>>;
 fn allowed_secret_keys(
     config: &dbs_core::Config,
 ) -> Result<(Vec<String>, SecretKeysByType), DbsError> {
-    let mut storage = open_storage(config)?;
+    // Registry only: no storage is opened, so rejecting a request leaves the
+    // production database untouched.
     let (registry, _report) = build_registry(config);
-    let runner = SubprocessRunner::new(config);
-    let service = BackupService::new(&mut storage, config, &registry, &runner);
-    let connectors = service.list_connectors();
-
     let mut keys_by_type = HashMap::new();
     let mut allowed: Vec<String> = Vec::new();
-    for c in &connectors {
-        keys_by_type.insert(c.type_.clone(), c.secret_keys.clone());
-        for key in &c.secret_keys {
+    for c in registry.all() {
+        keys_by_type.insert(c.type_.clone(), c.handshake.secret_keys.clone());
+        for key in &c.handshake.secret_keys {
             if !allowed.contains(key) {
                 allowed.push(key.clone());
             }

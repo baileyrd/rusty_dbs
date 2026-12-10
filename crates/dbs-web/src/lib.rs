@@ -1801,6 +1801,8 @@ mod tests {
         let (s, _) =
             post_multipart_file(router, "/api/secrets/OTHER_COOKIES_FILE/import", "c", ok).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "no connector declares the key");
+        // Rejected input never opens (and so never migrates) the database.
+        assert!(!config.database_path().exists());
         let (s, _) = post_multipart_file(
             serve(config, false),
             "/api/secrets/FIXTURE_COOKIES_FILE/import",
