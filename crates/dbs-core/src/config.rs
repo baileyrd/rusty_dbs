@@ -767,6 +767,28 @@ database = \"dbs.sqlite3\"
     }
 
     #[test]
+    fn media_storage_is_opt_in_for_reddit_youtube_and_raindrop() {
+        let file = write_temp_toml(
+            r#"
+            [sources.reddit]
+            type = "reddit"
+            [sources.youtube]
+            type = "youtube"
+            [sources.raindrop]
+            type = "raindrop"
+            [sources.optin]
+            type = "reddit"
+            store_media = true
+            "#,
+        );
+        let config = load_config(&file.path).unwrap();
+        for name in ["reddit", "youtube", "raindrop"] {
+            assert!(!config.sources[name].store_media, "{name} must default off");
+        }
+        assert!(config.sources["optin"].store_media);
+    }
+
+    #[test]
     fn load_config_parses_an_export_override_block() {
         let file = write_temp_toml(
             r#"
