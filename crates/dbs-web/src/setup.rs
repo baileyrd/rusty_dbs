@@ -386,12 +386,12 @@ fn save_captured_state(kind: &str, script_out: &Path, target_path: &Path) -> Res
         create_private_dir(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
     }
-    write_private(target_path, &contents)
+    write_private(target_path, contents.as_bytes())
         .map_err(|e| format!("could not write {}: {e}", target_path.display()))
 }
 
 /// `chmod mode` on unix, failing if it cannot be set (a no-op elsewhere).
-fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
+pub(crate) fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -407,7 +407,7 @@ fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
 
 /// Creates `dir` (and parents) with mode 0700 on unix, so captured
 /// credentials are not listable by other local users.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -424,7 +424,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// owner-only sibling file that is then renamed over `path`, so an
 /// existing, more permissive file is replaced rather than rewritten
 /// in place. Errors propagate; nothing is left behind on failure.
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -450,7 +450,7 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     };
     // Only this call's own file is cleaned up, and only once it exists.
     let result = file
-        .write_all(contents.as_bytes())
+        .write_all(contents)
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
@@ -707,8 +707,9 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
         .map_err(|e| format!("not a valid zip file: {e}"))?;
 
-    std::fs::create_dir_all(target_dir)
+    create_private_dir(target_dir)
         .map_err(|e| format!("could not create {}: {e}", target_dir.display()))?;
+    restrict_strict(target_dir, 0o700)?;
     let base = target_dir
         .canonicalize()
         .map_err(|e| format!("could not resolve {}: {e}", target_dir.display()))?;
@@ -755,7 +756,27 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
         .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
     archive
         .extract_with_options(target_dir, options)
-        .map_err(|e| format!("failed to extract zip: {e}"))
+        .map_err(|e| format!("failed to extract zip: {e}"))?;
+    // Whatever modes the archive carried, the profile is owner-only.
+    tighten_tree(target_dir)
+}
+
+/// Sets every directory under `dir` to 0700 and every file to 0600 (unix).
+fn tighten_tree(dir: &Path) -> Result<(), String> {
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?
+    {
+        let path = entry
+            .map_err(|e| format!("could not read {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            restrict_strict(&path, 0o700)?;
+            tighten_tree(&path)?;
+        } else {
+            restrict_strict(&path, 0o600)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -950,7 +971,7 @@ mod tests {
         std::fs::write(&bystander, "keep me").unwrap();
         let target = dir.join("c");
         std::fs::create_dir(&target).unwrap(); // rename onto a directory fails
-        assert!(write_private(&target, "secret").is_err());
+        assert!(write_private(&target, b"secret").is_err());
         assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "keep me");
         let names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1193,6 +1214,30 @@ mod tests {
             writer.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_extracted_session_is_owner_only_whatever_the_archive_says() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dbs-zip-perm-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let target = dir.join("profile");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let loose = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+            zip.add_directory("Default", loose).unwrap();
+            zip.start_file("Default/Cookies", loose).unwrap();
+            zip.write_all(b"dummy").unwrap();
+            zip.finish().unwrap();
+        }
+        extract_session_zip(&buf.into_inner(), &target).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o700);
+        assert_eq!(mode(&target.join("Default")), 0o700);
+        assert_eq!(mode(&target.join("Default").join("Cookies")), 0o600);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

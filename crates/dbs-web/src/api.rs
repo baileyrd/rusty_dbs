@@ -1310,20 +1310,16 @@ async fn capture_source(
 /// captures directory (`<base_dir>/captures/`) won't exist on a fresh
 /// server until the first import.
 fn write_capture_file(path: &FsPath, data: &[u8]) -> Result<(), ApiError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("could not create {}: {e}", parent.display()),
-            )
-        })?;
-    }
-    std::fs::write(path, data).map_err(|e| {
+    let fail = |what: &str, p: &FsPath, e: std::io::Error| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not write {}: {e}", path.display()),
+            format!("could not {what} {}: {e}", p.display()),
         )
-    })
+    };
+    if let Some(parent) = path.parent() {
+        crate::setup::create_private_dir(parent).map_err(|e| fail("create", parent, e))?;
+    }
+    crate::setup::write_private(path, data).map_err(|e| fail("write", path, e))
 }
 
 /// Where a capture or import for `target` is stored: the connector's
