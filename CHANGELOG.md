@@ -10,6 +10,14 @@ yet, so everything so far is under Unreleased.
 
 ## [Unreleased]
 
+### Added
+- **Session keys on the API keys page.** `*_SESSION_DIR` and `*_COOKIES_FILE`
+  keys (Reddit, Skool, Udemy, YouTube) now show capture steps, an Import
+  button (`POST /api/secrets/:name/import`, a `cookies.txt` or a `dbs capture`
+  zip from your own machine) and a status (valid / expired / missing / invalid)
+  instead of a bare text field. Imports are owner-only; status never exposes
+  cookie contents or paths.
+
 ### Security
 - **`dbs serve` auth hardening.** `?token=` is no longer accepted in any
   URL: `POST /api/login` trades the bearer token for an `HttpOnly`,

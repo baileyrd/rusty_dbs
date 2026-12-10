@@ -1389,6 +1389,45 @@ async function clearSecret(name) {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// Session-style keys (a cookies.txt or a captured profile) are not typed in:
+// they are captured in the user's own browser and imported. The card shows
+// how, an Import button, and whether a usable session is stored (never its
+// contents).
+const SESSION_HELP = {
+  cookies: [
+    "Log in to the site in your normal desktop browser.",
+    "Export its cookies as a Netscape cookies.txt with a browser extension (e.g. \"Get cookies.txt LOCALLY\"), for that site only.",
+    "Click Import and choose the file. It is stored owner-only on the server.",
+  ],
+  session: [
+    "On a computer with a screen, run  dbs capture <source-name>  and log in when the browser opens.",
+    "It writes a .zip of the login session.",
+    "Click Import and choose that .zip. It is stored owner-only on the server.",
+  ],
+};
+const SESSION_BADGE = {
+  ok: ["success", "valid"], unset: ["failed", "not set"], missing: ["failed", "file missing"],
+  invalid: ["failed", "invalid"], expired: ["failed", "expired"],
+};
+
+function sessionCard(s) {
+  const [cls, label] = SESSION_BADGE[s.session.state] || ["failed", s.session.state];
+  const steps = el("ol", { className: "muted hint-line" },
+    ...(SESSION_HELP[s.session.kind] || []).map((t) => el("li", { textContent: t })));
+  const row = el("div", { className: "row wrap", style: "gap:0.5rem;" },
+    el("strong", { className: "mono", textContent: s.name }), badge(cls, label));
+  if (META.setup_enabled) row.append(importControl(`/api/secrets/${encodeURIComponent(s.name)}/import`));
+  if (s.in_env_file) {
+    const clear = el("button", { className: "btn small", textContent: "Clear" });
+    clear.addEventListener("click", () => clearSecret(s.name));
+    row.append(clear);
+  }
+  const children = [row, el("div", { className: "tag", textContent: s.session.detail + " · used by: " + (s.sources.join(", ") || "—") })];
+  if (META.setup_enabled) children.push(steps);
+  else children.push(el("div", { className: "muted hint-line", textContent: "Importing is off. Restart the server with  dbs serve --allow-setup" }));
+  return el("div", { className: "connector" }, ...children);
+}
+
 async function loadSecrets() {
   const box = $("#secrets-list");
   box.innerHTML = "";
@@ -1405,6 +1444,7 @@ async function loadSecrets() {
       box.append(el("div", { className: "muted hint-line", textContent: "None of your configured sources require an API key." }));
     }
     data.secrets.forEach((s) => {
+      if (s.session) { box.append(sessionCard(s)); return; }
       const status = s.set
         ? badge("success", s.in_env_file ? "set" : "set (process env)")
         : badge("failed", "not set");

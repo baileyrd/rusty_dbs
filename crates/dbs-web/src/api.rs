@@ -38,6 +38,7 @@ use dbs_core::{
 
 use crate::build_registry;
 use crate::jobs::{Job, JobAlreadyRunning, JobSnapshot};
+use crate::setup::{session_status, SessionKind};
 use crate::AppState;
 
 /// Export formats `dbs export --format` accepts (`dbs-cli/src/main.rs`'s
@@ -113,6 +114,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/sources/:name/tags", get(source_tags))
         .route("/api/secrets", get(secrets).post(set_secret))
         .route("/api/secrets/:name", delete(delete_secret))
+        .route("/api/secrets/:name/import", post(import_secret))
         .route("/api/backup", post(start_backup))
         .route("/api/backup/current", get(current_backup))
         .route("/api/backup/:id/cancel", post(cancel_backup))
@@ -835,17 +837,14 @@ type SecretKeysByType = HashMap<String, Vec<String>>;
 fn allowed_secret_keys(
     config: &dbs_core::Config,
 ) -> Result<(Vec<String>, SecretKeysByType), DbsError> {
-    let mut storage = open_storage(config)?;
+    // Registry only: no storage is opened, so rejecting a request leaves the
+    // production database untouched.
     let (registry, _report) = build_registry(config);
-    let runner = SubprocessRunner::new(config);
-    let service = BackupService::new(&mut storage, config, &registry, &runner);
-    let connectors = service.list_connectors();
-
     let mut keys_by_type = HashMap::new();
     let mut allowed: Vec<String> = Vec::new();
-    for c in &connectors {
-        keys_by_type.insert(c.type_.clone(), c.secret_keys.clone());
-        for key in &c.secret_keys {
+    for c in registry.all() {
+        keys_by_type.insert(c.type_.clone(), c.handshake.secret_keys.clone());
+        for key in &c.handshake.secret_keys {
             if !allowed.contains(key) {
                 allowed.push(key.clone());
             }
@@ -907,13 +906,24 @@ async fn secrets(State(state): State<AppState>) -> Result<Json<Value>, ApiError>
             .map(|key| {
                 let is_in_env_file = in_env_file.contains(key);
                 let is_in_process_env = std::env::var(key).is_ok();
-                json!({
+                let mut entry = json!({
                     "name": key,
                     "set": is_in_env_file || is_in_process_env,
                     "in_env_file": is_in_env_file,
                     "in_process_env": is_in_process_env,
                     "sources": sources_by_key[key],
-                })
+                });
+                if let Some(kind) = SessionKind::of_key(key) {
+                    let value = crate::envfile::read_value(&env_path, key)
+                        .or_else(|| std::env::var(key).ok().filter(|v| !v.is_empty()));
+                    let status = session_status(kind, value.as_deref(), unix_now());
+                    entry["session"] = json!({
+                        "kind": kind.as_str(),
+                        "state": status.state,
+                        "detail": status.detail,
+                    });
+                }
+                entry
             })
             .collect();
 
@@ -982,6 +992,57 @@ async fn set_secret(
     Ok(Json(
         json!({"name": name, "shadowed_by_process_env": shadowed_by_process_env}),
     ))
+}
+
+/// `POST /api/secrets/:name/import` — uploads a session artifact (a
+/// `cookies.txt` for `*_COOKIES_FILE`, a zipped profile for
+/// `*_SESSION_DIR`) from the user's own machine, stores it owner-only
+/// under `<base_dir>/captures/` and points the key at it. The key must be
+/// a session-style key some registered connector declares.
+async fn import_secret(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    require_setup_enabled(&state)?;
+    let kind = SessionKind::of_key(&name).ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{name:?} is not a session key (*_SESSION_DIR or *_COOKIES_FILE)"),
+        )
+    })?;
+    let data = read_upload(multipart).await?;
+    let config = state.config.current();
+    tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let (allowed, _) = allowed_secret_keys(&config)?;
+        if !allowed.contains(&name) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("{name:?} is not a secret key any registered connector declares"),
+            ));
+        }
+        let file = name.to_ascii_lowercase().replace('_', "-");
+        let path = config.base_dir.join("captures").join(file);
+        let path = PathBuf::from(dbs_core::display_path(&path));
+        let capture_kind = match kind {
+            SessionKind::Dir => "browser_session",
+            SessionKind::Cookies => "browser_cookies",
+        };
+        install_capture(capture_kind, &data, &path, &fs_rename, || {
+            crate::envfile::set_var(&config.env_file_path(), &name, &path.to_string_lossy())
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })?;
+        Ok(json!({ "note": format!("Imported \u{2014} {name} set.") }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `DELETE /api/secrets/:name` — removes one secret from the `.env`
@@ -1372,6 +1433,135 @@ fn register_capture(
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Validates an uploaded session artifact for capture `kind` and writes it
+/// to `target_path` (owner-only). Nothing is written when validation fails.
+fn store_capture(kind: &str, data: &[u8], target_path: &FsPath) -> Result<(), ApiError> {
+    let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
+    match kind {
+        "browser_session" => crate::setup::extract_session_zip(data, target_path).map_err(bad),
+        "browser_cookies" => {
+            crate::setup::validate_netscape_cookies(&String::from_utf8_lossy(data)).map_err(bad)?;
+            write_capture_file(target_path, data)
+        }
+        _ => {
+            crate::setup::validate_storage_state(&String::from_utf8_lossy(data)).map_err(bad)?;
+            write_capture_file(target_path, data)
+        }
+    }
+}
+
+/// Removes a file or directory we own, never following a symlink.
+fn discard(path: &FsPath) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => drop(std::fs::remove_dir_all(path)),
+        Ok(_) => drop(std::fs::remove_file(path)),
+        Err(_) => {}
+    }
+}
+
+static IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn fs_rename(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+type Rename<'a> = &'a dyn Fn(&FsPath, &FsPath) -> std::io::Result<()>;
+
+/// Stores a capture at `path` and runs `register`, all or nothing: the upload
+/// is staged beside `path`, swapped in with the previous capture kept aside as
+/// `<name>.old`, and if `register` fails the previous capture is restored (or
+/// the new one removed), so a failed save never leaves partial credential
+/// state. A backup that cannot be restored is kept, never deleted, and blocks
+/// later imports until someone resolves it. Errors name files only, never
+/// paths or contents. `rename` is injectable so tests can fail it.
+fn install_capture(
+    kind: &str,
+    data: &[u8],
+    path: &FsPath,
+    rename: Rename,
+    register: impl FnOnce() -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let sibling = |suffix: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    let (staged, backup) = (sibling(".new"), sibling(".old"));
+    let backup_name = backup
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    // One import at a time: concurrent saves would share the staging paths.
+    let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let io = |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "an earlier import left an unresolved backup ({backup_name}) in the captures \
+                 directory; it may be the only copy of the previous capture. Restore it \
+                 (rename it over the capture) or remove it, then import again"
+            ),
+        ));
+    }
+    discard(&staged);
+    if let Err(e) = store_capture(kind, data, &staged) {
+        discard(&staged);
+        return Err(e);
+    }
+    let had_previous = std::fs::symlink_metadata(path).is_ok();
+    if had_previous {
+        rename(path, &backup).map_err(|e| {
+            discard(&staged);
+            io(e)
+        })?;
+    }
+    // Undo the swap. When the previous capture cannot be put back, keep the
+    // backup and say so instead of silently losing it.
+    let restore = |cause: ApiError| {
+        discard(path);
+        if had_previous && rename(&backup, path).is_err() {
+            return ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "import failed ({}) and the previous capture could not be restored; \
+                     it is preserved as {backup_name}. Rename it back over the capture \
+                     before importing again",
+                    cause.1
+                ),
+            );
+        }
+        cause
+    };
+    if let Err(e) = rename(&staged, path) {
+        discard(&staged);
+        return Err(restore(io(e)));
+    }
+    if let Err(e) = register() {
+        return Err(restore(e));
+    }
+    discard(&backup);
+    Ok(())
+}
+
+/// Reads the single `file` field of an upload.
+async fn read_upload(mut multipart: Multipart) -> Result<Vec<u8>, ApiError> {
+    let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| bad(e.to_string()))?
+    {
+        if field.name() == Some("file") {
+            return Ok(field
+                .bytes()
+                .await
+                .map_err(|e| bad(e.to_string()))?
+                .to_vec());
+        }
+    }
+    Err(bad("no \"file\" field in the upload".to_string()))
+}
+
 /// Shared body for `POST /api/connectors/:type/import` and
 /// `POST /api/sources/:name/import` — `apiUpload`'s (`app.js`)
 /// counterpart to live capture for a headless server: `dbs capture` on
@@ -1387,31 +1577,10 @@ fn register_capture(
 async fn import_capture(
     state: &AppState,
     target: String,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     require_setup_enabled(state)?;
-    let mut data: Option<Vec<u8>> = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?
-    {
-        if field.name() == Some("file") {
-            data = Some(
-                field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?
-                    .to_vec(),
-            );
-        }
-    }
-    let data = data.ok_or_else(|| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            "no \"file\" field in the upload".to_string(),
-        )
-    })?;
+    let data = read_upload(multipart).await?;
 
     let config = state.config.current();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
@@ -1429,22 +1598,7 @@ async fn import_capture(
         }
 
         let target_path = capture_target_path(&config, &target, &spec)?;
-        match spec.kind.as_str() {
-            "browser_session" => crate::setup::extract_session_zip(&data, &target_path)
-                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?,
-            "browser_cookies" => {
-                let text = String::from_utf8_lossy(&data);
-                crate::setup::validate_netscape_cookies(&text)
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                write_capture_file(&target_path, &data)?;
-            }
-            _ => {
-                let text = String::from_utf8_lossy(&data);
-                crate::setup::validate_storage_state(&text)
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-                write_capture_file(&target_path, &data)?;
-            }
-        }
+        store_capture(&spec.kind, &data, &target_path)?;
         register_capture(&config, &spec, &target_path)?;
 
         Ok(json!({
@@ -1765,5 +1919,124 @@ mod tests {
         let mut row = json!(["not", "an", "object"]);
         annotate_install_requirements(&mut row, &registry);
         assert_eq!(row, json!(["not", "an", "object"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_installs_of_one_capture_never_interleave() {
+        let dir = std::env::temp_dir().join(format!("dbs-install-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cap");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let body =
+                        format!("# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tn\t{i}\n");
+                    install_capture(
+                        "browser_cookies",
+                        body.as_bytes(),
+                        &path,
+                        &fs_rename,
+                        || Ok(()),
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Netscape HTTP Cookie File\n.a.com"));
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cap"], "no staged or backup leftovers");
+    }
+
+    #[cfg(unix)]
+    fn install_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dbs-install-{label}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    const COOKIES: &[u8] = b"# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tn\tv\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restore_keeps_the_backup_and_reports_a_recovery_error() {
+        let dir = install_dir("restore-fails");
+        let path = dir.join("cap");
+        std::fs::write(&path, b"previous-capture").unwrap();
+        // Registration fails, then the rename back from `.old` fails too.
+        let rename = |from: &FsPath, to: &FsPath| {
+            if from.extension().is_some_and(|e| e == "old") {
+                Err(std::io::Error::other("injected"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let err = install_capture("browser_cookies", COOKIES, &path, &rename, || {
+            Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "register failed".into(),
+            ))
+        })
+        .unwrap_err();
+        assert!(err.1.contains("cap.old"), "{}", err.1);
+        assert!(err.1.contains("could not be restored"));
+        assert!(
+            !err.1.contains(dir.to_str().unwrap()),
+            "no paths in the error"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("cap.old")).unwrap(),
+            b"previous-capture"
+        );
+        assert!(!dir.join("cap.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolved_backup_blocks_the_next_import_and_is_never_overwritten() {
+        let dir = install_dir("blocked");
+        let path = dir.join("cap");
+        std::fs::write(dir.join("cap.old"), b"only-copy").unwrap();
+        let err =
+            install_capture("browser_cookies", COOKIES, &path, &fs_rename, || Ok(())).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("cap.old"));
+        assert_eq!(std::fs::read(dir.join("cap.old")).unwrap(), b"only-copy");
+        assert!(
+            !path.exists() && !dir.join("cap.new").exists(),
+            "nothing was staged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_swap_restores_the_previous_capture() {
+        let dir = install_dir("swap-fails");
+        let path = dir.join("cap");
+        std::fs::write(&path, b"previous-capture").unwrap();
+        let rename = |from: &FsPath, to: &FsPath| {
+            if from.extension().is_some_and(|e| e == "new") {
+                Err(std::io::Error::other("injected"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        install_capture("browser_cookies", COOKIES, &path, &rename, || Ok(())).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous-capture");
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["cap"]);
     }
 }

@@ -1695,6 +1695,208 @@ mod tests {
         assert_eq!(secrets[0]["sources"], serde_json::json!(["a"]));
     }
 
+    /// Config with a fixture connector declaring `key` and one source using it.
+    #[cfg(unix)]
+    fn session_key_config(label: &str, key: &str) -> dbs_core::Config {
+        let mut config = test_config();
+        config.connectors_dir = Some(connectors_dir_with_a_fixture_connector_requiring_auth(
+            label, key,
+        ));
+        config.base_dir = temp_base_dir(label);
+        config.sources.insert(
+            "a".to_string(),
+            dbs_core::SourceConfig {
+                name: "a".to_string(),
+                type_: "fixture".to_string(),
+                enabled: true,
+                schedule: None,
+                reconcile_every_runs: None,
+                store_media: false,
+                max_media_mb: 0,
+                requires_vpn: false,
+                keep_revisions: 0,
+                export: None,
+                options: std::collections::HashMap::new(),
+            },
+        );
+        config
+    }
+
+    #[cfg(unix)]
+    fn serve(config: dbs_core::Config, allow_setup: bool) -> Router {
+        router(
+            None,
+            ServeOptions {
+                config,
+                allow_setup,
+                schedule: false,
+                public_origin: None,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_stores_cookies_owner_only_and_reports_a_valid_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = session_key_config("secret-import-ok", "FIXTURE_COOKIES_FILE");
+        let base = config.base_dir.clone();
+        let router = serve(config, true);
+
+        let (_, before) = get_json(router.clone(), "/api/secrets").await;
+        assert_eq!(before["secrets"][0]["session"]["state"], "unset");
+        assert_eq!(before["secrets"][0]["session"]["kind"], "cookies");
+
+        let cookies =
+            b"# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tsid\ttopsecret\n";
+        let (status, _) = post_multipart_file(
+            router.clone(),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "cookies.txt",
+            cookies,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let stored = base.join("captures").join("fixture-cookies-file");
+        assert_eq!(std::fs::read(&stored).unwrap(), cookies);
+        let mode = std::fs::metadata(&stored).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let (_, after) = get_json(router, "/api/secrets").await;
+        assert_eq!(after["secrets"][0]["session"]["state"], "ok");
+        // Status never carries cookie content or the stored path.
+        let dump = after.to_string();
+        assert!(!dump.contains("topsecret"));
+        assert!(!dump.contains("captures"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_rejects_garbage_and_changes_nothing() {
+        let config = session_key_config("secret-import-bad", "FIXTURE_COOKIES_FILE");
+        let base = config.base_dir.clone();
+        let (status, body) = post_multipart_file(
+            serve(config, true),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "x.txt",
+            b"not cookies",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["detail"].as_str().unwrap().contains("Netscape"));
+        assert!(!base.join(".env").exists());
+        assert!(!base.join("captures").join("fixture-cookies-file").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_refuses_plain_tokens_unknown_keys_and_disabled_setup() {
+        let config = session_key_config("secret-import-refuse", "FIXTURE_TOKEN");
+        let router = serve(config.clone(), true);
+        let ok = b"# Netscape HTTP Cookie File\n";
+        let (s, _) =
+            post_multipart_file(router.clone(), "/api/secrets/FIXTURE_TOKEN/import", "c", ok).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a token is not a session key");
+        let (s, _) =
+            post_multipart_file(router, "/api/secrets/OTHER_COOKIES_FILE/import", "c", ok).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "no connector declares the key");
+        // Rejected input never opens (and so never migrates) the database.
+        assert!(!config.database_path().exists());
+        let (s, _) = post_multipart_file(
+            serve(config, false),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "c",
+            ok,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_rolls_back_when_the_env_entry_cannot_be_saved() {
+        let config = session_key_config("secret-import-rollback", "FIXTURE_COOKIES_FILE");
+        let captures = config.base_dir.join("captures");
+        let live = captures.join("fixture-cookies-file");
+        std::fs::create_dir_all(&captures).unwrap();
+        std::fs::write(&live, b"# Netscape HTTP Cookie File\nprevious\n").unwrap();
+        // A directory where `.env` should be makes registration fail.
+        std::fs::create_dir_all(config.base_dir.join(".env")).unwrap();
+        let cookies = b"# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tsid\tnew\n";
+        let (status, _) = post_multipart_file(
+            serve(config, true),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "c.txt",
+            cookies,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            b"# Netscape HTTP Cookie File\nprevious\n"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(&captures)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["fixture-cookies-file"],
+            "no staged or backup leftovers"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_leaves_nothing_behind_on_a_failed_first_save() {
+        let config = session_key_config("secret-import-rollback-first", "FIXTURE_COOKIES_FILE");
+        let captures = config.base_dir.join("captures");
+        std::fs::create_dir_all(config.base_dir.join(".env")).unwrap();
+        let cookies = b"# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tsid\tnew\n";
+        let (status, _) = post_multipart_file(
+            serve(config, true),
+            "/api/secrets/FIXTURE_COOKIES_FILE/import",
+            "c.txt",
+            cookies,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read_dir(&captures).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secrets_import_extracts_a_session_zip_for_a_session_dir_key() {
+        use std::io::Write;
+        let config = session_key_config("secret-import-zip", "FIXTURE_SESSION_DIR");
+        let base = config.base_dir.clone();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.start_file("Default/Cookies", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"x").unwrap();
+            zip.finish().unwrap();
+        }
+        let router = serve(config, true);
+        let (status, _) = post_multipart_file(
+            router.clone(),
+            "/api/secrets/FIXTURE_SESSION_DIR/import",
+            "s.zip",
+            buf.get_ref(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(base
+            .join("captures/fixture-session-dir/Default/Cookies")
+            .is_file());
+        let (_, body) = get_json(router, "/api/secrets").await;
+        assert_eq!(body["secrets"][0]["session"]["state"], "ok");
+        assert_eq!(body["secrets"][0]["session"]["kind"], "session");
+    }
+
     #[tokio::test]
     async fn api_set_secret_rejects_an_unrecognized_key_name() {
         let mut config = test_config();

@@ -599,6 +599,105 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
     Err(StepFailure::Exit(status.code(), reason))
 }
 
+/// What a session-style secret key points at, by naming convention:
+/// `*_SESSION_DIR` is a Playwright profile directory (a zip upload),
+/// `*_COOKIES_FILE` a Netscape `cookies.txt`. Anything else is a plain
+/// token and `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    Dir,
+    Cookies,
+}
+
+impl SessionKind {
+    pub fn of_key(key: &str) -> Option<Self> {
+        if key.ends_with("_SESSION_DIR") {
+            Some(Self::Dir)
+        } else if key.ends_with("_COOKIES_FILE") {
+            Some(Self::Cookies)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dir => "session",
+            Self::Cookies => "cookies",
+        }
+    }
+}
+
+/// Health of a stored session, derived without exposing its contents.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionStatus {
+    /// `ok`, `unset`, `missing` (set but nothing at the path), `invalid`
+    /// or `expired`.
+    pub state: &'static str,
+    pub detail: String,
+}
+
+impl SessionStatus {
+    fn new(state: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            state,
+            detail: detail.into(),
+        }
+    }
+}
+
+const MAX_STATUS_COOKIES_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Inspects the session at `value` (the secret's value, a path) for `kind`.
+/// Never follows a symlink and never returns cookie content.
+pub fn session_status(kind: SessionKind, value: Option<&str>, now: u64) -> SessionStatus {
+    let Some(value) = value else {
+        return SessionStatus::new("unset", "nothing captured yet");
+    };
+    let path = Path::new(value);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return SessionStatus::new("missing", "the saved path no longer exists");
+    };
+    match kind {
+        SessionKind::Dir if meta.is_dir() => dir_status(path),
+        SessionKind::Cookies if meta.is_file() => cookies_status(path, meta.len(), now),
+        _ => SessionStatus::new("invalid", "the saved path is not the expected kind"),
+    }
+}
+
+fn dir_status(dir: &Path) -> SessionStatus {
+    match std::fs::read_dir(dir).map(|mut d| d.next().is_some()) {
+        Ok(true) => SessionStatus::new("ok", "session profile present"),
+        Ok(false) => SessionStatus::new("invalid", "session directory is empty"),
+        Err(_) => SessionStatus::new("invalid", "session directory is unreadable"),
+    }
+}
+
+fn cookies_status(path: &Path, len: u64, now: u64) -> SessionStatus {
+    if len > MAX_STATUS_COOKIES_BYTES {
+        return SessionStatus::new("invalid", "cookies file is unreasonably large");
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SessionStatus::new("invalid", "cookies file is unreadable");
+    };
+    if validate_netscape_cookies(&text).is_err() {
+        return SessionStatus::new("invalid", "not a Netscape cookies.txt");
+    }
+    // Field 5 is the expiry (0 = session cookie, which never ages out here).
+    let expiries: Vec<u64> = text
+        .lines()
+        .map(|l| l.strip_prefix("#HttpOnly_").unwrap_or(l))
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').nth(4)?.parse().ok())
+        .collect();
+    let live = expiries.iter().filter(|&&e| e == 0 || e > now).count();
+    match (expiries.len(), live) {
+        (0, _) => SessionStatus::new("invalid", "no cookies found"),
+        (n, 0) => SessionStatus::new("expired", format!("all {n} cookies have expired")),
+        (n, l) => SessionStatus::new("ok", format!("{l} of {n} cookies still valid")),
+    }
+}
+
 /// Raises unless `text` looks like a Netscape `cookies.txt`: the
 /// conventional `# Netscape HTTP Cookie File` header, or at least one
 /// well-formed tab-delimited 7-field cookie row (blank/`#` lines
@@ -1553,5 +1652,60 @@ mod tests {
         let err = extract_session_zip(b"not a zip", &target).unwrap_err();
         assert!(err.contains("not a valid zip file"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_kind_follows_the_key_naming_convention() {
+        assert_eq!(
+            SessionKind::of_key("REDDIT_SESSION_DIR"),
+            Some(SessionKind::Dir)
+        );
+        assert_eq!(
+            SessionKind::of_key("UDEMY_COOKIES_FILE"),
+            Some(SessionKind::Cookies)
+        );
+        assert_eq!(SessionKind::of_key("RAINDROP_TOKEN"), None);
+    }
+
+    #[test]
+    fn session_status_classifies_cookie_files_without_reading_them_out() {
+        let dir = temp_dir("session-status");
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let st = |v: Option<&str>| session_status(SessionKind::Cookies, v, 1_000);
+        assert_eq!(st(None).state, "unset");
+        assert_eq!(st(Some("/definitely/not/here")).state, "missing");
+        assert_eq!(st(Some(&write("junk", "hello"))).state, "invalid");
+        let live = write(
+            "live",
+            "# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t0\tn\tv\n",
+        );
+        assert_eq!(st(Some(&live)).state, "ok");
+        let old = write(
+            "old",
+            "# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t500\tn\tv\n",
+        );
+        assert_eq!(st(Some(&old)).state, "expired");
+        let mixed = write("mixed", "# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tFALSE\t500\tn\tv\n.a.com\tTRUE\t/\tFALSE\t9999\tm\tv\n");
+        assert_eq!(st(Some(&mixed)).detail, "1 of 2 cookies still valid");
+    }
+
+    #[test]
+    fn session_status_rejects_the_wrong_kind_of_path_and_empty_profiles() {
+        let dir = temp_dir("session-status-dir");
+        let d = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            session_status(SessionKind::Dir, Some(&d), 0).state,
+            "invalid"
+        );
+        std::fs::write(dir.join("f"), "x").unwrap();
+        assert_eq!(session_status(SessionKind::Dir, Some(&d), 0).state, "ok");
+        assert_eq!(
+            session_status(SessionKind::Cookies, Some(&d), 0).state,
+            "invalid"
+        );
     }
 }
