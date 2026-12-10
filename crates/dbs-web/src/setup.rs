@@ -321,8 +321,12 @@ pub(crate) fn capture_login_with(
         run_commands(&[pip_install_playwright(python)], emit)?;
     }
 
+    // A browser profile is written in a staged sibling and swapped in only
+    // once the person saved, so cancelling or failing never alters (or
+    // half-writes) the capture that backups already use.
+    let staged = sibling_path(target_path, ".capturing");
     let script_out = match spec.kind.as_str() {
-        "browser_session" => target_path.to_path_buf(),
+        "browser_session" => staged.clone(),
         "browser_cookies" | "browser_storage_state" => {
             let dir = std::env::temp_dir().join(format!(
                 "dbs-capture-{}-{}",
@@ -340,31 +344,62 @@ pub(crate) fn capture_login_with(
     };
     if spec.kind == "browser_session" {
         // Private before the browser writes cookies into it, and on failure too.
-        create_private_dir(target_path)
-            .map_err(|e| format!("could not create {}: {e}", target_path.display()))?;
-        restrict_strict(target_path, 0o700)?;
+        std::fs::remove_dir_all(&staged).ok();
+        create_private_dir(&staged)
+            .map_err(|e| format!("could not create {}: {e}", staged.display()))?;
+        restrict_strict(&staged, 0o700)?;
     }
     let argv = capture_argv(python, spec, &script_out, view.is_some());
 
     emit(format!("Opening {} on the server host.", spec.login_url));
-    match run_streaming_view(&argv, emit, view) {
+    let ran = match run_streaming_view(&argv, emit, view) {
         Err(StepFailure::Exit(Some(NO_BROWSER_EXIT), _)) => {
             emit("No browser could be started; installing Playwright's Chromium.".to_string());
-            run_commands(&[playwright_install_chromium(python)], emit)?;
-            run_streaming_view(&argv, emit, view).map_err(StepFailure::describe)?;
+            run_commands(&[playwright_install_chromium(python)], emit)
+                .and_then(|()| run_streaming_view(&argv, emit, view).map_err(StepFailure::describe))
         }
-        other => other.map_err(StepFailure::describe)?,
-    }
+        other => other.map_err(StepFailure::describe),
+    };
 
     if spec.kind == "browser_session" {
-        return Ok(());
+        let result = ran.and_then(|()| swap_in_profile(&staged, target_path));
+        std::fs::remove_dir_all(&staged).ok();
+        return result;
     }
+    ran?;
     let result = save_captured_state(&spec.kind, &script_out, target_path);
     if let Some(dir) = script_out.parent() {
         std::fs::remove_dir_all(dir).ok();
     }
     result?;
     emit(format!("Saved to {}.", target_path.display()));
+    Ok(())
+}
+
+/// `path` with `suffix` appended to its final component.
+fn sibling_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Replaces the profile at `target` with the staged one. The previous
+/// profile is kept until the swap succeeds and put back if it fails.
+fn swap_in_profile(staged: &Path, target: &Path) -> Result<(), String> {
+    let previous = sibling_path(target, ".capture-old");
+    std::fs::remove_dir_all(&previous).ok();
+    let had_previous = std::fs::symlink_metadata(target).is_ok();
+    if had_previous {
+        std::fs::rename(target, &previous)
+            .map_err(|e| format!("could not set aside the previous capture: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(staged, target) {
+        if had_previous {
+            std::fs::rename(&previous, target).ok();
+        }
+        return Err(format!("could not install the new capture: {e}"));
+    }
+    std::fs::remove_dir_all(&previous).ok();
     Ok(())
 }
 
@@ -1424,6 +1459,32 @@ mod tests {
         assert_eq!(*lines.lock().unwrap(), [r#"got {"t":"done"}"#]);
         assert!(!view.is_active(), "detached on exit");
         assert_eq!(view.frame_after(0), None, "frame dropped on exit");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_in_profile_replaces_the_previous_capture() {
+        let dir = temp_dir("swap");
+        let (target, staged) = (dir.join("p"), dir.join("p.capturing"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old"), "1").unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("new"), "2").unwrap();
+        swap_in_profile(&staged, &target).unwrap();
+        assert!(target.join("new").exists() && !target.join("old").exists());
+        assert!(!staged.exists() && !dir.join("p.capture-old").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_in_profile_restores_the_previous_capture_when_the_swap_fails() {
+        let dir = temp_dir("swap-fail");
+        let target = dir.join("p");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old"), "1").unwrap();
+        // The staged profile is missing, so the second rename fails.
+        assert!(swap_in_profile(&dir.join("missing"), &target).is_err());
+        assert!(target.join("old").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

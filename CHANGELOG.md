@@ -13,7 +13,7 @@ yet, so everything so far is under Unreleased.
 ### Added
 - **Sign in from inside the web app.** The capture browser can now run
   headless on the server and stream to the page (`POST
-  /api/{connectors,sources}/:name/capture?remote=1`, `GET /api/capture/view`,
+  /api/{connectors,sources}/:name/capture?remote=true`, `GET /api/capture/view`,
   `POST /api/capture/input`): click, type, scroll and paste in the panel, then
   Save login. Only the session cookies are kept, stored owner-only as before;
   frames live in memory and are dropped when the capture ends. Needs

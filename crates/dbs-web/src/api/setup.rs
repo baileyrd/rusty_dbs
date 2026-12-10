@@ -101,7 +101,7 @@ pub(super) async fn start_capture_job(
     }
 }
 
-/// `?remote=1` runs the capture browser headless and streams it to the UI
+/// `?remote=true` runs the capture browser headless and streams it to the UI
 /// (`/api/capture/view`, `/api/capture/input`) instead of opening a window
 /// on the server host.
 #[derive(Deserialize, Default)]

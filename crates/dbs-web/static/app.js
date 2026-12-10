@@ -1261,7 +1261,7 @@ async function installConnector(type, btn) {
 async function captureConnector(type, btn) {
   if (btn) btn.disabled = true;
   try {
-    const job = await api(`/api/connectors/${encodeURIComponent(type)}/capture?remote=1`, { method: "POST" });
+    const job = await api(`/api/connectors/${encodeURIComponent(type)}/capture?remote=true`, { method: "POST" });
     streamSetup(job.id, `${type}: login capture`);
     openCaptureView();
   } catch (e) { toast(e.message, "err"); if (btn) btn.disabled = false; }
@@ -1270,7 +1270,7 @@ async function captureConnector(type, btn) {
 async function sourceCapture(name, label, btn) {
   if (btn) btn.disabled = true;
   try {
-    const job = await api(`/api/sources/${encodeURIComponent(name)}/capture?remote=1`, { method: "POST" });
+    const job = await api(`/api/sources/${encodeURIComponent(name)}/capture?remote=true`, { method: "POST" });
     streamSetup(job.id, `${label}`);
     openCaptureView();
   } catch (e) { toast(e.message, "err"); if (btn) btn.disabled = false; }

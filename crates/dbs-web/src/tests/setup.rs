@@ -313,3 +313,18 @@ async fn capture_view_and_input_are_refused_with_no_setup() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn capture_remote_flag_takes_a_boolean_and_starts_a_job() {
+    let router = router(None, test_opts());
+    let (status, body) = post_json(
+        router.clone(),
+        "/api/connectors/nonexistent/capture?remote=true",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_u64().unwrap();
+    let snap = wait_until_setup_job_done(router, id).await;
+    assert_eq!(snap["status"], "error");
+}
