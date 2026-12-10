@@ -745,9 +745,37 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
         .map_err(|e| format!("not a valid zip file: {e}"))?;
 
-    // Validate the destination before changing anything about it.
-    ensure_private_dir(target_dir)?;
+    // Validate everything before the first mutation. The only side effect
+    // allowed here is creating a missing destination, which is removed again
+    // (it is still empty) if validation fails.
+    let created = std::fs::symlink_metadata(target_dir).is_err();
+    let validated = validate_import(&mut archive, target_dir);
+    if validated.is_err() && created {
+        std::fs::remove_dir(target_dir).ok();
+    }
+    validated?;
+
     restrict_strict(target_dir, 0o700)?;
+    // Playwright profiles hold no symlinks: drop them rather than trust
+    // their targets.
+    let options = zip::read::ExtractOptions::default()
+        .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
+    archive
+        .extract_with_options(target_dir, options)
+        .map_err(|e| format!("failed to extract zip: {e}"))?;
+    // Whatever modes the archive carried, the profile is owner-only.
+    tighten_tree(target_dir)
+}
+
+/// Read-only checks run before an import touches anything: the destination
+/// is a private-safe directory, holds no multiply linked files, and no entry
+/// escapes it or passes through a symlink.
+fn validate_import(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    target_dir: &Path,
+) -> Result<(), String> {
+    ensure_private_dir(target_dir)?;
+    reject_shared_files(target_dir)?;
     let base = target_dir
         .canonicalize()
         .map_err(|e| format!("could not resolve {}: {e}", target_dir.display()))?;
@@ -797,16 +825,7 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
             ));
         }
     }
-
-    // Playwright profiles hold no symlinks: drop them rather than trust
-    // their targets.
-    let options = zip::read::ExtractOptions::default()
-        .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
-    archive
-        .extract_with_options(target_dir, options)
-        .map_err(|e| format!("failed to extract zip: {e}"))?;
-    // Whatever modes the archive carried, the profile is owner-only.
-    tighten_tree(target_dir)
+    Ok(())
 }
 
 /// Sets every directory under `dir` to 0700 and every file to 0600 (unix).
@@ -1402,6 +1421,44 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&outside), 0o644);
         assert_eq!(mode(&other), 0o644);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_a_hard_linked_destination_before_extracting_anything() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_dir("import-hardlink");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let target = dir.join("profile");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::hard_link(&outside, target.join("Cookies")).unwrap();
+        let data = write_zip(&[("Cookies", b"replaced"), ("new.txt", b"n")]);
+        let before = std::fs::metadata(&outside).unwrap();
+        let err = extract_session_zip(&data, &target).unwrap_err();
+        assert!(err.contains("hard links"), "{err}");
+        let after = std::fs::metadata(&outside).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(std::fs::read(target.join("Cookies")).unwrap(), b"keep");
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.mtime(), before.mtime());
+        assert!(!target.join("new.txt").exists());
+        let root = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root, 0o750, "destination root must be untouched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_import_leaves_no_new_destination_behind() {
+        let dir = temp_dir("import-reject-fresh");
+        let target = dir.join("profile");
+        let data = write_zip(&[("../escape", b"x")]);
+        assert!(extract_session_zip(&data, &target).is_err());
+        assert!(!target.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
