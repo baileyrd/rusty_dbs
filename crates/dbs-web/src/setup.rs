@@ -383,15 +383,53 @@ fn save_captured_state(kind: &str, script_out: &Path, target_path: &Path) -> Res
         _ => text,
     };
     if let Some(parent) = target_path.parent() {
-        create_private_dir(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        ensure_private_dir(parent)?;
     }
-    write_private(target_path, &contents)
+    write_private(target_path, contents.as_bytes())
         .map_err(|e| format!("could not write {}: {e}", target_path.display()))
 }
 
+/// Validates `dir` as a safe place for captured credentials, or creates it
+/// private (0700 on unix) if it does not exist yet. Fails closed, changing
+/// nothing, if it is a symlink, not a directory, or (unix) writable by group
+/// or others, since someone else could then swap its entries. An existing
+/// directory's permissions and contents are left as they are.
+///
+/// The mode check is Unix-only; on other platforms only the symlink and
+/// is-a-directory checks apply and no permission guarantee is made.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; refusing to use it",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!("{} is not a directory", dir.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o022 != 0 {
+                    return Err(format!(
+                        "{} is writable by other users; refusing to store credentials there",
+                        dir.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            create_private_dir(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))
+        }
+        Err(e) => Err(format!("could not inspect {}: {e}", dir.display())),
+    }
+}
+
 /// `chmod mode` on unix, failing if it cannot be set (a no-op elsewhere).
-fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
+pub(crate) fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -407,7 +445,7 @@ fn restrict_strict(path: &Path, mode: u32) -> Result<(), String> {
 
 /// Creates `dir` (and parents) with mode 0700 on unix, so captured
 /// credentials are not listable by other local users.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -424,7 +462,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// owner-only sibling file that is then renamed over `path`, so an
 /// existing, more permissive file is replaced rather than rewritten
 /// in place. Errors propagate; nothing is left behind on failure.
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -450,7 +488,7 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     };
     // Only this call's own file is cleaned up, and only once it exists.
     let result = file
-        .write_all(contents.as_bytes())
+        .write_all(contents)
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
@@ -707,8 +745,37 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
         .map_err(|e| format!("not a valid zip file: {e}"))?;
 
-    std::fs::create_dir_all(target_dir)
-        .map_err(|e| format!("could not create {}: {e}", target_dir.display()))?;
+    // Validate everything before the first mutation. The only side effect
+    // allowed here is creating a missing destination, which is removed again
+    // (it is still empty) if validation fails.
+    let created = std::fs::symlink_metadata(target_dir).is_err();
+    let validated = validate_import(&mut archive, target_dir);
+    if validated.is_err() && created {
+        std::fs::remove_dir(target_dir).ok();
+    }
+    validated?;
+
+    restrict_strict(target_dir, 0o700)?;
+    // Playwright profiles hold no symlinks: drop them rather than trust
+    // their targets.
+    let options = zip::read::ExtractOptions::default()
+        .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
+    archive
+        .extract_with_options(target_dir, options)
+        .map_err(|e| format!("failed to extract zip: {e}"))?;
+    // Whatever modes the archive carried, the profile is owner-only.
+    tighten_tree(target_dir)
+}
+
+/// Read-only checks run before an import touches anything: the destination
+/// is a private-safe directory, holds no multiply linked files, and no entry
+/// escapes it or passes through a symlink.
+fn validate_import(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    target_dir: &Path,
+) -> Result<(), String> {
+    ensure_private_dir(target_dir)?;
+    reject_shared_files(target_dir)?;
     let base = target_dir
         .canonicalize()
         .map_err(|e| format!("could not resolve {}: {e}", target_dir.display()))?;
@@ -738,7 +805,17 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
                         ));
                     }
                 }
-                std::path::Component::Normal(part) => resolved.push(part),
+                std::path::Component::Normal(part) => {
+                    resolved.push(part);
+                    // A link already on disk would redirect the write elsewhere.
+                    if std::fs::symlink_metadata(&resolved)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return Err(format!(
+                            "zip entry passes through a symlink: {entry_name:?}"
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -748,14 +825,61 @@ pub fn extract_session_zip(data: &[u8], target_dir: &Path) -> Result<(), String>
             ));
         }
     }
+    Ok(())
+}
 
-    // Playwright profiles hold no symlinks: drop them rather than trust
-    // their targets.
-    let options = zip::read::ExtractOptions::default()
-        .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
-    archive
-        .extract_with_options(target_dir, options)
-        .map_err(|e| format!("failed to extract zip: {e}"))
+/// Sets every directory under `dir` to 0700 and every file to 0600 (unix).
+/// Symlinks already on disk are neither followed nor changed, so the walk
+/// can never touch anything outside `dir`. Files with several hard links are
+/// refused up front (before any change): chmod would alter the shared inode,
+/// which may also be reachable from outside `dir`.
+fn tighten_tree(dir: &Path) -> Result<(), String> {
+    reject_shared_files(dir)?;
+    apply_tighten(dir)
+}
+
+#[cfg(unix)]
+fn reject_shared_files(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let read_err = |e: std::io::Error| format!("could not read {}: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(read_err)? {
+        let entry = entry.map_err(read_err)?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(read_err)?;
+        if meta.is_dir() {
+            reject_shared_files(&path)?;
+        } else if meta.is_file() && meta.nlink() > 1 {
+            return Err(format!(
+                "{} has multiple hard links; refusing to change its permissions",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn reject_shared_files(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn apply_tighten(dir: &Path) -> Result<(), String> {
+    let read_err = |e: std::io::Error| format!("could not read {}: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(read_err)? {
+        let entry = entry.map_err(read_err)?;
+        let kind = entry.file_type().map_err(read_err)?;
+        let path = entry.path();
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            restrict_strict(&path, 0o700)?;
+            apply_tighten(&path)?;
+        } else {
+            restrict_strict(&path, 0o600)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -950,7 +1074,7 @@ mod tests {
         std::fs::write(&bystander, "keep me").unwrap();
         let target = dir.join("c");
         std::fs::create_dir(&target).unwrap(); // rename onto a directory fails
-        assert!(write_private(&target, "secret").is_err());
+        assert!(write_private(&target, b"secret").is_err());
         assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "keep me");
         let names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1193,6 +1317,173 @@ mod tests {
             writer.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_fails_closed_on_an_unsafe_destination_and_changes_nothing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("dbs-dest-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.add_directory("Default", opts).unwrap();
+            zip.start_file("Default/Cookies", opts).unwrap();
+            zip.write_all(b"dummy").unwrap();
+            zip.finish().unwrap();
+        }
+        let data = buf.into_inner();
+
+        // 1. destination is a symlink to an unrelated directory
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("link");
+        symlink(&outside, &link).unwrap();
+        assert!(extract_session_zip(&data, &link).is_err());
+        assert_eq!(mode(&outside), 0o755);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // 2. destination is writable by others: refused, mode untouched
+        let open = dir.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(extract_session_zip(&data, &open).is_err());
+        assert_eq!(mode(&open), 0o777);
+
+        // 3. destination holds a link that would redirect an entry
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        symlink(&outside, session.join("Default")).unwrap();
+        assert!(extract_session_zip(&data, &session).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // 4. a capture file's parent that is a symlink or world-writable
+        let target = link.join("c.json");
+        assert!(ensure_private_dir(target.parent().unwrap()).is_err());
+        assert!(ensure_private_dir(&open).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // normal import into a fresh and into an existing 0755 destination
+        let fresh = dir.join("fresh");
+        extract_session_zip(&data, &fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        let existing = dir.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        extract_session_zip(&data, &existing).unwrap();
+        assert_eq!(mode(&existing.join("Default").join("Cookies")), 0o600);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightening_never_follows_symlinks_out_of_the_session_dir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("dbs-symlink-perm-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        std::fs::write(&outside_file, "x").unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        symlink(&outside_file, session.join("file-link")).unwrap();
+        symlink(&outside, session.join("dir-link")).unwrap();
+        tighten_tree(&session).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&outside_file), 0o644);
+        assert_eq!(mode(&outside), 0o755);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_files_are_refused_before_any_permission_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("hardlink");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let other = session.join("other.txt");
+        std::fs::write(&other, "y").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&outside, session.join("linked")).unwrap();
+        let err = tighten_tree(&session).unwrap_err();
+        assert!(err.contains("hard links"), "{err}");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&outside), 0o644);
+        assert_eq!(mode(&other), 0o644);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_a_hard_linked_destination_before_extracting_anything() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_dir("import-hardlink");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let target = dir.join("profile");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::hard_link(&outside, target.join("Cookies")).unwrap();
+        let data = write_zip(&[("Cookies", b"replaced"), ("new.txt", b"n")]);
+        let before = std::fs::metadata(&outside).unwrap();
+        let err = extract_session_zip(&data, &target).unwrap_err();
+        assert!(err.contains("hard links"), "{err}");
+        let after = std::fs::metadata(&outside).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(std::fs::read(target.join("Cookies")).unwrap(), b"keep");
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.mtime(), before.mtime());
+        assert!(!target.join("new.txt").exists());
+        let root = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root, 0o750, "destination root must be untouched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_import_leaves_no_new_destination_behind() {
+        let dir = temp_dir("import-reject-fresh");
+        let target = dir.join("profile");
+        let data = write_zip(&[("../escape", b"x")]);
+        assert!(extract_session_zip(&data, &target).is_err());
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_extracted_session_is_owner_only_whatever_the_archive_says() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dbs-zip-perm-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let target = dir.join("profile");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let loose = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+            zip.add_directory("Default", loose).unwrap();
+            zip.start_file("Default/Cookies", loose).unwrap();
+            zip.write_all(b"dummy").unwrap();
+            zip.finish().unwrap();
+        }
+        extract_session_zip(&buf.into_inner(), &target).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o700);
+        assert_eq!(mode(&target.join("Default")), 0o700);
+        assert_eq!(mode(&target.join("Default").join("Cookies")), 0o600);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
