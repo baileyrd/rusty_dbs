@@ -1218,7 +1218,7 @@ async function loadConnectors() {
       // button, not this connector-level one.
       if (c.auth_capture && !c.auth_capture.per_source && META.setup_enabled) {
         const cap = el("button", { className: "btn small", textContent: c.auth_capture.label });
-        cap.title = "Opens a browser on the server host so you can log in; the session is captured into .env";
+        cap.title = "Opens a browser inside this page so you can log in; only the session cookies are saved";
         cap.addEventListener("click", () => captureConnector(c.type, cap));
         actions.append(cap);
         actions.append(importControl(`/api/connectors/${encodeURIComponent(c.type)}/import`));
@@ -1261,18 +1261,100 @@ async function installConnector(type, btn) {
 async function captureConnector(type, btn) {
   if (btn) btn.disabled = true;
   try {
-    const job = await api(`/api/connectors/${encodeURIComponent(type)}/capture`, { method: "POST" });
-    streamSetup(job.id, `${type}: login capture — check the server host for a browser window`);
+    const job = await api(`/api/connectors/${encodeURIComponent(type)}/capture?remote=true`, { method: "POST" });
+    streamSetup(job.id, `${type}: login capture`);
+    openCaptureView();
   } catch (e) { toast(e.message, "err"); if (btn) btn.disabled = false; }
 }
 
 async function sourceCapture(name, label, btn) {
   if (btn) btn.disabled = true;
   try {
-    const job = await api(`/api/sources/${encodeURIComponent(name)}/capture`, { method: "POST" });
-    streamSetup(job.id, `${label} — check the server host for a browser window`);
+    const job = await api(`/api/sources/${encodeURIComponent(name)}/capture?remote=true`, { method: "POST" });
+    streamSetup(job.id, `${label}`);
+    openCaptureView();
   } catch (e) { toast(e.message, "err"); if (btn) btn.disabled = false; }
 }
+
+// --- in-app login capture ---------------------------------------------------
+// The server runs the login browser headless and streams JPEG frames; clicks,
+// keys, scroll and paste go back as small JSON commands (sent in order).
+
+let captureView = null; // { timer, since, queue }
+
+function sendCapture(cmd) {
+  if (!captureView) return;
+  captureView.queue = captureView.queue
+    .then(() => api("/api/capture/input", { method: "POST", body: JSON.stringify(cmd) }))
+    .catch(() => {});
+  return captureView.queue;
+}
+
+function closeCaptureView() {
+  if (!captureView) return;
+  clearInterval(captureView.timer);
+  captureView = null;
+  $("#capture-view").classList.add("hidden");
+  $("#capture-frame").removeAttribute("src");
+}
+
+function openCaptureView() {
+  closeCaptureView();
+  captureView = { since: 0, queue: Promise.resolve(), timer: null, seen: false };
+  $("#capture-view").classList.remove("hidden");
+  captureView.timer = setInterval(async () => {
+    const view = captureView;
+    if (!view) return;
+    try {
+      const r = await api(`/api/capture/view?since=${view.since}`);
+      if (captureView !== view) return;
+      view.seen = view.seen || r.active;
+      if (view.seen && !r.active) {
+        // The view also goes inactive while Chromium installs and retries,
+        // so only a finished job closes the panel (a reload has no stream).
+        const job = await api("/api/backup/current").catch(() => null);
+        if (captureView === view && (!job || job.status !== "running")) closeCaptureView();
+        return;
+      }
+      if (!r.jpeg) return;
+      view.since = r.seq;
+      $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;
+    } catch (_) { /* transient; the next poll retries */ }
+  }, 250);
+}
+
+(function wireCaptureView() {
+  const img = $("#capture-frame");
+  // Frame pixels -> the 1024x720 browser viewport.
+  const at = (e) => {
+    const r = img.getBoundingClientRect();
+    return { x: Math.round((e.clientX - r.left) * (img.naturalWidth / r.width)),
+             y: Math.round((e.clientY - r.top) * (img.naturalHeight / r.height)) };
+  };
+  img.addEventListener("pointerdown", (e) => { img.focus(); sendCapture({ t: "down", ...at(e) }); });
+  img.addEventListener("pointerup", (e) => sendCapture({ t: "up", ...at(e) }));
+  img.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    sendCapture({ t: "wheel", ...at(e), dy: Math.max(-2000, Math.min(2000, Math.round(e.deltaY))) });
+  }, { passive: false });
+  img.addEventListener("keydown", (e) => {
+    if (e.metaKey || (e.ctrlKey && e.key.toLowerCase() === "v")) return; // paste has its own event
+    e.preventDefault();
+    if (e.key.length === 1 && !e.ctrlKey && !e.altKey) return sendCapture({ t: "text", text: e.key });
+    if (!/^[A-Za-z0-9]+$/.test(e.key)) return;
+    const mods = [e.ctrlKey && "Control", e.altKey && "Alt", e.shiftKey && e.key.length > 1 && "Shift"].filter(Boolean);
+    sendCapture({ t: "key", key: [...mods, e.key.length === 1 ? e.key.toLowerCase() : e.key].join("+") });
+  });
+  img.addEventListener("paste", (e) => {
+    e.preventDefault();
+    const text = (e.clipboardData.getData("text") || "").slice(0, 512);
+    if (text) sendCapture({ t: "text", text });
+  });
+  $("#capture-save").addEventListener("click", () => sendCapture({ t: "done" }));
+  $("#capture-cancel").addEventListener("click", () => sendCapture({ t: "cancel" }));
+  // A reload mid-sign-in: pick the running capture back up.
+  api("/api/capture/view").then((r) => { if (r.active && !captureView) openCaptureView(); }).catch(() => {});
+})();
 
 // Counterpart to live capture for headless servers: `dbs capture <name>` on a
 // machine with a display produces this file; upload it here instead.
@@ -1332,6 +1414,7 @@ function streamSetup(jobId, title) {
     log.scrollTop = log.scrollHeight;
   };
   setupES.addEventListener("end", (m) => {
+    closeCaptureView();
     if (setupES) { setupES.close(); setupES = null; }
     const snap = JSON.parse(m.data);
     const ok = snap.status === "done";
@@ -1395,12 +1478,14 @@ async function clearSecret(name) {
 // contents).
 const SESSION_HELP = {
   cookies: [
+    "Easiest: click Sign in here and log in to the site in the browser shown on this page. Or, to use your own browser:",
     "Log in to the site in your normal desktop browser.",
     "Export its cookies as a Netscape cookies.txt with a browser extension (e.g. \"Get cookies.txt LOCALLY\"), for that site only.",
     "Click Import and choose the file. It is stored owner-only on the server.",
   ],
   session: [
-    "On a computer with a screen, run  dbs capture <source-name>  and log in when the browser opens.",
+    "Easiest: click Sign in here and log in to the site in the browser shown on this page. Or, to use your own computer:",
+    "Run  dbs capture <source-name>  on a computer with a screen and log in when the browser opens.",
     "It writes a .zip of the login session.",
     "Click Import and choose that .zip. It is stored owner-only on the server.",
   ],
@@ -1416,6 +1501,12 @@ function sessionCard(s) {
     ...(SESSION_HELP[s.session.kind] || []).map((t) => el("li", { textContent: t })));
   const row = el("div", { className: "row wrap", style: "gap:0.5rem;" },
     el("strong", { className: "mono", textContent: s.name }), badge(cls, label));
+  if (META.setup_enabled && s.capture_source) {
+    const signIn = el("button", { className: "btn small", textContent: "Sign in here" });
+    signIn.title = "Opens a browser inside this page on the server; only the session cookies are saved";
+    signIn.addEventListener("click", () => sourceCapture(s.capture_source, `${s.name} login`, signIn));
+    row.append(signIn);
+  }
   if (META.setup_enabled) row.append(importControl(`/api/secrets/${encodeURIComponent(s.name)}/import`));
   if (s.in_env_file) {
     const clear = el("button", { className: "btn small", textContent: "Clear" });
@@ -1432,7 +1523,17 @@ async function loadSecrets() {
   const box = $("#secrets-list");
   box.innerHTML = "";
   try {
-    const data = await api("/api/secrets");
+    const [data, sources, conns] = await Promise.all([
+      api("/api/secrets"),
+      api("/api/sources").catch(() => []),
+      api("/api/connectors").catch(() => []),
+    ]);
+    // Sign in here needs a source whose connector can capture this very key.
+    const captureKey = Object.fromEntries(conns.map((c) => [c.type, c.auth_capture && c.auth_capture.secret_key]));
+    data.secrets.forEach((s) => {
+      const src = sources.find((x) => s.sources.includes(x.name) && captureKey[x.type] === s.name);
+      s.capture_source = src ? src.name : null;
+    });
     $("#secrets-envpath").textContent = data.env_file;
 
     if (data.unresolved_source_types && data.unresolved_source_types.length) {
@@ -1672,7 +1773,7 @@ function renderCaptureArea(c) {
     wrap.append(btn);
     wrap.append(importControl(`/api/connectors/${encodeURIComponent(c.type)}/import`));
     wrap.append(el("div", { className: "hint",
-      textContent: "No screen on this server? Run `dbs capture " + c.type + "` on your desktop, then Import the file it produces." }));
+      textContent: "Prefer your own browser? Run `dbs capture " + c.type + "` on your desktop, then Import the file it produces." }));
   } else {
     wrap.append(el("div", { className: "tag st-partial",
       textContent: "Login capture is off. Restart the server with  dbs serve --allow-setup" }));

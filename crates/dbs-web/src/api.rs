@@ -38,6 +38,7 @@ use dbs_core::{
 
 use crate::build_registry;
 use crate::jobs::{Job, JobAlreadyRunning, JobSnapshot};
+use crate::remote_view::{Input, SendError};
 use crate::setup::{session_status, SessionKind};
 use crate::AppState;
 
@@ -137,6 +138,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/connectors/:type/install", post(install_connector))
         .route("/api/connectors/:type/capture", post(capture_connector))
         .route("/api/sources/:name/capture", post(capture_source))
+        .route("/api/capture/view", get(capture_view))
+        .route("/api/capture/input", post(capture_input))
         .route("/api/connectors/:type/import", post(import_connector))
         .route("/api/sources/:name/import", post(import_source))
         .route("/api/export", get(export_download))

@@ -49,6 +49,7 @@ pub mod auth;
 mod config_handle;
 pub mod envfile;
 pub mod jobs;
+mod remote_view;
 mod scheduler;
 pub mod setup;
 pub mod thumbs;
@@ -113,6 +114,8 @@ pub(crate) struct AppState {
     /// they all stream through the same `/api/setup/:id/stream` mount
     /// `app.js`'s `streamSetup` always uses.
     pub(crate) job_manager: Arc<jobs::JobManager>,
+    /// The in-app login capture's browser view (frames out, input in).
+    pub(crate) remote_view: Arc<remote_view::RemoteView>,
     /// A *separate* job manager (issue #177) for the main research
     /// pipeline run (`POST /api/research`) specifically — kept apart
     /// from `job_manager` because `/api/research/current` and the
@@ -172,6 +175,7 @@ pub fn router(token: Option<String>, opts: ServeOptions) -> Router {
         allow_setup: opts.allow_setup,
         scheduler_enabled: opts.schedule,
         job_manager: job_manager.clone(),
+        remote_view: Arc::default(),
         #[cfg(feature = "research")]
         research_job_manager,
     };

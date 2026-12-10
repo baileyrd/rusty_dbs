@@ -17,14 +17,22 @@ every second while the window is open, because nothing can be read
 once it has closed. If `timeout_secs` passes first, the browser is
 closed and the session saved as it was.
 
+Remote mode (a fifth argument, `remote`): the browser runs headless and the
+person drives it from the web UI. Each screencast frame is printed as a
+`\x01F <base64 jpeg>` line, and the person's input arrives on stdin as one
+JSON object per line (`down`/`up`/`wheel`/`key`/`text`, then `done` to save
+or `cancel`, which also is what a closed stdin means).
+
 Exit codes: 0 saved; 1 failed (reason on stderr); 3 no browser could be
 started (the caller installs Playwright's Chromium and tries again).
 """
 
 import json
+import queue
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +43,10 @@ IGNORE_DEFAULT_ARGS = ["--enable-automation"]
 NO_BROWSER_EXIT = 3
 
 
+VIEWPORT = {"width": 1024, "height": 720}
+FRAME_PREFIX = "\x01F "
+
+
 def launch(pw, profile: Path, channels: list, headless: bool = False):
     """The first browser in `channels` that starts (None = bundled)."""
     errors = []
@@ -42,10 +54,13 @@ def launch(pw, profile: Path, channels: list, headless: bool = False):
         kwargs = dict(
             user_data_dir=str(profile),
             headless=headless,
-            no_viewport=True,
             args=LAUNCH_ARGS,
             ignore_default_args=IGNORE_DEFAULT_ARGS,
         )
+        if headless:
+            kwargs["viewport"] = VIEWPORT
+        else:
+            kwargs["no_viewport"] = True
         if channel:
             kwargs["channel"] = channel
         try:
@@ -106,6 +121,110 @@ def wait_for_close(context, timeout: float):
     return state
 
 
+def read_stdin(commands: queue.Queue) -> None:
+    """Queues each JSON line from stdin; `None` marks the end of input."""
+    for line in sys.stdin:
+        try:
+            commands.put(json.loads(line))
+        except ValueError:
+            continue
+    commands.put(None)
+
+
+def apply_input(page, command: dict) -> None:
+    """Replays one validated input command from the web UI on `page`."""
+    kind = command.get("t")
+    if kind in ("down", "up", "wheel"):
+        page.mouse.move(command["x"], command["y"])
+    if kind == "down":
+        page.mouse.down()
+    elif kind == "up":
+        page.mouse.up()
+    elif kind == "wheel":
+        page.mouse.wheel(0, command["dy"])
+    elif kind == "key":
+        page.keyboard.press(command["key"])
+    elif kind == "text":
+        page.keyboard.type(command["text"])
+
+
+def screencast(context, page, frames: queue.Queue):
+    """Starts streaming `page`; returns the CDP session to stop it with."""
+    cdp = context.new_cdp_session(page)
+    cdp.on("Page.screencastFrame", lambda f: frames.put((cdp, f)))
+    cdp.send(
+        "Page.startScreencast",
+        {"format": "jpeg", "quality": 60, "maxWidth": VIEWPORT["width"], "maxHeight": VIEWPORT["height"]},
+    )
+    return cdp
+
+
+def pump_frames(frames: queue.Queue) -> None:
+    """Prints queued frames (the newest wins) and acknowledges them all."""
+    latest = None
+    while True:
+        try:
+            cdp, frame = frames.get_nowait()
+        except queue.Empty:
+            break
+        latest = frame
+        try:
+            cdp.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
+        except Exception:  # noqa: BLE001 - the page went away
+            pass
+    if latest:
+        print(FRAME_PREFIX + latest["data"], flush=True)
+
+
+def wait_for_remote(context, timeout: float):
+    """Like `wait_for_close`, but driven by the web UI over stdin/stdout.
+
+    Returns the last session snapshot on `done`, `None` on `cancel`. Gives
+    up with a failure when stdin closes.
+    """
+    commands, frames = queue.Queue(), queue.Queue()
+    threading.Thread(target=read_stdin, args=(commands,), daemon=True).start()
+    page = context.pages[0] if context.pages else context.new_page()
+    screencast(context, page, frames)
+    state, last_snapshot = None, 0.0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        open_pages = [p for p in context.pages if not p.is_closed()]
+        if not open_pages:  # the site closed its last tab
+            return finish(context, state)
+        if open_pages[-1] is not page:  # a popup opened or the tab closed
+            page = open_pages[-1]
+            screencast(context, page, frames)
+        try:
+            page.wait_for_timeout(40)
+        except Exception:  # noqa: BLE001 - the page closed (a sign-in popup); pick another
+            continue
+        pump_frames(frames)
+        if time.monotonic() - last_snapshot >= 1:
+            state, last_snapshot = snapshot(context), time.monotonic()
+        while not commands.empty():
+            command = commands.get()
+            if command is None or command.get("t") == "cancel":
+                return finish(context, None)
+            if command.get("t") == "done":
+                return finish(context, snapshot(context))
+            try:
+                apply_input(page, command)
+            except Exception:  # noqa: BLE001 - the page closed under the click
+                break
+    print("Timed out waiting; saving the session as it is now.", flush=True)
+    return finish(context, state)
+
+
+def finish(context, state):
+    """Closes the browser and passes `state` through."""
+    try:
+        context.close()
+    except Exception:  # noqa: BLE001 - already closed
+        pass
+    return state
+
+
 # How long a cookie that had no expiry (a browser-session cookie) is kept
 # when written into the saved profile. Chromium drops session cookies when
 # it restarts, and the connector restarts it on every run.
@@ -141,7 +260,8 @@ def persist_cookies(pw, profile: Path, cookies: list) -> int:
 
 
 def main() -> None:
-    kind, login_url, out, timeout = sys.argv[1:5]
+    kind, login_url, out, timeout, *rest = sys.argv[1:]
+    remote = rest == ["remote"]
     # Chromium given a Windows `\\?\` verbatim profile path silently fails
     # to save cookies, so the login would be lost.
     out = Path(out.removeprefix("\\\\?\\"))
@@ -154,17 +274,26 @@ def main() -> None:
     else:
         profile = Path(tempfile.mkdtemp(prefix="dbs-capture-"))
         channels = ["chrome", "msedge", None]
+    if remote:  # headless: "chromium" is Playwright's full browser in new headless mode
+        channels = ["chromium"]
     try:
         with sync_playwright() as pw:
-            context = launch(pw, profile, channels)
+            context = launch(pw, profile, channels, headless=remote)
             page = context.pages[0] if context.pages else context.new_page()
             page.goto(login_url)
-            print(
-                "A browser window is open. Sign in there, then close the "
-                "window to save the login.",
-                flush=True,
-            )
-            state = wait_for_close(context, float(timeout))
+            if remote:
+                print("Browser ready. Sign in below, then press Save login.", flush=True)
+                state = wait_for_remote(context, float(timeout))
+                if state is None:
+                    print("the capture was cancelled", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                print(
+                    "A browser window is open. Sign in there, then close the "
+                    "window to save the login.",
+                    flush=True,
+                )
+                state = wait_for_close(context, float(timeout))
             if session and state and state["cookies"]:
                 kept = persist_cookies(pw, profile, state["cookies"])
                 if kept == 0:

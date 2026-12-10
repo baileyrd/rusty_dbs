@@ -52,6 +52,7 @@ use dbs_core::RegisteredConnector;
 use serde_json::json;
 
 use crate::jobs::Job;
+use crate::remote_view::{RemoteView, FRAME_PREFIX};
 
 /// Finds a Python interpreter on `PATH` — this binary has no
 /// `sys.executable` of its own. Mirrors `dbs-cli`'s identical helper
@@ -267,13 +268,20 @@ const CAPTURE_TIMEOUT_SECS: u32 = 15 * 60;
 
 /// A [`crate::jobs::JobManager::start`]-compatible browser-auth
 /// capture job body: [`capture_login`], with each line emitted as
-/// `{"line": ...}` on `job`.
-pub fn run_capture_job(
+/// `{"line": ...}` on `job`. With `view`, the browser runs headless and
+/// the person drives it through that [`RemoteView`] from the web UI.
+pub(crate) fn run_capture_job(
     job: &Arc<Job>,
     spec: &dbs_core::AuthCapture,
     target_path: &Path,
+    view: Option<&RemoteView>,
 ) -> Result<(), String> {
-    capture_login(spec, target_path, &|line| job.emit(json!({ "line": line })))
+    capture_login_with(
+        spec,
+        target_path,
+        &|line| job.emit(json!({ "line": line })),
+        view,
+    )
 }
 
 /// Opens a visible browser on this machine at `spec.login_url`; when
@@ -293,6 +301,16 @@ pub fn capture_login(
     target_path: &Path,
     emit: &impl Fn(String),
 ) -> Result<(), String> {
+    capture_login_with(spec, target_path, emit, None)
+}
+
+/// [`capture_login`], optionally headless and driven through `view`.
+pub(crate) fn capture_login_with(
+    spec: &dbs_core::AuthCapture,
+    target_path: &Path,
+    emit: &impl Fn(String),
+    view: Option<&RemoteView>,
+) -> Result<(), String> {
     let python = capture_python().ok_or(
         "browser login needs Python 3 on the server's PATH (to run Playwright); install it \
          or import a session file instead",
@@ -303,8 +321,12 @@ pub fn capture_login(
         run_commands(&[pip_install_playwright(python)], emit)?;
     }
 
+    // A browser profile is written in a staged sibling and swapped in only
+    // once the person saved, so cancelling or failing never alters (or
+    // half-writes) the capture that backups already use.
+    let staged = sibling_path(target_path, ".capturing");
     let script_out = match spec.kind.as_str() {
-        "browser_session" => target_path.to_path_buf(),
+        "browser_session" => staged.clone(),
         "browser_cookies" | "browser_storage_state" => {
             let dir = std::env::temp_dir().join(format!(
                 "dbs-capture-{}-{}",
@@ -322,25 +344,29 @@ pub fn capture_login(
     };
     if spec.kind == "browser_session" {
         // Private before the browser writes cookies into it, and on failure too.
-        create_private_dir(target_path)
-            .map_err(|e| format!("could not create {}: {e}", target_path.display()))?;
-        restrict_strict(target_path, 0o700)?;
+        std::fs::remove_dir_all(&staged).ok();
+        create_private_dir(&staged)
+            .map_err(|e| format!("could not create {}: {e}", staged.display()))?;
+        restrict_strict(&staged, 0o700)?;
     }
-    let argv = capture_argv(python, spec, &script_out);
+    let argv = capture_argv(python, spec, &script_out, view.is_some());
 
     emit(format!("Opening {} on the server host.", spec.login_url));
-    match run_streaming(&argv, emit) {
+    let ran = match run_streaming_view(&argv, emit, view) {
         Err(StepFailure::Exit(Some(NO_BROWSER_EXIT), _)) => {
             emit("No browser could be started; installing Playwright's Chromium.".to_string());
-            run_commands(&[playwright_install_chromium(python)], emit)?;
-            run_streaming(&argv, emit).map_err(StepFailure::describe)?;
+            run_commands(&[playwright_install_chromium(python)], emit)
+                .and_then(|()| run_streaming_view(&argv, emit, view).map_err(StepFailure::describe))
         }
-        other => other.map_err(StepFailure::describe)?,
-    }
+        other => other.map_err(StepFailure::describe),
+    };
 
     if spec.kind == "browser_session" {
-        return Ok(());
+        let result = ran.and_then(|()| swap_in_profile(&staged, target_path));
+        std::fs::remove_dir_all(&staged).ok();
+        return result;
     }
+    ran?;
     let result = save_captured_state(&spec.kind, &script_out, target_path);
     if let Some(dir) = script_out.parent() {
         std::fs::remove_dir_all(dir).ok();
@@ -350,9 +376,41 @@ pub fn capture_login(
     Ok(())
 }
 
+/// `path` with `suffix` appended to its final component.
+fn sibling_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Replaces the profile at `target` with the staged one. The previous
+/// profile is kept until the swap succeeds and put back if it fails.
+fn swap_in_profile(staged: &Path, target: &Path) -> Result<(), String> {
+    let previous = sibling_path(target, ".capture-old");
+    std::fs::remove_dir_all(&previous).ok();
+    let had_previous = std::fs::symlink_metadata(target).is_ok();
+    if had_previous {
+        std::fs::rename(target, &previous)
+            .map_err(|e| format!("could not set aside the previous capture: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(staged, target) {
+        if had_previous {
+            std::fs::rename(&previous, target).ok();
+        }
+        return Err(format!("could not install the new capture: {e}"));
+    }
+    std::fs::remove_dir_all(&previous).ok();
+    Ok(())
+}
+
 /// The argv that runs [`CAPTURE_SCRIPT`] for `spec`, writing to `out`.
-fn capture_argv(python: &str, spec: &dbs_core::AuthCapture, out: &Path) -> Vec<String> {
-    vec![
+fn capture_argv(
+    python: &str,
+    spec: &dbs_core::AuthCapture,
+    out: &Path,
+    remote: bool,
+) -> Vec<String> {
+    let mut argv = vec![
         python.to_string(),
         "-u".to_string(),
         "-c".to_string(),
@@ -361,7 +419,11 @@ fn capture_argv(python: &str, spec: &dbs_core::AuthCapture, out: &Path) -> Vec<S
         spec.login_url.clone(),
         out.to_string_lossy().into_owned(),
         CAPTURE_TIMEOUT_SECS.to_string(),
-    ]
+    ];
+    if remote {
+        argv.push("remote".to_string());
+    }
+    argv
 }
 
 /// Turns the script's storage-state JSON at `script_out` into the file
@@ -545,7 +607,14 @@ impl StepFailure {
 /// Runs `argv`, passing each stdout line to `emit` as it is printed
 /// (a login can take minutes, so the job shows progress live). Stderr
 /// is collected for the failure reason.
-fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFailure> {
+/// Runs `argv`, streaming its stdout lines to `emit`. With a [`RemoteView`], the child's stdin becomes the
+/// view's input channel and its frame lines go to the view instead of
+/// `emit`. The view is detached when the child exits.
+fn run_streaming_view(
+    argv: &[String],
+    emit: &impl Fn(String),
+    view: Option<&RemoteView>,
+) -> Result<(), StepFailure> {
     use std::io::{BufRead, Read};
     use std::process::Stdio;
 
@@ -554,11 +623,18 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
     };
     let mut child = no_console_window(&mut Command::new(program))
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if view.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| StepFailure::Launch(e.to_string()))?;
+    if let (Some(view), Some(stdin)) = (view, child.stdin.take()) {
+        view.attach(stdin);
+    }
     let mut stderr = child.stderr.take();
     let stderr_reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -573,6 +649,10 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
             .lines()
             .map_while(Result::ok)
         {
+            if let (Some(view), Some(frame)) = (view, line.strip_prefix(FRAME_PREFIX)) {
+                view.set_frame(frame);
+                continue;
+            }
             if let Some(text) = redactor.push(&format!("{line}\n")) {
                 emit(text.trim_end_matches('\n').to_string());
             }
@@ -580,6 +660,9 @@ fn run_streaming(argv: &[String], emit: &impl Fn(String)) -> Result<(), StepFail
         if let Some(text) = redactor.finish() {
             emit(text.trim_end_matches('\n').to_string());
         }
+    }
+    if let Some(view) = view {
+        view.detach();
     }
     let status = child
         .wait()
@@ -1307,7 +1390,7 @@ mod tests {
             target_path: String::new(),
             per_source: true,
         };
-        let argv = capture_argv("py", &spec, Path::new("out.json"));
+        let argv = capture_argv("py", &spec, Path::new("out.json"), false);
         assert_eq!(argv[..3], ["py", "-u", "-c"]);
         assert!(argv[3].contains("launch_persistent_context"));
         assert_eq!(
@@ -1327,18 +1410,81 @@ mod tests {
         let dir = temp_dir("streaming");
         let ok = write_script(&dir, "ok.sh", "echo one\necho two");
         let lines = std::sync::Mutex::new(Vec::new());
-        run_streaming(&[ok.to_string_lossy().into_owned()], &|l| {
-            lines.lock().unwrap().push(l)
-        })
+        run_streaming_view(
+            &[ok.to_string_lossy().into_owned()],
+            &|l| lines.lock().unwrap().push(l),
+            None,
+        )
         .unwrap();
         assert_eq!(*lines.lock().unwrap(), ["one", "two"]);
 
         let bad = write_script(&dir, "bad.sh", "echo why >&2\nexit 3");
-        let err = run_streaming(&[bad.to_string_lossy().into_owned()], &|_| {}).unwrap_err();
+        let err =
+            run_streaming_view(&[bad.to_string_lossy().into_owned()], &|_| {}, None).unwrap_err();
         assert!(
             matches!(&err, StepFailure::Exit(Some(3), r) if r == "why"),
             "{err:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_streaming_view_routes_frames_to_the_view_and_input_to_stdin() {
+        use crate::remote_view::Input;
+        let dir = temp_dir("view");
+        // Prints a frame, echoes the first stdin line, then exits.
+        let script = write_script(
+            &dir,
+            "view.sh",
+            "printf '\\001F QUJD\\n'\nread line\necho \"got $line\"",
+        );
+        let view = std::sync::Arc::new(RemoteView::default());
+        let lines = std::sync::Mutex::new(Vec::new());
+        let sender = {
+            let view = view.clone();
+            std::thread::spawn(move || {
+                while view.send(&Input::Done).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+        };
+        run_streaming_view(
+            &[script.to_string_lossy().into_owned()],
+            &|l| lines.lock().unwrap().push(l),
+            Some(&view),
+        )
+        .unwrap();
+        sender.join().unwrap();
+        assert_eq!(*lines.lock().unwrap(), [r#"got {"t":"done"}"#]);
+        assert!(!view.is_active(), "detached on exit");
+        assert_eq!(view.frame_after(0), None, "frame dropped on exit");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_in_profile_replaces_the_previous_capture() {
+        let dir = temp_dir("swap");
+        let (target, staged) = (dir.join("p"), dir.join("p.capturing"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old"), "1").unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("new"), "2").unwrap();
+        swap_in_profile(&staged, &target).unwrap();
+        assert!(target.join("new").exists() && !target.join("old").exists());
+        assert!(!staged.exists() && !dir.join("p.capture-old").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_in_profile_restores_the_previous_capture_when_the_swap_fails() {
+        let dir = temp_dir("swap-fail");
+        let target = dir.join("p");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old"), "1").unwrap();
+        // The staged profile is missing, so the second rename fails.
+        assert!(swap_in_profile(&dir.join("missing"), &target).is_err());
+        assert!(target.join("old").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

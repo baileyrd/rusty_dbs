@@ -65,10 +65,12 @@ pub(super) async fn install_connector(
 pub(super) async fn start_capture_job(
     state: &AppState,
     target: String,
+    remote: bool,
 ) -> Result<Json<JobSnapshot>, ApiError> {
     require_setup_enabled(state)?;
     let config = state.config.current();
     let target_for_job = target.clone();
+    let view = remote.then(|| state.remote_view.clone());
     let result =
         state
             .job_manager
@@ -86,7 +88,7 @@ pub(super) async fn start_capture_job(
                     ));
                 }
                 let path = capture_target_path(&config, &target_for_job, &spec).map_err(|e| e.1)?;
-                crate::setup::run_capture_job(&job, &spec, &path)?;
+                crate::setup::run_capture_job(&job, &spec, &path, view.as_deref())?;
                 register_capture(&config, &spec, &path).map_err(|e| e.1)?;
                 job.emit(json!({
                     "line": format!("Signed in \u{2014} {} set.", spec.secret_key)
@@ -99,18 +101,68 @@ pub(super) async fn start_capture_job(
     }
 }
 
+/// `?remote=true` runs the capture browser headless and streams it to the UI
+/// (`/api/capture/view`, `/api/capture/input`) instead of opening a window
+/// on the server host.
+#[derive(Deserialize, Default)]
+pub(super) struct CaptureOpts {
+    #[serde(default)]
+    remote: bool,
+}
+
 pub(super) async fn capture_connector(
     State(state): State<AppState>,
     Path(type_): Path<String>,
+    Query(opts): Query<CaptureOpts>,
 ) -> Result<Json<JobSnapshot>, ApiError> {
-    start_capture_job(&state, type_).await
+    start_capture_job(&state, type_, opts.remote).await
 }
 
 pub(super) async fn capture_source(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    Query(opts): Query<CaptureOpts>,
 ) -> Result<Json<JobSnapshot>, ApiError> {
-    start_capture_job(&state, name).await
+    start_capture_job(&state, name, opts.remote).await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct ViewQuery {
+    #[serde(default)]
+    since: u64,
+}
+
+/// `GET /api/capture/view?since=N` — whether a remote capture browser is
+/// running and, if its newest screencast frame is newer than `since`, that
+/// frame as a base64 JPEG. Poll it a few times a second.
+pub(super) async fn capture_view(
+    State(state): State<AppState>,
+    Query(q): Query<ViewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_setup_enabled(&state)?;
+    let frame = state.remote_view.frame_after(q.since);
+    Ok(Json(json!({
+        "active": state.remote_view.is_active(),
+        "seq": frame.as_ref().map(|f| f.seq),
+        "jpeg": frame.map(|f| f.jpeg_b64),
+    })))
+}
+
+/// `POST /api/capture/input` — forwards one click, key, scroll or
+/// done/cancel to the remote capture browser.
+pub(super) async fn capture_input(
+    State(state): State<AppState>,
+    Json(input): Json<Input>,
+) -> Result<StatusCode, ApiError> {
+    require_setup_enabled(&state)?;
+    state.remote_view.send(&input).map_err(|e| match e {
+        SendError::Inactive => {
+            ApiError(StatusCode::CONFLICT, "no capture browser is running".into())
+        }
+        SendError::Invalid(why) => ApiError(StatusCode::BAD_REQUEST, why.into()),
+        SendError::Gone => ApiError(StatusCode::GONE, "the capture browser has exited".into()),
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Writes `data` to `path`, creating parent directories first — the

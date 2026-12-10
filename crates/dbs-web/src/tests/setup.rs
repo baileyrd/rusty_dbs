@@ -272,3 +272,59 @@ async fn api_import_is_forbidden_when_setup_is_disabled() {
 }
 
 // -- /api/export, /api/export-notes (issue #176) ---------------------
+
+#[tokio::test]
+async fn capture_view_reports_inactive_and_input_needs_a_running_browser() {
+    let router = router(None, test_opts());
+    let (status, body) = get_json(router.clone(), "/api/capture/view").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], false);
+    assert_eq!(body["jpeg"], serde_json::Value::Null);
+
+    let post = |body| post_json(router.clone(), "/api/capture/input", body);
+    assert_eq!(
+        post(serde_json::json!({"t": "done"})).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(serde_json::json!({"t": "down", "x": 9999, "y": 1}))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(post(serde_json::json!({"t": "eval"}))
+        .await
+        .0
+        .is_client_error());
+}
+
+#[tokio::test]
+async fn capture_view_and_input_are_refused_with_no_setup() {
+    let mut opts = test_opts();
+    opts.allow_setup = false;
+    let router = router(None, opts);
+    let (status, _) = get_json(router.clone(), "/api/capture/view").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(
+        router,
+        "/api/capture/input",
+        serde_json::json!({"t": "done"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn capture_remote_flag_takes_a_boolean_and_starts_a_job() {
+    let router = router(None, test_opts());
+    let (status, body) = post_json(
+        router.clone(),
+        "/api/connectors/nonexistent/capture?remote=true",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_u64().unwrap();
+    let snap = wait_until_setup_job_done(router, id).await;
+    assert_eq!(snap["status"], "error");
+}
