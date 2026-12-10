@@ -1309,7 +1309,13 @@ function openCaptureView() {
       const r = await api(`/api/capture/view?since=${view.since}`);
       if (captureView !== view) return;
       view.seen = view.seen || r.active;
-      if (view.seen && !r.active) return closeCaptureView(); // finished elsewhere
+      if (view.seen && !r.active) {
+        // The view also goes inactive while Chromium installs and retries,
+        // so only a finished job closes the panel (a reload has no stream).
+        const job = await api("/api/backup/current").catch(() => null);
+        if (captureView === view && (!job || job.status !== "running")) closeCaptureView();
+        return;
+      }
       if (!r.jpeg) return;
       view.since = r.seq;
       $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;

@@ -195,7 +195,10 @@ def wait_for_remote(context, timeout: float):
         if open_pages[-1] is not page:  # a popup opened or the tab closed
             page = open_pages[-1]
             screencast(context, page, frames)
-        page.wait_for_timeout(40)
+        try:
+            page.wait_for_timeout(40)
+        except Exception:  # noqa: BLE001 - the page closed (a sign-in popup); pick another
+            continue
         pump_frames(frames)
         if time.monotonic() - last_snapshot >= 1:
             state, last_snapshot = snapshot(context), time.monotonic()
@@ -205,7 +208,10 @@ def wait_for_remote(context, timeout: float):
                 return finish(context, None)
             if command.get("t") == "done":
                 return finish(context, snapshot(context))
-            apply_input(page, command)
+            try:
+                apply_input(page, command)
+            except Exception:  # noqa: BLE001 - the page closed under the click
+                break
     print("Timed out waiting; saving the session as it is now.", flush=True)
     return finish(context, state)
 
