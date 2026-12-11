@@ -239,7 +239,13 @@ pub fn run_commands(
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
-            return Err(format!("`{label}` failed (exit {code})"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = dbs_core::redact::redact(&stderr);
+            let reason = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            return Err(match reason {
+                Some(reason) => format!("`{label}` failed (exit {code}): {reason}"),
+                None => format!("`{label}` failed (exit {code})"),
+            });
         }
         emit(format!("[ok] {label}"));
     }
@@ -251,7 +257,23 @@ pub fn run_commands(
 /// job body: runs `commands` via [`run_commands`], emitting each line
 /// as `{"line": ...}` on `job`.
 pub fn run_install_job(job: &Arc<Job>, commands: &[(String, Vec<String>)]) -> Result<(), String> {
-    run_commands(commands, |line| job.emit(json!({ "line": line })))
+    run_commands(commands, |line| job.emit(json!({ "line": line }))).map_err(explain_pip_failure)
+}
+
+/// Adds what to do about a Python that has no `pip` (common on Debian
+/// and Ubuntu hosts) to a failed install's error; other errors pass through.
+fn explain_pip_failure(err: String) -> String {
+    if !err.contains("No module named pip") {
+        return err;
+    }
+    format!(
+        "{err}\n\nThis server's Python has no pip. Make a Python that has Playwright and put it \
+         first on the PATH that dbs runs with (connector backups use `python3` from PATH too): \
+         python3 -m venv /opt/dbs-venv && /opt/dbs-venv/bin/pip install playwright && \
+         /opt/dbs-venv/bin/playwright install --with-deps chromium, then start dbs with \
+         PATH=/opt/dbs-venv/bin:$PATH (or set {CAPTURE_PYTHON_ENV} for sign-in alone). If venv is \
+         missing too, install python3-venv first."
+    )
 }
 
 /// The login-capture script: opens a visible browser at the login page
@@ -318,7 +340,7 @@ pub(crate) fn capture_login_with(
     let python = python.as_str();
     if !playwright_importable(python) {
         emit("Playwright isn't installed; installing it first.".to_string());
-        run_commands(&[pip_install_playwright(python)], emit)?;
+        run_commands(&[pip_install_playwright(python)], emit).map_err(explain_pip_failure)?;
     }
 
     // A browser profile is written in a staged sibling and swapped in only
@@ -1460,6 +1482,13 @@ mod tests {
         assert!(!view.is_active(), "detached on exit");
         assert_eq!(view.frame_after(0), None, "frame dropped on exit");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_pip_gets_a_how_to_fix_it_hint() {
+        let hinted = explain_pip_failure("`x` failed: No module named pip".to_string());
+        assert!(hinted.contains("python3 -m venv") && hinted.contains(CAPTURE_PYTHON_ENV));
+        assert_eq!(explain_pip_failure("boom".to_string()), "boom");
     }
 
     #[test]

@@ -1498,7 +1498,10 @@ const SESSION_BADGE = {
 function sessionCard(s) {
   const [cls, label] = SESSION_BADGE[s.session.state] || ["failed", s.session.state];
   const steps = el("ol", { className: "muted hint-line" },
-    ...(SESSION_HELP[s.session.kind] || []).map((t) => el("li", { textContent: t })));
+    ...(SESSION_HELP[s.session.kind] || [])
+      // The Sign in here hints only make sense when the button is shown.
+      .filter((t) => s.capture_source || !t.startsWith("Easiest:"))
+      .map((t) => el("li", { textContent: t })));
   const row = el("div", { className: "row wrap", style: "gap:0.5rem;" },
     el("strong", { className: "mono", textContent: s.name }), badge(cls, label));
   if (META.setup_enabled && s.capture_source) {

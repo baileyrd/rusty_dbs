@@ -27,6 +27,11 @@ yet, so everything so far is under Unreleased.
   instead of a bare text field. Imports are owner-only; status never exposes
   cookie contents or paths.
 
+### Changed
+- A failed `pip install playwright` now reports pip's last line, and a Python
+  with no pip (Debian/Ubuntu) gets steps for a venv on `PATH`. Session cards
+  show the "Sign in here" hint only when the button is available.
+
 ### Security
 - **`dbs serve` auth hardening.** `?token=` is no longer accepted in any
   URL: `POST /api/login` trades the bearer token for an `HttpOnly`,
