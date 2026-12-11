@@ -45,6 +45,10 @@ NO_BROWSER_EXIT = 3
 
 VIEWPORT = {"width": 1024, "height": 720}
 FRAME_PREFIX = "\x01F "
+# How often the remote loop pumps frames and applies input. Measured with
+# real Chromium: a 40 ms loop capped an animating page at ~23 fps and added
+# up to 40 ms to each input; 20 ms roughly doubles the frame ceiling.
+LOOP_MS = 20
 
 
 def launch(pw, profile: Path, channels: list, headless: bool = False):
@@ -196,7 +200,7 @@ def wait_for_remote(context, timeout: float):
             page = open_pages[-1]
             screencast(context, page, frames)
         try:
-            page.wait_for_timeout(40)
+            page.wait_for_timeout(LOOP_MS)
         except Exception:  # noqa: BLE001 - the page closed (a sign-in popup); pick another
             continue
         pump_frames(frames)

@@ -52,7 +52,9 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (_) {}
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
   }
   return res.status === 204 ? null : res.json();
 }
@@ -1280,47 +1282,114 @@ async function sourceCapture(name, label, btn) {
 // The server runs the login browser headless and streams JPEG frames; clicks,
 // keys, scroll and paste go back as small JSON commands (sent in order).
 
-let captureView = null; // { timer, since, queue }
+let captureView = null; // { since, pending, sending, seen }
 
+// Commands queue while a request is in flight and go out together in the
+// next one, so a burst of typing or scrolling costs one round trip. Order is
+// kept: if a request fails, nothing queued behind it is sent (it could
+// overtake the failed commands), and nothing is ever resent automatically,
+// because a failure other than an explicit refusal may have been delivered.
 function sendCapture(cmd) {
+  const view = captureView;
+  if (!view) return;
+  view.pending.push(cmd);
+  if (!view.sending) flushCapture(view);
+}
+
+async function flushCapture(view) {
+  view.sending = true;
+  while (view.pending.length && captureView === view) {
+    const batch = view.pending.splice(0, 64);
+    try {
+      await api("/api/capture/input", { method: "POST", body: JSON.stringify(batch) });
+    } catch (e) {
+      const dropped = view.pending.splice(0);
+      if (captureView === view) reportCaptureFailure(batch, dropped, e);
+      break;
+    }
+  }
+  view.sending = false;
+}
+
+// Save/Cancel stay disabled once sent (so they cannot be sent twice); a
+// failure makes them usable again and says what to do. 429 is an explicit
+// "not delivered" (the browser is still starting); anything else is unknown.
+// `dropped` are commands that were queued behind the failed `batch` and so
+// were never sent; a Save/Cancel among them must be pressable again too.
+function reportCaptureFailure(batch, dropped, e) {
+  const isTerminal = (c) => c.t === "done" || c.t === "cancel";
+  const terminal = batch.some(isTerminal);
+  const unsent = dropped.some(isTerminal);
+  if (terminal || unsent) setCaptureButtons(false);
+  const refused = e && e.status === 429;
+  if (!terminal && unsent) {
+    toast("Save/Cancel was waiting behind input that failed, so it was not sent. Try again.", "err");
+    return;
+  }
+  toast(
+    terminal
+      ? refused
+        ? "The sign-in browser is still starting, so that was not sent. Try again in a moment."
+        : "Could not confirm that reached the sign-in browser. Check the view, then try again."
+      : refused
+        ? "The sign-in browser is still starting; that input was not sent."
+        : "Some input may not have reached the sign-in browser.",
+    "err");
+}
+
+function setCaptureButtons(disabled) {
+  $("#capture-save").disabled = disabled;
+  $("#capture-cancel").disabled = disabled;
+}
+
+function sendTerminal(t) {
   if (!captureView) return;
-  captureView.queue = captureView.queue
-    .then(() => api("/api/capture/input", { method: "POST", body: JSON.stringify(cmd) }))
-    .catch(() => {});
-  return captureView.queue;
+  setCaptureButtons(true);
+  sendCapture({ t });
 }
 
 function closeCaptureView() {
   if (!captureView) return;
-  clearInterval(captureView.timer);
   captureView = null;
   $("#capture-view").classList.add("hidden");
   $("#capture-frame").removeAttribute("src");
 }
 
-function openCaptureView() {
-  closeCaptureView();
-  captureView = { since: 0, queue: Promise.resolve(), timer: null, seen: false };
-  $("#capture-view").classList.remove("hidden");
-  captureView.timer = setInterval(async () => {
-    const view = captureView;
-    if (!view) return;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Long-polls for frames: the server answers as soon as a new one exists, so
+// there is no fixed polling delay (and no polling at all while the page is
+// idle). While no browser runs yet, it backs off to a short sleep.
+async function pollCaptureView(view) {
+  while (captureView === view) {
+    let pause = 0;
     try {
-      const r = await api(`/api/capture/view?since=${view.since}`);
+      const r = await api(`/api/capture/view?since=${view.since}&wait=20`);
       if (captureView !== view) return;
       view.seen = view.seen || r.active;
-      if (view.seen && !r.active) {
+      if (!r.active) {
+        pause = 250;
         // The view also goes inactive while Chromium installs and retries,
         // so only a finished job closes the panel (a reload has no stream).
-        const job = await api("/api/backup/current").catch(() => null);
-        if (captureView === view && (!job || job.status !== "running")) closeCaptureView();
-        return;
+        if (view.seen) {
+          const job = await api("/api/backup/current").catch(() => null);
+          if (captureView === view && (!job || job.status !== "running")) return closeCaptureView();
+        }
+      } else if (r.jpeg) {
+        view.since = r.seq;
+        $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;
       }
-      if (!r.jpeg) return;
-      view.since = r.seq;
-      $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;
-    } catch (_) { /* transient; the next poll retries */ }
-  }, 250);
+    } catch (_) { pause = 1000; /* transient; retry */ }
+    if (pause) await sleep(pause);
+  }
+}
+
+function openCaptureView() {
+  closeCaptureView();
+  const view = (captureView = { since: 0, pending: [], sending: false, seen: false });
+  $("#capture-view").classList.remove("hidden");
+  setCaptureButtons(false);
+  pollCaptureView(view);
 }
 
 (function wireCaptureView() {
@@ -1350,8 +1419,8 @@ function openCaptureView() {
     const text = (e.clipboardData.getData("text") || "").slice(0, 512);
     if (text) sendCapture({ t: "text", text });
   });
-  $("#capture-save").addEventListener("click", () => sendCapture({ t: "done" }));
-  $("#capture-cancel").addEventListener("click", () => sendCapture({ t: "cancel" }));
+  $("#capture-save").addEventListener("click", () => sendTerminal("done"));
+  $("#capture-cancel").addEventListener("click", () => sendTerminal("cancel"));
   // A reload mid-sign-in: pick the running capture back up.
   api("/api/capture/view").then((r) => { if (r.active && !captureView) openCaptureView(); }).catch(() => {});
 })();
@@ -2354,7 +2423,13 @@ $("#progress-hide").addEventListener("click", () => {
 async function resumeIfRunning() {
   try {
     const cur = await api("/api/backup/current");
-    if (cur && cur.status === "running") openProgress(cur);
+    if (!cur || cur.status !== "running") return;
+    // Install and login-capture jobs share the registry but have no
+    // source/stats: reattach them to the setup log, not the backup panel.
+    const kind = cur.spec && cur.spec.kind;
+    if (kind === "capture") streamSetup(cur.id, `${cur.spec.target}: login capture`);
+    else if (kind) streamSetup(cur.id, `Installing ${cur.spec.type || ""}…`);
+    else openProgress(cur);
   } catch (_) {}
 }
 

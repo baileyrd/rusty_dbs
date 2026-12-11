@@ -130,36 +130,63 @@ pub(super) async fn capture_source(
 pub(super) struct ViewQuery {
     #[serde(default)]
     since: u64,
+    /// Seconds to wait for a newer frame (long poll); 0 answers at once.
+    #[serde(default)]
+    wait: u64,
 }
 
-/// `GET /api/capture/view?since=N` — whether a remote capture browser is
-/// running and, if its newest screencast frame is newer than `since`, that
-/// frame as a base64 JPEG. Poll it a few times a second.
+/// Longest a `wait` may hold a request open.
+const MAX_VIEW_WAIT_SECS: u64 = 25;
+
+/// `GET /api/capture/view?since=N&wait=S` — whether a remote capture
+/// browser is running and, if its newest screencast frame is newer than
+/// `since`, that frame as a base64 JPEG. With `wait`, a running browser
+/// with nothing new holds the request until a frame arrives or `wait`
+/// seconds pass, so the page shows frames as they come with no polling
+/// delay.
 pub(super) async fn capture_view(
     State(state): State<AppState>,
     Query(q): Query<ViewQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_setup_enabled(&state)?;
-    let frame = state.remote_view.frame_after(q.since);
+    let wait = Duration::from_secs(q.wait.min(MAX_VIEW_WAIT_SECS));
+    let view = state.remote_view.wait_frame(q.since, wait).await;
     Ok(Json(json!({
-        "active": state.remote_view.is_active(),
-        "seq": frame.as_ref().map(|f| f.seq),
-        "jpeg": frame.map(|f| f.jpeg_b64),
+        "active": view.active,
+        "seq": view.frame.as_ref().map(|f| f.seq),
+        "jpeg": view.frame.map(|f| f.jpeg_b64),
     })))
 }
 
-/// `POST /api/capture/input` — forwards one click, key, scroll or
-/// done/cancel to the remote capture browser.
+/// One command or a batch, in the order to replay them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum InputBody {
+    One(Input),
+    Many(Vec<Input>),
+}
+
+/// `POST /api/capture/input` — forwards a click, key, scroll or
+/// done/cancel (or an ordered array of them) to the remote capture
+/// browser.
 pub(super) async fn capture_input(
     State(state): State<AppState>,
-    Json(input): Json<Input>,
+    Json(body): Json<InputBody>,
 ) -> Result<StatusCode, ApiError> {
     require_setup_enabled(&state)?;
-    state.remote_view.send(&input).map_err(|e| match e {
+    let inputs = match body {
+        InputBody::One(one) => vec![one],
+        InputBody::Many(many) => many,
+    };
+    state.remote_view.send_all(&inputs).map_err(|e| match e {
         SendError::Inactive => {
             ApiError(StatusCode::CONFLICT, "no capture browser is running".into())
         }
         SendError::Invalid(why) => ApiError(StatusCode::BAD_REQUEST, why.into()),
+        SendError::Busy => ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "the capture browser is still starting".into(),
+        ),
         SendError::Gone => ApiError(StatusCode::GONE, "the capture browser has exited".into()),
     })?;
     Ok(StatusCode::NO_CONTENT)
