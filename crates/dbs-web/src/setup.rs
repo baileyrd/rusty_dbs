@@ -1985,6 +1985,38 @@ mod tests {
     }
 
     #[test]
+    fn persisting_returns_what_the_reopened_profile_kept() {
+        // A fake Playwright whose reopened profile keeps only a non-login cookie.
+        let probe = r#"
+import runpy, sys
+ns = runpy.run_path(sys.argv[1])
+class C:
+    def clear_cookies(s): pass
+    def add_cookies(s, c): pass
+    def close(s): pass
+    def cookies(s): return [{'name': 'loid', 'expires': 9e12}]
+class B:
+    def launch_persistent_context(s, **k): return C()
+class P: chromium = B()
+kept = ns['persist_cookies'](P(), ns['Path']('/x'), [{'name': 'rs', 'expires': 1}])
+print(ns['signed_in'](kept, 'rs'), ns['signed_in'](kept, ''), len(kept))
+"#;
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/capture_login.py");
+        let Ok(out) = Command::new("python3")
+            .args(["-I", "-c", probe, script])
+            .output()
+        else {
+            return; // no Python here
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "False True 1");
+    }
+
+    #[test]
     fn session_status_rejects_the_wrong_kind_of_path_and_empty_profiles() {
         let dir = temp_dir("session-status-dir");
         let d = dir.to_string_lossy().into_owned();

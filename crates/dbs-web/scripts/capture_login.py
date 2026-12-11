@@ -240,8 +240,8 @@ def finish(context, state):
 SESSION_COOKIE_DAYS = 30
 
 
-def persist_cookies(pw, profile: Path, cookies: list) -> int:
-    """Write `cookies` into the profile and return how many it keeps.
+def persist_cookies(pw, profile: Path, cookies: list) -> list:
+    """Write `cookies` into the profile and return the ones it keeps.
 
     Chromium saves cookies to disk only every ~30s and on a clean
     shutdown. When the person closes the window, the browser is gone
@@ -249,7 +249,7 @@ def persist_cookies(pw, profile: Path, cookies: list) -> int:
     the profile. The script reads the cookies every second while the
     window is open, so this reopens the profile in the background, adds
     them, shuts it down cleanly (which saves them), and reopens it once
-    more to count what was kept.
+    more to read back what was kept.
     """
     expires = time.time() + SESSION_COOKIE_DAYS * 86400
     fixed = []
@@ -263,7 +263,7 @@ def persist_cookies(pw, profile: Path, cookies: list) -> int:
     context.add_cookies(fixed)
     context.close()
     context = launch(pw, profile, [None], headless=True)
-    kept = len(context.cookies())
+    kept = context.cookies()
     context.close()
     return kept
 
@@ -323,10 +323,18 @@ def main() -> None:
                 sys.exit(1)
             if session and state and state["cookies"]:
                 kept = persist_cookies(pw, profile, state["cookies"])
-                if kept == 0:
+                if not kept:
                     print("the browser profile didn't keep any cookies", file=sys.stderr)
                     sys.exit(1)
-                print(f"Saved the browser profile with {kept} cookies.", flush=True)
+                # The login must survive the reopen too: another cookie
+                # persisting is not a session.
+                if not signed_in(kept, login_cookie):
+                    print(
+                        "not signed in: the saved browser profile lost its login cookie",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                print(f"Saved the browser profile with {len(kept)} cookies.", flush=True)
     finally:
         if not session:
             shutil.rmtree(profile, ignore_errors=True)
