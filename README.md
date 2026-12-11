@@ -5,6 +5,13 @@ A Rust reimplementation of
 (pinned `@6cc6491`): incremental, multi-source backups into a local SQLite
 database, with a CLI, an optional local web UI, and 14 connectors.
 
+## Capabilities
+
+- `incremental-backup`: Incremental multi-source backups into a local SQLite database
+- `source-connectors`: 14 source connectors, including Reddit, YouTube and Raindrop
+- `backup-cli`: Command-line interface for backup, status and item inspection
+- `backup-web-ui`: Optional local web UI with source login and export
+
 ## Status
 
 Feature parity with the pinned reference — every module in
