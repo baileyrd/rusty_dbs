@@ -27,6 +27,12 @@ yet, so everything so far is under Unreleased.
   instead of a bare text field. Imports are owner-only; status never exposes
   cookie contents or paths.
 
+### Changed
+- A failed install step's error reports the step and exit status only (never
+  the tool's output); a Python with no pip (Debian/Ubuntu) adds a fixed hint
+  with steps for a venv on `PATH`. Session cards show "Sign in here" and its
+  hint from one server-side condition (`capture_source` from `/api/secrets`).
+
 ### Security
 - **`dbs serve` auth hardening.** `?token=` is no longer accepted in any
   URL: `POST /api/login` trades the bearer token for an `HttpOnly`,

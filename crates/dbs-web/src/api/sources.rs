@@ -197,3 +197,5 @@ pub(super) async fn update_source(
 
 /// `type -> secret_keys` for every registered connector.
 pub(super) type SecretKeysByType = HashMap<String, Vec<String>>;
+/// Connector type -> the secret key its interactive login capture fills in.
+pub(super) type CaptureKeyByType = HashMap<String, String>;

@@ -1498,10 +1498,13 @@ const SESSION_BADGE = {
 function sessionCard(s) {
   const [cls, label] = SESSION_BADGE[s.session.state] || ["failed", s.session.state];
   const steps = el("ol", { className: "muted hint-line" },
-    ...(SESSION_HELP[s.session.kind] || []).map((t) => el("li", { textContent: t })));
+    ...(SESSION_HELP[s.session.kind] || [])
+      // The Sign in here hints only make sense when the button is shown.
+      .filter((t) => s.capture_source || !t.startsWith("Easiest:"))
+      .map((t) => el("li", { textContent: t })));
   const row = el("div", { className: "row wrap", style: "gap:0.5rem;" },
     el("strong", { className: "mono", textContent: s.name }), badge(cls, label));
-  if (META.setup_enabled && s.capture_source) {
+  if (s.capture_source) {
     const signIn = el("button", { className: "btn small", textContent: "Sign in here" });
     signIn.title = "Opens a browser inside this page on the server; only the session cookies are saved";
     signIn.addEventListener("click", () => sourceCapture(s.capture_source, `${s.name} login`, signIn));
@@ -1523,17 +1526,7 @@ async function loadSecrets() {
   const box = $("#secrets-list");
   box.innerHTML = "";
   try {
-    const [data, sources, conns] = await Promise.all([
-      api("/api/secrets"),
-      api("/api/sources").catch(() => []),
-      api("/api/connectors").catch(() => []),
-    ]);
-    // Sign in here needs a source whose connector can capture this very key.
-    const captureKey = Object.fromEntries(conns.map((c) => [c.type, c.auth_capture && c.auth_capture.secret_key]));
-    data.secrets.forEach((s) => {
-      const src = sources.find((x) => s.sources.includes(x.name) && captureKey[x.type] === s.name);
-      s.capture_source = src ? src.name : null;
-    });
+    const data = await api("/api/secrets");
     $("#secrets-envpath").textContent = data.env_file;
 
     if (data.unresolved_source_types && data.unresolved_source_types.length) {

@@ -10,14 +10,18 @@ use super::*;
 /// keep in sync by hand.
 pub(super) fn allowed_secret_keys(
     config: &dbs_core::Config,
-) -> Result<(Vec<String>, SecretKeysByType), DbsError> {
+) -> Result<(Vec<String>, SecretKeysByType, CaptureKeyByType), DbsError> {
     // Registry only: no storage is opened, so rejecting a request leaves the
     // production database untouched.
     let (registry, _report) = build_registry(config);
     let mut keys_by_type = HashMap::new();
+    let mut capture_by_type = HashMap::new();
     let mut allowed: Vec<String> = Vec::new();
     for c in registry.all() {
         keys_by_type.insert(c.type_.clone(), c.handshake.secret_keys.clone());
+        if let Some(capture) = &c.handshake.auth_capture {
+            capture_by_type.insert(c.type_.clone(), capture.secret_key.clone());
+        }
         for key in &c.handshake.secret_keys {
             if !allowed.contains(key) {
                 allowed.push(key.clone());
@@ -25,7 +29,7 @@ pub(super) fn allowed_secret_keys(
         }
     }
     allowed.sort();
-    Ok((allowed, keys_by_type))
+    Ok((allowed, keys_by_type, capture_by_type))
 }
 
 /// `GET /api/secrets` — `secrets`: one entry per secret key a
@@ -46,8 +50,9 @@ pub(super) fn allowed_secret_keys(
 /// claiming no key is required.
 pub(super) async fn secrets(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let config = state.config.current();
+    let allow_setup = state.allow_setup;
     let result = tokio::task::spawn_blocking(move || -> Result<Value, DbsError> {
-        let (allowed, keys_by_type) = allowed_secret_keys(&config)?;
+        let (allowed, keys_by_type, capture_by_type) = allowed_secret_keys(&config)?;
 
         let mut sources_by_key: HashMap<String, Vec<String>> = HashMap::new();
         let mut names: Vec<&String> = config.sources.keys().collect();
@@ -86,6 +91,13 @@ pub(super) async fn secrets(State(state): State<AppState>) -> Result<Json<Value>
                     "in_env_file": is_in_env_file,
                     "in_process_env": is_in_process_env,
                     "sources": sources_by_key[key],
+                    // The source "Sign in here" runs for: only when setup is on
+                    // and its connector captures exactly this key.
+                    "capture_source": allow_setup.then(|| {
+                        sources_by_key[key].iter().find(|name| {
+                            capture_by_type.get(&config.sources[*name].type_) == Some(key)
+                        })
+                    }).flatten(),
                 });
                 if let Some(kind) = SessionKind::of_key(key) {
                     let value = crate::envfile::read_value(&env_path, key)
@@ -147,7 +159,7 @@ pub(super) async fn set_secret(
     let config = state.config.current();
     let name = body.name.clone();
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let (allowed, _keys_by_type) = allowed_secret_keys(&config)?;
+        let (allowed, ..) = allowed_secret_keys(&config)?;
         if !allowed.contains(&body.name) {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -188,7 +200,7 @@ pub(super) async fn import_secret(
     let data = read_upload(multipart).await?;
     let config = state.config.current();
     tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let (allowed, _) = allowed_secret_keys(&config)?;
+        let (allowed, ..) = allowed_secret_keys(&config)?;
         if !allowed.contains(&name) {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,

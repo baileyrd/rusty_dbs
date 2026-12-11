@@ -406,3 +406,57 @@ async fn api_start_backup_rejects_an_unconfigured_source() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["detail"].as_str().unwrap().contains("nonexistent"));
 }
+
+/// A fixture connector that declares an auth capture for `key`.
+#[cfg(unix)]
+fn session_key_config_with_capture(label: &str, key: &str) -> dbs_core::Config {
+    let config = session_key_config(label, key);
+    let script = config
+        .connectors_dir
+        .clone()
+        .unwrap()
+        .join("dbs-connector-fixture");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho '{{\"type\":\"fixture\",\"core_api_version\":{},\"schema_version\":1,\"capabilities\":{{\"requires_auth\":true}},\"item_kinds\":[\"item\"],\"secret_keys\":[\"{key}\"],\"auth_capture\":{{\"kind\":\"browser_cookies\",\"secret_key\":\"{key}\",\"login_url\":\"https://example.com/login\"}}}}'\nexit 0\n",
+            dbs_core::CURRENT_API_VERSION
+        ),
+    )
+    .unwrap();
+    config
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn secrets_name_the_source_to_sign_in_with_only_when_setup_is_on_and_capture_matches() {
+    // Capture declared for the key and setup on: the source is named.
+    let router = serve(
+        session_key_config_with_capture("sign-in-on", "FIXTURE_COOKIES_FILE"),
+        true,
+    );
+    let (_, body) = get_json(router, "/api/secrets").await;
+    assert_eq!(body["secrets"][0]["capture_source"], "a");
+
+    // Setup off: no sign-in, so no hint or button either.
+    let router = serve(
+        session_key_config_with_capture("sign-in-off", "FIXTURE_COOKIES_FILE"),
+        false,
+    );
+    let (_, body) = get_json(router, "/api/secrets").await;
+    assert_eq!(
+        body["secrets"][0]["capture_source"],
+        serde_json::Value::Null
+    );
+
+    // The connector declares no capture (import only): none either.
+    let router = serve(
+        session_key_config("sign-in-none", "FIXTURE_COOKIES_FILE"),
+        true,
+    );
+    let (_, body) = get_json(router, "/api/secrets").await;
+    assert_eq!(
+        body["secrets"][0]["capture_source"],
+        serde_json::Value::Null
+    );
+}
