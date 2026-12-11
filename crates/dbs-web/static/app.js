@@ -1303,8 +1303,8 @@ async function flushCapture(view) {
     try {
       await api("/api/capture/input", { method: "POST", body: JSON.stringify(batch) });
     } catch (e) {
-      view.pending.length = 0;
-      if (captureView === view) reportCaptureFailure(batch, e);
+      const dropped = view.pending.splice(0);
+      if (captureView === view) reportCaptureFailure(batch, dropped, e);
       break;
     }
   }
@@ -1314,10 +1314,18 @@ async function flushCapture(view) {
 // Save/Cancel stay disabled once sent (so they cannot be sent twice); a
 // failure makes them usable again and says what to do. 429 is an explicit
 // "not delivered" (the browser is still starting); anything else is unknown.
-function reportCaptureFailure(batch, e) {
-  const terminal = batch.some((c) => c.t === "done" || c.t === "cancel");
-  if (terminal) setCaptureButtons(false);
+// `dropped` are commands that were queued behind the failed `batch` and so
+// were never sent; a Save/Cancel among them must be pressable again too.
+function reportCaptureFailure(batch, dropped, e) {
+  const isTerminal = (c) => c.t === "done" || c.t === "cancel";
+  const terminal = batch.some(isTerminal);
+  const unsent = dropped.some(isTerminal);
+  if (terminal || unsent) setCaptureButtons(false);
   const refused = e && e.status === 429;
+  if (!terminal && unsent) {
+    toast("Save/Cancel was waiting behind input that failed, so it was not sent. Try again.", "err");
+    return;
+  }
   toast(
     terminal
       ? refused

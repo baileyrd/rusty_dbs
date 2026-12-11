@@ -147,6 +147,30 @@ test("input queued behind a failed request is dropped, never sent out of order",
   assert.equal(api.getView().pending.length, 0);
 });
 
+test("a Save queued behind a failed request is not sent and its buttons come back", async (t) => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const { api, els, requests, toasts } = sandbox(async (url) => {
+    if (url !== "/api/capture/input") return { status: 200, body: { active: false } };
+    await gate;
+    return { status: 500, body: { detail: "boom" } };
+  });
+  api.openCaptureView();
+  t.after(() => api.closeCaptureView());
+  await tick();
+  api.sendCapture({ t: "text", text: "a" }); // in flight
+  els["#capture-save"].listeners.click(); // queued behind it
+  assert.equal(els["#capture-save"].disabled, true);
+  release();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(inputs(requests).length, 1, "the queued Save was not sent");
+  assert.equal(els["#capture-save"].disabled, false);
+  assert.equal(els["#capture-cancel"].disabled, false);
+  assert.match(toasts.at(-1), /was not sent/i);
+});
+
 test("an unconfirmed failure of a terminal command says delivery is unknown", async (t) => {
   const { api, els, toasts } = sandbox((url) =>
     url === "/api/capture/input" ? { status: 500, body: { detail: "boom" } } : { status: 200, body: { active: false } },
