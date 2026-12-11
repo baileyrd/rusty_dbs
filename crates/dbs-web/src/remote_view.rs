@@ -200,11 +200,6 @@ impl RemoteView {
         })
     }
 
-    /// Validates `input` and writes it to the capture browser.
-    pub(crate) fn send(&self, input: &Input) -> Result<(), SendError> {
-        self.send_all(std::slice::from_ref(input))
-    }
-
     /// Validates every command, then writes them in order in one go: a
     /// bad command rejects the whole batch before anything is sent.
     ///
@@ -357,9 +352,9 @@ mod tests {
     fn send_without_a_browser_is_inactive() {
         let view = RemoteView::default();
         assert!(!view.is_active());
-        assert_eq!(view.send(&Input::Done), Err(SendError::Inactive));
+        assert_eq!(view.send_all(&[Input::Done]), Err(SendError::Inactive));
         assert_eq!(
-            view.send(&Input::Down { x: 9999, y: 0 }),
+            view.send_all(&[Input::Down { x: 9999, y: 0 }]),
             Err(SendError::Invalid("coordinates out of range"))
         );
     }
