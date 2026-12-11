@@ -12,7 +12,6 @@
 //! held in memory and dropped when the capture ends.
 
 use std::io::Write;
-use std::process::ChildStdin;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -88,7 +87,7 @@ impl Input {
 
 #[derive(Default)]
 struct Inner {
-    stdin: Option<ChildStdin>,
+    stdin: Option<Box<dyn Write + Send>>,
     seq: u64,
     jpeg_b64: Option<String>,
 }
@@ -160,9 +159,9 @@ impl RemoteView {
     }
 
     /// Starts a view over `stdin`, dropping any earlier frame.
-    pub(crate) fn attach(&self, stdin: ChildStdin) {
+    pub(crate) fn attach(&self, stdin: impl Write + Send + 'static) {
         let mut inner = self.lock();
-        inner.stdin = Some(stdin);
+        inner.stdin = Some(Box::new(stdin));
         inner.jpeg_b64 = None;
         drop(inner);
         self.changed.send_replace(());
@@ -302,12 +301,7 @@ mod tests {
     async fn wait_frame_wakes_on_a_new_frame_and_times_out_without_one() {
         let view = std::sync::Arc::new(RemoteView::default());
         // Active, but no frame within the wait: comes back empty.
-        let child = std::process::Command::new("cat")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else { return }; // no `cat` here
-        view.attach(child.stdin.take().unwrap());
+        view.attach(std::io::sink());
         let idle = view.wait_frame(0, Duration::from_millis(50)).await;
         assert!(idle.active && idle.frame.is_none());
         // A frame arriving mid-wait ends it early.
@@ -328,8 +322,6 @@ mod tests {
         });
         let gone = view.wait_frame(1, Duration::from_secs(5)).await;
         assert!(!gone.active);
-        child.kill().ok();
-        child.wait().ok();
     }
 
     #[test]
