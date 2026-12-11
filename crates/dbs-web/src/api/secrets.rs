@@ -10,17 +10,30 @@ use super::*;
 /// keep in sync by hand.
 pub(super) fn allowed_secret_keys(
     config: &dbs_core::Config,
-) -> Result<(Vec<String>, SecretKeysByType, CaptureKeyByType), DbsError> {
+) -> Result<
+    (
+        Vec<String>,
+        SecretKeysByType,
+        CaptureKeyByType,
+        LoginCookieByKey,
+    ),
+    DbsError,
+> {
     // Registry only: no storage is opened, so rejecting a request leaves the
     // production database untouched.
     let (registry, _report) = build_registry(config);
     let mut keys_by_type = HashMap::new();
     let mut capture_by_type = HashMap::new();
+    let mut login_cookie_by_key = HashMap::new();
     let mut allowed: Vec<String> = Vec::new();
     for c in registry.all() {
         keys_by_type.insert(c.type_.clone(), c.handshake.secret_keys.clone());
         if let Some(capture) = &c.handshake.auth_capture {
             capture_by_type.insert(c.type_.clone(), capture.secret_key.clone());
+            if !capture.login_cookie.is_empty() {
+                login_cookie_by_key
+                    .insert(capture.secret_key.clone(), capture.login_cookie.clone());
+            }
         }
         for key in &c.handshake.secret_keys {
             if !allowed.contains(key) {
@@ -29,7 +42,7 @@ pub(super) fn allowed_secret_keys(
         }
     }
     allowed.sort();
-    Ok((allowed, keys_by_type, capture_by_type))
+    Ok((allowed, keys_by_type, capture_by_type, login_cookie_by_key))
 }
 
 /// `GET /api/secrets` — `secrets`: one entry per secret key a
@@ -52,7 +65,8 @@ pub(super) async fn secrets(State(state): State<AppState>) -> Result<Json<Value>
     let config = state.config.current();
     let allow_setup = state.allow_setup;
     let result = tokio::task::spawn_blocking(move || -> Result<Value, DbsError> {
-        let (allowed, keys_by_type, capture_by_type) = allowed_secret_keys(&config)?;
+        let (allowed, keys_by_type, capture_by_type, login_cookie_by_key) =
+            allowed_secret_keys(&config)?;
 
         let mut sources_by_key: HashMap<String, Vec<String>> = HashMap::new();
         let mut names: Vec<&String> = config.sources.keys().collect();
@@ -102,7 +116,12 @@ pub(super) async fn secrets(State(state): State<AppState>) -> Result<Json<Value>
                 if let Some(kind) = SessionKind::of_key(key) {
                     let value = crate::envfile::read_value(&env_path, key)
                         .or_else(|| std::env::var(key).ok().filter(|v| !v.is_empty()));
-                    let status = session_status(kind, value.as_deref(), unix_now());
+                    let status = session_status(
+                        kind,
+                        value.as_deref(),
+                        login_cookie_by_key.get(key).map_or("", String::as_str),
+                        unix_now(),
+                    );
                     entry["session"] = json!({
                         "kind": kind.as_str(),
                         "state": status.state,

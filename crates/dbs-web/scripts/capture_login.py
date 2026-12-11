@@ -23,6 +23,11 @@ person drives it from the web UI. Each screencast frame is printed as a
 JSON object per line (`down`/`up`/`wheel`/`key`/`text`, then `done` to save
 or `cancel`, which also is what a closed stdin means).
 
+An optional `login_cookie=NAME` argument names the cookie that proves the
+person is signed in. Without a live copy in what was captured, nothing is
+saved and the run fails, so a blocked or abandoned sign-in cannot replace
+a working session.
+
 Exit codes: 0 saved; 1 failed (reason on stderr); 3 no browser could be
 started (the caller installs Playwright's Chromium and tries again).
 """
@@ -235,8 +240,8 @@ def finish(context, state):
 SESSION_COOKIE_DAYS = 30
 
 
-def persist_cookies(pw, profile: Path, cookies: list) -> int:
-    """Write `cookies` into the profile and return how many it keeps.
+def persist_cookies(pw, profile: Path, cookies: list) -> list:
+    """Write `cookies` into the profile and return the ones it keeps.
 
     Chromium saves cookies to disk only every ~30s and on a clean
     shutdown. When the person closes the window, the browser is gone
@@ -244,7 +249,7 @@ def persist_cookies(pw, profile: Path, cookies: list) -> int:
     the profile. The script reads the cookies every second while the
     window is open, so this reopens the profile in the background, adds
     them, shuts it down cleanly (which saves them), and reopens it once
-    more to count what was kept.
+    more to read back what was kept.
     """
     expires = time.time() + SESSION_COOKIE_DAYS * 86400
     fixed = []
@@ -258,14 +263,25 @@ def persist_cookies(pw, profile: Path, cookies: list) -> int:
     context.add_cookies(fixed)
     context.close()
     context = launch(pw, profile, [None], headless=True)
-    kept = len(context.cookies())
+    kept = context.cookies()
     context.close()
     return kept
 
 
+def signed_in(cookies: list, name: str) -> bool:
+    """Whether `cookies` hold an unexpired `name` (always true if unnamed)."""
+    if not name:
+        return True
+    now = time.time()
+    # Playwright reports a browser-session cookie's expiry as -1.
+    return any(c["name"] == name and (c.get("expires", -1) <= 0 or c["expires"] > now)
+               for c in cookies)
+
+
 def main() -> None:
     kind, login_url, out, timeout, *rest = sys.argv[1:]
-    remote = rest == ["remote"]
+    remote = "remote" in rest
+    login_cookie = next((r.split("=", 1)[1] for r in rest if r.startswith("login_cookie=")), "")
     # Chromium given a Windows `\\?\` verbatim profile path silently fails
     # to save cookies, so the login would be lost.
     out = Path(out.removeprefix("\\\\?\\"))
@@ -298,12 +314,27 @@ def main() -> None:
                     flush=True,
                 )
                 state = wait_for_close(context, float(timeout))
+            if state and not signed_in(state["cookies"], login_cookie):
+                print(
+                    "not signed in: the browser has no login cookie yet. Finish signing in "
+                    "(the site may be blocking this browser), then save again.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             if session and state and state["cookies"]:
                 kept = persist_cookies(pw, profile, state["cookies"])
-                if kept == 0:
+                if not kept:
                     print("the browser profile didn't keep any cookies", file=sys.stderr)
                     sys.exit(1)
-                print(f"Saved the browser profile with {kept} cookies.", flush=True)
+                # The login must survive the reopen too: another cookie
+                # persisting is not a session.
+                if not signed_in(kept, login_cookie):
+                    print(
+                        "not signed in: the saved browser profile lost its login cookie",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                print(f"Saved the browser profile with {len(kept)} cookies.", flush=True)
     finally:
         if not session:
             shutil.rmtree(profile, ignore_errors=True)

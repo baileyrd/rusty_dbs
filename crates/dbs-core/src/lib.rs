@@ -5,6 +5,7 @@
 //! working toward parity with, and this repo's `gap-analysis.md` for the
 //! full capability inventory and round-1 scope decisions.
 
+pub mod browser_profile;
 pub mod cancel;
 pub mod capabilities;
 pub mod config;

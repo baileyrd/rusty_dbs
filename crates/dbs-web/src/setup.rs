@@ -47,6 +47,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use dbs_core::browser_profile::{self, LoginCookie};
 use dbs_core::process::no_console_window;
 use dbs_core::RegisteredConnector;
 use serde_json::json;
@@ -439,6 +440,9 @@ fn capture_argv(
     if remote {
         argv.push("remote".to_string());
     }
+    if !spec.login_cookie.is_empty() {
+        argv.push(format!("login_cookie={}", spec.login_cookie));
+    }
     argv
 }
 
@@ -749,7 +753,15 @@ const MAX_STATUS_COOKIES_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Inspects the session at `value` (the secret's value, a path) for `kind`.
 /// Never follows a symlink and never returns cookie content.
-pub fn session_status(kind: SessionKind, value: Option<&str>, now: u64) -> SessionStatus {
+///
+/// `login_cookie` names the cookie that proves a profile is signed in
+/// (empty = unchecked); a profile without a live copy is not `ok`.
+pub fn session_status(
+    kind: SessionKind,
+    value: Option<&str>,
+    login_cookie: &str,
+    now: u64,
+) -> SessionStatus {
     let Some(value) = value else {
         return SessionStatus::new("unset", "nothing captured yet");
     };
@@ -758,17 +770,31 @@ pub fn session_status(kind: SessionKind, value: Option<&str>, now: u64) -> Sessi
         return SessionStatus::new("missing", "the saved path no longer exists");
     };
     match kind {
-        SessionKind::Dir if meta.is_dir() => dir_status(path),
+        SessionKind::Dir if meta.is_dir() => dir_status(path, login_cookie, now),
         SessionKind::Cookies if meta.is_file() => cookies_status(path, meta.len(), now),
         _ => SessionStatus::new("invalid", "the saved path is not the expected kind"),
     }
 }
 
-fn dir_status(dir: &Path) -> SessionStatus {
+fn dir_status(dir: &Path, login_cookie: &str, now: u64) -> SessionStatus {
     match std::fs::read_dir(dir).map(|mut d| d.next().is_some()) {
-        Ok(true) => SessionStatus::new("ok", "session profile present"),
-        Ok(false) => SessionStatus::new("invalid", "session directory is empty"),
-        Err(_) => SessionStatus::new("invalid", "session directory is unreadable"),
+        Ok(true) => {}
+        Ok(false) => return SessionStatus::new("invalid", "session directory is empty"),
+        Err(_) => return SessionStatus::new("invalid", "session directory is unreadable"),
+    }
+    if login_cookie.is_empty() {
+        return SessionStatus::new("ok", "session profile present");
+    }
+    match browser_profile::login_cookie(dir, login_cookie, now) {
+        LoginCookie::Live => SessionStatus::new("ok", "signed in: login cookie present"),
+        LoginCookie::Expired => SessionStatus::new("expired", "the login cookie has expired"),
+        LoginCookie::Missing => SessionStatus::new(
+            "invalid",
+            "not signed in: the profile has no login cookie; sign in again",
+        ),
+        LoginCookie::Unreadable => {
+            SessionStatus::new("invalid", "the profile's cookies are unreadable")
+        }
     }
 }
 
@@ -1405,6 +1431,7 @@ mod tests {
             target_dir_option: String::new(),
             target_path: String::new(),
             per_source: true,
+            login_cookie: String::new(),
         };
         let argv = capture_argv("py", &spec, Path::new("out.json"), false);
         assert_eq!(argv[..3], ["py", "-u", "-c"]);
@@ -1881,7 +1908,7 @@ mod tests {
             std::fs::write(&p, body).unwrap();
             p.to_string_lossy().into_owned()
         };
-        let st = |v: Option<&str>| session_status(SessionKind::Cookies, v, 1_000);
+        let st = |v: Option<&str>| session_status(SessionKind::Cookies, v, "", 1_000);
         assert_eq!(st(None).state, "unset");
         assert_eq!(st(Some("/definitely/not/here")).state, "missing");
         assert_eq!(st(Some(&write("junk", "hello"))).state, "invalid");
@@ -1900,17 +1927,110 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_without_its_login_cookie_is_never_ok() {
+        let dir = temp_dir("session-status-login");
+        std::fs::write(dir.join("Local State"), "{}").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let st = |cookie: &str| session_status(SessionKind::Dir, Some(&d), cookie, 0);
+        // No cookie store at all: a blocked sign-in leaves exactly this.
+        let logged_out = st("reddit_session");
+        assert_eq!(logged_out.state, "invalid");
+        assert!(logged_out.detail.contains("not signed in"));
+        // A corrupt store is reported, not trusted.
+        let net = dir.join("Default/Network");
+        std::fs::create_dir_all(&net).unwrap();
+        std::fs::write(net.join("Cookies"), "garbage, not sqlite").unwrap();
+        assert_eq!(st("reddit_session").state, "invalid");
+        // A source that names no login cookie keeps the presence check.
+        assert_eq!(st("").state, "ok");
+    }
+
+    #[test]
+    fn the_capture_argv_names_the_login_cookie_only_when_set() {
+        let mut spec = dbs_core::AuthCapture {
+            kind: "browser_session".to_string(),
+            ..Default::default()
+        };
+        let argv = |spec: &dbs_core::AuthCapture| capture_argv("py", spec, Path::new("o"), true);
+        assert_eq!(argv(&spec).last().map(String::as_str), Some("remote"));
+        spec.login_cookie = "reddit_session".to_string();
+        assert_eq!(argv(&spec)[8..], ["remote", "login_cookie=reddit_session"]);
+    }
+
+    #[test]
+    fn the_capture_script_refuses_a_session_without_a_live_login_cookie() {
+        let probe = "import runpy,sys,time; f=runpy.run_path(sys.argv[1])['signed_in']; \
+                     n=time.time(); \
+                     print(f([{'name':'loid','expires':n+99}],'rs'), \
+                           f([{'name':'rs','expires':n-5}],'rs'), \
+                           f([{'name':'rs','expires':n+99}],'rs'), \
+                           f([{'name':'rs','expires':-1}],'rs'), \
+                           f([],''))";
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/capture_login.py");
+        let Ok(out) = Command::new("python3")
+            .args(["-I", "-c", probe, script])
+            .output()
+        else {
+            return; // no Python here; the CI image has it
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "False False True True True"
+        );
+    }
+
+    #[test]
+    fn persisting_returns_what_the_reopened_profile_kept() {
+        // A fake Playwright whose reopened profile keeps only a non-login cookie.
+        let probe = r#"
+import runpy, sys
+ns = runpy.run_path(sys.argv[1])
+class C:
+    def clear_cookies(s): pass
+    def add_cookies(s, c): pass
+    def close(s): pass
+    def cookies(s): return [{'name': 'loid', 'expires': 9e12}]
+class B:
+    def launch_persistent_context(s, **k): return C()
+class P: chromium = B()
+kept = ns['persist_cookies'](P(), ns['Path']('/x'), [{'name': 'rs', 'expires': 1}])
+print(ns['signed_in'](kept, 'rs'), ns['signed_in'](kept, ''), len(kept))
+"#;
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/capture_login.py");
+        let Ok(out) = Command::new("python3")
+            .args(["-I", "-c", probe, script])
+            .output()
+        else {
+            return; // no Python here
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "False True 1");
+    }
+
+    #[test]
     fn session_status_rejects_the_wrong_kind_of_path_and_empty_profiles() {
         let dir = temp_dir("session-status-dir");
         let d = dir.to_string_lossy().into_owned();
         assert_eq!(
-            session_status(SessionKind::Dir, Some(&d), 0).state,
+            session_status(SessionKind::Dir, Some(&d), "", 0).state,
             "invalid"
         );
         std::fs::write(dir.join("f"), "x").unwrap();
-        assert_eq!(session_status(SessionKind::Dir, Some(&d), 0).state, "ok");
         assert_eq!(
-            session_status(SessionKind::Cookies, Some(&d), 0).state,
+            session_status(SessionKind::Dir, Some(&d), "", 0).state,
+            "ok"
+        );
+        assert_eq!(
+            session_status(SessionKind::Cookies, Some(&d), "", 0).state,
             "invalid"
         );
     }

@@ -199,3 +199,5 @@ pub(super) async fn update_source(
 pub(super) type SecretKeysByType = HashMap<String, Vec<String>>;
 /// Connector type -> the secret key its interactive login capture fills in.
 pub(super) type CaptureKeyByType = HashMap<String, String>;
+/// Capture secret key -> the cookie that proves its session is signed in.
+pub(super) type LoginCookieByKey = HashMap<String, String>;

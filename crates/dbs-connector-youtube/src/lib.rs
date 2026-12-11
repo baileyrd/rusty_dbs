@@ -144,6 +144,7 @@ impl YouTubeConnector {
                 target_dir_option: String::new(),
                 target_path: String::new(),
                 per_source: true,
+                login_cookie: String::new(),
             },
         }
     }

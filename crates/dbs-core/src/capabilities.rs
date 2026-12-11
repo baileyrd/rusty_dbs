@@ -44,6 +44,11 @@ pub struct AuthCapture {
     /// a connector-scoped or a source-scoped endpoint.
     #[serde(default)]
     pub per_source: bool,
+    /// Name of the cookie that proves the capture is signed in (empty =
+    /// not checked). A capture without it is refused, and a saved
+    /// profile without a live copy is not reported as valid.
+    #[serde(default)]
+    pub login_cookie: String,
 }
 
 /// Declarative description of a connector's behavior.
