@@ -52,7 +52,9 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (_) {}
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
   }
   return res.status === 204 ? null : res.json();
 }
@@ -1283,7 +1285,10 @@ async function sourceCapture(name, label, btn) {
 let captureView = null; // { since, pending, sending, seen }
 
 // Commands queue while a request is in flight and go out together in the
-// next one, so a burst of typing or scrolling costs one round trip.
+// next one, so a burst of typing or scrolling costs one round trip. Order is
+// kept: if a request fails, nothing queued behind it is sent (it could
+// overtake the failed commands), and nothing is ever resent automatically,
+// because a failure other than an explicit refusal may have been delivered.
 function sendCapture(cmd) {
   const view = captureView;
   if (!view) return;
@@ -1295,9 +1300,44 @@ async function flushCapture(view) {
   view.sending = true;
   while (view.pending.length && captureView === view) {
     const batch = view.pending.splice(0, 64);
-    try { await api("/api/capture/input", { method: "POST", body: JSON.stringify(batch) }); } catch (_) { /* dropped input is retried by the person */ }
+    try {
+      await api("/api/capture/input", { method: "POST", body: JSON.stringify(batch) });
+    } catch (e) {
+      view.pending.length = 0;
+      if (captureView === view) reportCaptureFailure(batch, e);
+      break;
+    }
   }
   view.sending = false;
+}
+
+// Save/Cancel stay disabled once sent (so they cannot be sent twice); a
+// failure makes them usable again and says what to do. 429 is an explicit
+// "not delivered" (the browser is still starting); anything else is unknown.
+function reportCaptureFailure(batch, e) {
+  const terminal = batch.some((c) => c.t === "done" || c.t === "cancel");
+  if (terminal) setCaptureButtons(false);
+  const refused = e && e.status === 429;
+  toast(
+    terminal
+      ? refused
+        ? "The sign-in browser is still starting, so that was not sent. Try again in a moment."
+        : "Could not confirm that reached the sign-in browser. Check the view, then try again."
+      : refused
+        ? "The sign-in browser is still starting; that input was not sent."
+        : "Some input may not have reached the sign-in browser.",
+    "err");
+}
+
+function setCaptureButtons(disabled) {
+  $("#capture-save").disabled = disabled;
+  $("#capture-cancel").disabled = disabled;
+}
+
+function sendTerminal(t) {
+  if (!captureView) return;
+  setCaptureButtons(true);
+  sendCapture({ t });
 }
 
 function closeCaptureView() {
@@ -1340,6 +1380,7 @@ function openCaptureView() {
   closeCaptureView();
   const view = (captureView = { since: 0, pending: [], sending: false, seen: false });
   $("#capture-view").classList.remove("hidden");
+  setCaptureButtons(false);
   pollCaptureView(view);
 }
 
@@ -1370,8 +1411,8 @@ function openCaptureView() {
     const text = (e.clipboardData.getData("text") || "").slice(0, 512);
     if (text) sendCapture({ t: "text", text });
   });
-  $("#capture-save").addEventListener("click", () => sendCapture({ t: "done" }));
-  $("#capture-cancel").addEventListener("click", () => sendCapture({ t: "cancel" }));
+  $("#capture-save").addEventListener("click", () => sendTerminal("done"));
+  $("#capture-cancel").addEventListener("click", () => sendTerminal("cancel"));
   // A reload mid-sign-in: pick the running capture back up.
   api("/api/capture/view").then((r) => { if (r.active && !captureView) openCaptureView(); }).catch(() => {});
 })();

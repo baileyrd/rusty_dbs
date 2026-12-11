@@ -34,7 +34,11 @@ yet, so everything so far is under Unreleased.
   (`POST /api/capture/input` also takes an array, max 64) so typing costs one
   round trip, not one per key; the capture loop runs every 20 ms, not 40
   (measured against real Chromium: ~23 fps ceiling to ~55 fps, up to 20 ms
-  less input delay).
+  less input delay). Input is written by a dedicated thread through a bounded
+  queue (a browser that is still starting gets HTTP 429, never a stalled
+  request). In the panel, a refused or unconfirmed Save/Cancel is reported and
+  can be pressed again; nothing queued behind a failed request is sent, and
+  nothing is resent automatically. Mocked-UI tests live in `tests-js/`.
 - A failed install step's error reports the step and exit status only (never
   the tool's output); a Python with no pip (Debian/Ubuntu) adds a fixed hint
   with steps for a venv on `PATH`. Session cards show "Sign in here" and its

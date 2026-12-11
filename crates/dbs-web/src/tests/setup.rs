@@ -349,3 +349,23 @@ async fn capture_remote_flag_takes_a_boolean_and_starts_a_job() {
     let snap = wait_until_setup_job_done(router, id).await;
     assert_eq!(snap["status"], "error");
 }
+
+/// Runs the mocked-UI tests for the capture panel (`tests-js/`) when
+/// `node` is installed; they need no browser, network or credentials.
+#[test]
+fn capture_panel_ui_tests_pass() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests-js");
+    let Ok(out) = std::process::Command::new("node")
+        .arg("--test")
+        .arg(dir.join("capture_input.test.js"))
+        .output()
+    else {
+        eprintln!("node not found; skipping the capture panel UI tests");
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
