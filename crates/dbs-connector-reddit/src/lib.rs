@@ -155,6 +155,7 @@ impl RedditConnector {
                 target_dir_option: String::new(),
                 target_path: String::new(),
                 per_source: true,
+                login_cookie: "reddit_session".to_string(),
             },
         }
     }

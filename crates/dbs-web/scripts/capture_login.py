@@ -23,6 +23,11 @@ person drives it from the web UI. Each screencast frame is printed as a
 JSON object per line (`down`/`up`/`wheel`/`key`/`text`, then `done` to save
 or `cancel`, which also is what a closed stdin means).
 
+An optional `login_cookie=NAME` argument names the cookie that proves the
+person is signed in. Without a live copy in what was captured, nothing is
+saved and the run fails, so a blocked or abandoned sign-in cannot replace
+a working session.
+
 Exit codes: 0 saved; 1 failed (reason on stderr); 3 no browser could be
 started (the caller installs Playwright's Chromium and tries again).
 """
@@ -263,9 +268,20 @@ def persist_cookies(pw, profile: Path, cookies: list) -> int:
     return kept
 
 
+def signed_in(cookies: list, name: str) -> bool:
+    """Whether `cookies` hold an unexpired `name` (always true if unnamed)."""
+    if not name:
+        return True
+    now = time.time()
+    # Playwright reports a browser-session cookie's expiry as -1.
+    return any(c["name"] == name and (c.get("expires", -1) <= 0 or c["expires"] > now)
+               for c in cookies)
+
+
 def main() -> None:
     kind, login_url, out, timeout, *rest = sys.argv[1:]
-    remote = rest == ["remote"]
+    remote = "remote" in rest
+    login_cookie = next((r.split("=", 1)[1] for r in rest if r.startswith("login_cookie=")), "")
     # Chromium given a Windows `\\?\` verbatim profile path silently fails
     # to save cookies, so the login would be lost.
     out = Path(out.removeprefix("\\\\?\\"))
@@ -298,6 +314,13 @@ def main() -> None:
                     flush=True,
                 )
                 state = wait_for_close(context, float(timeout))
+            if state and not signed_in(state["cookies"], login_cookie):
+                print(
+                    "not signed in: the browser has no login cookie yet. Finish signing in "
+                    "(the site may be blocking this browser), then save again.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             if session and state and state["cookies"]:
                 kept = persist_cookies(pw, profile, state["cookies"])
                 if kept == 0:

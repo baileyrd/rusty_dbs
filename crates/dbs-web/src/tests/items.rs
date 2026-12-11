@@ -270,6 +270,7 @@ fn a_capture_path_never_carries_the_windows_verbatim_prefix() {
         target_dir_option: String::new(),
         target_path: String::new(),
         per_source: true,
+        login_cookie: String::new(),
     };
     let path = crate::api::capture_target_path(&config, "reddit", &spec).unwrap();
     let text = path.to_string_lossy();
