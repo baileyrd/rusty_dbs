@@ -1460,7 +1460,7 @@ mod tests {
         let sender = {
             let view = view.clone();
             std::thread::spawn(move || {
-                while view.send(&Input::Done).is_err() {
+                while view.send_all(&[Input::Done]).is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             })
