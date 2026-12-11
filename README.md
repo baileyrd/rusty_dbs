@@ -13,6 +13,15 @@ web UI, exports, plugin/config machinery from [`docs/adr/`](./docs/adr/)).
 Recent changes: [`RELEASE_NOTES.md`](./RELEASE_NOTES.md); older history is in
 `git log`.
 
+## Install the `dbs` CLI
+
+No prebuilt binaries are published yet; build from source (needs a Rust toolchain):
+
+```bash
+cargo install --git https://github.com/baileyrd/rusty_dbs dbs-cli   # installs `dbs`
+dbs capture <source-name>   # e.g. log in on your own computer, then Import the file in the web UI
+```
+
 ## Quickstart: Raindrop, Reddit, YouTube
 
 ```bash

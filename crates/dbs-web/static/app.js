@@ -1559,6 +1559,9 @@ const SESSION_HELP = {
     "Click Import and choose that .zip. It is stored owner-only on the server.",
   ],
 };
+// No prebuilt binaries are published yet, so the link goes to the install docs.
+const CLI_DOCS = "https://github.com/baileyrd/rusty_dbs#install-the-dbs-cli";
+const cliLink = () => el("a", { href: CLI_DOCS, target: "_blank", rel: "noopener noreferrer", textContent: "Get the dbs CLI" });
 const SESSION_BADGE = {
   ok: ["success", "valid"], unset: ["failed", "not set"], missing: ["failed", "file missing"],
   invalid: ["failed", "invalid"], expired: ["failed", "expired"],
@@ -1570,7 +1573,8 @@ function sessionCard(s) {
     ...(SESSION_HELP[s.session.kind] || [])
       // The Sign in here hints only make sense when the button is shown.
       .filter((t) => s.capture_source || !t.startsWith("Easiest:"))
-      .map((t) => el("li", { textContent: t })));
+      .map((t) => el("li", { textContent: t },
+        ...(t.includes("dbs capture") ? [" (", cliLink(), ")"] : []))));
   const row = el("div", { className: "row wrap", style: "gap:0.5rem;" },
     el("strong", { className: "mono", textContent: s.name }), badge(cls, label));
   if (s.capture_source) {
@@ -1835,7 +1839,7 @@ function renderCaptureArea(c) {
     wrap.append(btn);
     wrap.append(importControl(`/api/connectors/${encodeURIComponent(c.type)}/import`));
     wrap.append(el("div", { className: "hint",
-      textContent: "Prefer your own browser? Run `dbs capture " + c.type + "` on your desktop, then Import the file it produces." }));
+      textContent: "Prefer your own browser? Run `dbs capture " + c.type + "` on your desktop, then Import the file it produces. " }, cliLink()));
   } else {
     wrap.append(el("div", { className: "tag st-partial",
       textContent: "Login capture is off. Restart the server with  dbs serve --allow-setup" }));
