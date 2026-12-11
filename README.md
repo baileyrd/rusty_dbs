@@ -13,6 +13,20 @@ web UI, exports, plugin/config machinery from [`docs/adr/`](./docs/adr/)).
 Recent changes: [`RELEASE_NOTES.md`](./RELEASE_NOTES.md); older history is in
 `git log`.
 
+## Install the `dbs` CLI
+
+No prebuilt binaries are published yet; build from source (needs a Rust toolchain).
+`dbs capture` also needs the connector for the site, which `dbs` finds on `PATH`:
+
+```bash
+cargo install --git https://github.com/baileyrd/rusty_dbs dbs-cli dbs-connector-reddit   # dbs + the Reddit connector
+dbs init                    # writes dbs.toml with the sources enabled
+dbs capture <source-name>   # log in on your own computer, then Import the file in the web UI
+```
+
+Swap `dbs-connector-reddit` for the connector you need (`dbs-connector-<type>`),
+and enable that source in `dbs.toml` before capturing.
+
 ## Quickstart: Raindrop, Reddit, YouTube
 
 ```bash
