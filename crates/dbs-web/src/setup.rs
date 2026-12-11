@@ -239,13 +239,12 @@ pub fn run_commands(
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = dbs_core::redact::redact(&stderr);
-            let reason = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty());
-            return Err(match reason {
-                Some(reason) => format!("`{label}` failed (exit {code}): {reason}"),
-                None => format!("`{label}` failed (exit {code})"),
-            });
+            // Never put tool output in the error: only detect a missing pip and
+            // add the fixed diagnostic. The job log still streams the lines.
+            let missing_pip =
+                String::from_utf8_lossy(&output.stderr).contains("No module named pip");
+            let hint = if missing_pip { MISSING_PIP_HINT } else { "" };
+            return Err(format!("`{label}` failed (exit {code}){hint}"));
         }
         emit(format!("[ok] {label}"));
     }
@@ -257,24 +256,19 @@ pub fn run_commands(
 /// job body: runs `commands` via [`run_commands`], emitting each line
 /// as `{"line": ...}` on `job`.
 pub fn run_install_job(job: &Arc<Job>, commands: &[(String, Vec<String>)]) -> Result<(), String> {
-    run_commands(commands, |line| job.emit(json!({ "line": line }))).map_err(explain_pip_failure)
+    run_commands(commands, |line| job.emit(json!({ "line": line })))
 }
 
-/// Adds what to do about a Python that has no `pip` (common on Debian
-/// and Ubuntu hosts) to a failed install's error; other errors pass through.
-fn explain_pip_failure(err: String) -> String {
-    if !err.contains("No module named pip") {
-        return err;
-    }
-    format!(
-        "{err}\n\nThis server's Python has no pip. Make a Python that has Playwright and put it \
-         first on the PATH that dbs runs with (connector backups use `python3` from PATH too): \
-         python3 -m venv /opt/dbs-venv && /opt/dbs-venv/bin/pip install playwright && \
-         /opt/dbs-venv/bin/playwright install --with-deps chromium, then start dbs with \
-         PATH=/opt/dbs-venv/bin:$PATH (or set {CAPTURE_PYTHON_ENV} for sign-in alone). If venv is \
-         missing too, install python3-venv first."
-    )
-}
+/// Appended to a failed install's error when the Python has no `pip`
+/// (common on Debian and Ubuntu hosts).
+const MISSING_PIP_HINT: &str = concat!(
+    "\n\nThis server's Python has no pip. Make a Python that has Playwright and put it first ",
+    "on the PATH that dbs runs with (connector backups use `python3` from PATH too): ",
+    "python3 -m venv /opt/dbs-venv && /opt/dbs-venv/bin/pip install playwright && ",
+    "/opt/dbs-venv/bin/playwright install --with-deps chromium, then start dbs with ",
+    "PATH=/opt/dbs-venv/bin:$PATH (or set DBS_CAPTURE_PYTHON for sign-in alone). If venv is ",
+    "missing too, install python3-venv first."
+);
 
 /// The login-capture script: opens a visible browser at the login page
 /// and saves the session when the person closes the window. See its
@@ -340,7 +334,7 @@ pub(crate) fn capture_login_with(
     let python = python.as_str();
     if !playwright_importable(python) {
         emit("Playwright isn't installed; installing it first.".to_string());
-        run_commands(&[pip_install_playwright(python)], emit).map_err(explain_pip_failure)?;
+        run_commands(&[pip_install_playwright(python)], emit)?;
     }
 
     // A browser profile is written in a staged sibling and swapped in only
@@ -1484,11 +1478,48 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_missing_pip_gets_a_how_to_fix_it_hint() {
-        let hinted = explain_pip_failure("`x` failed: No module named pip".to_string());
-        assert!(hinted.contains("python3 -m venv") && hinted.contains(CAPTURE_PYTHON_ENV));
-        assert_eq!(explain_pip_failure("boom".to_string()), "boom");
+    fn a_failed_step_never_echoes_its_stderr_into_the_error() {
+        let dir = temp_dir("run-stderr");
+        let noisy = write_script(
+            &dir,
+            "noisy.sh",
+            "echo 'token=hunter2-not-a-known-format' >&2\nexit 2",
+        );
+        let err = run_commands(
+            &[("noisy".into(), vec![noisy.to_string_lossy().into_owned()])],
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("exit 2") && !err.contains("hunter2"), "{err}");
+        assert!(!err.contains("no pip"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_pip_adds_only_the_fixed_how_to_fix_it_hint() {
+        let dir = temp_dir("run-nopip");
+        let nopip = write_script(
+            &dir,
+            "nopip.sh",
+            "echo '/usr/bin/python3: No module named pip' >&2\nexit 1",
+        );
+        let err = run_commands(
+            &[("pip".into(), vec![nopip.to_string_lossy().into_owned()])],
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("python3 -m venv") && err.contains(CAPTURE_PYTHON_ENV),
+            "{err}"
+        );
+        assert!(
+            !err.contains("/usr/bin/python3"),
+            "stderr text is not echoed: {err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
