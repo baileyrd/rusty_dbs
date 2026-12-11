@@ -12,6 +12,7 @@
 //! held in memory and dropped when the capture ends.
 
 use std::io::Write;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -28,6 +29,10 @@ const MAX_TEXT_CHARS: usize = 512;
 const MAX_KEY_CHARS: usize = 32;
 /// Most commands one request may carry (a burst of typing or scrolling).
 pub(crate) const MAX_BATCH: usize = 64;
+/// Batches that may wait for the browser to read them. The script only
+/// starts reading stdin once the page has loaded, so input sent earlier
+/// queues here (bounded) rather than blocking a request on a full pipe.
+const MAX_PENDING_BATCHES: usize = 32;
 
 /// One user action forwarded to the capture browser. Unknown fields or
 /// shapes fail to deserialize, so nothing else reaches the script.
@@ -87,7 +92,8 @@ impl Input {
 
 #[derive(Default)]
 struct Inner {
-    stdin: Option<Box<dyn Write + Send>>,
+    /// Feeds the writer thread that owns the browser's stdin.
+    input: Option<SyncSender<String>>,
     seq: u64,
     jpeg_b64: Option<String>,
 }
@@ -98,7 +104,9 @@ pub(crate) enum SendError {
     /// No capture browser is running.
     Inactive,
     Invalid(&'static str),
-    /// The browser exited while the command was being written.
+    /// The browser has not read earlier input yet (it is still starting).
+    Busy,
+    /// The browser exited, or its input pipe closed.
     Gone,
 }
 
@@ -160,8 +168,24 @@ impl RemoteView {
 
     /// Starts a view over `stdin`, dropping any earlier frame.
     pub(crate) fn attach(&self, stdin: impl Write + Send + 'static) {
+        let (tx, rx) = mpsc::sync_channel::<String>(MAX_PENDING_BATCHES);
+        // A dedicated thread does the blocking pipe writes. It ends when the
+        // view detaches (the sender drops) or the pipe breaks (the receiver
+        // drops, which `send_all` reports as `Gone`).
+        let mut stdin = stdin;
+        std::thread::spawn(move || {
+            for lines in rx {
+                if stdin
+                    .write_all(lines.as_bytes())
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut inner = self.lock();
-        inner.stdin = Some(Box::new(stdin));
+        inner.input = Some(tx);
         inner.jpeg_b64 = None;
         drop(inner);
         self.changed.send_replace(());
@@ -170,14 +194,14 @@ impl RemoteView {
     /// Ends the view and drops the last frame.
     pub(crate) fn detach(&self) {
         let mut inner = self.lock();
-        inner.stdin = None;
+        inner.input = None;
         inner.jpeg_b64 = None;
         drop(inner);
         self.changed.send_replace(());
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.lock().stdin.is_some()
+        self.lock().input.is_some()
     }
 
     /// Stores a base64 JPEG as the newest frame.
@@ -202,8 +226,8 @@ impl RemoteView {
     /// Validates every command, then writes them in order in one go: a
     /// bad command rejects the whole batch before anything is sent.
     ///
-    /// The write is a few short lines to a pipe the script drains every
-    /// few ms, so it does not block in practice.
+    /// Queues the lines for the writer thread, so this never blocks on the
+    /// pipe; a browser that is not reading yet yields `Busy`, not a stall.
     pub(crate) fn send_all(&self, inputs: &[Input]) -> Result<(), SendError> {
         if inputs.len() > MAX_BATCH {
             return Err(SendError::Invalid("too many commands"));
@@ -216,12 +240,12 @@ impl RemoteView {
             );
             lines.push('\n');
         }
-        let mut inner = self.lock();
-        let stdin = inner.stdin.as_mut().ok_or(SendError::Inactive)?;
-        stdin
-            .write_all(lines.as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(|_| SendError::Gone)
+        let inner = self.lock();
+        let tx = inner.input.as_ref().ok_or(SendError::Inactive)?;
+        tx.try_send(lines).map_err(|e| match e {
+            TrySendError::Full(_) => SendError::Busy,
+            TrySendError::Disconnected(_) => SendError::Gone,
+        })
     }
 }
 
@@ -338,6 +362,44 @@ mod tests {
             Err(SendError::Invalid("too many commands"))
         );
         assert_eq!(view.send_all(&[ok]), Err(SendError::Inactive));
+    }
+
+    /// A writer that blocks until `release` is dropped, then fails.
+    struct Stalled(mpsc::Receiver<()>);
+    impl Write for Stalled {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_browser_that_is_not_reading_yields_busy_then_gone_never_a_stall() {
+        let view = RemoteView::default();
+        let (release, gate) = mpsc::channel();
+        view.attach(Stalled(gate));
+        let cmd = [Input::Text { text: "x".into() }];
+        // The writer takes one batch and blocks; the queue holds the rest.
+        let mut result = Ok(());
+        for _ in 0..(MAX_PENDING_BATCHES + 8) {
+            result = view.send_all(&cmd);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert_eq!(result, Err(SendError::Busy));
+        // Once the pipe breaks, sends report Gone.
+        drop(release);
+        for _ in 0..200 {
+            if view.send_all(&cmd) == Err(SendError::Gone) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never reported Gone");
     }
 
     #[test]

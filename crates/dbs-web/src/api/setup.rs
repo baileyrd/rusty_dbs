@@ -183,6 +183,10 @@ pub(super) async fn capture_input(
             ApiError(StatusCode::CONFLICT, "no capture browser is running".into())
         }
         SendError::Invalid(why) => ApiError(StatusCode::BAD_REQUEST, why.into()),
+        SendError::Busy => ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "the capture browser is still starting".into(),
+        ),
         SendError::Gone => ApiError(StatusCode::GONE, "the capture browser has exited".into()),
     })?;
     Ok(StatusCode::NO_CONTENT)
