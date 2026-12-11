@@ -299,6 +299,27 @@ async fn capture_view_reports_inactive_and_input_needs_a_running_browser() {
 }
 
 #[tokio::test]
+async fn capture_input_takes_a_batch_and_long_poll_ends_at_once_when_inactive() {
+    let router = router(None, test_opts());
+    let post = |body| post_json(router.clone(), "/api/capture/input", body);
+    // A well-formed batch reaches the "no browser" check; one bad command
+    // rejects the lot before that.
+    let ok = serde_json::json!([{"t": "text", "text": "a"}, {"t": "key", "key": "Enter"}]);
+    assert_eq!(post(ok).await.0, StatusCode::CONFLICT);
+    let bad = serde_json::json!([{"t": "text", "text": "a"}, {"t": "down", "x": 9999, "y": 1}]);
+    assert_eq!(post(bad).await.0, StatusCode::BAD_REQUEST);
+    let many = serde_json::Value::Array(vec![serde_json::json!({"t": "done"}); 65]);
+    assert_eq!(post(many).await.0, StatusCode::BAD_REQUEST);
+
+    // With no browser running, `wait` must not hold the request open.
+    let t = std::time::Instant::now();
+    let (status, body) = get_json(router, "/api/capture/view?since=0&wait=20").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], false);
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
 async fn capture_view_and_input_are_refused_with_no_setup() {
     let mut opts = test_opts();
     opts.allow_setup = false;

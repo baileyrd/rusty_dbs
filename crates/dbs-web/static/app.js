@@ -1280,47 +1280,67 @@ async function sourceCapture(name, label, btn) {
 // The server runs the login browser headless and streams JPEG frames; clicks,
 // keys, scroll and paste go back as small JSON commands (sent in order).
 
-let captureView = null; // { timer, since, queue }
+let captureView = null; // { since, pending, sending, seen }
 
+// Commands queue while a request is in flight and go out together in the
+// next one, so a burst of typing or scrolling costs one round trip.
 function sendCapture(cmd) {
-  if (!captureView) return;
-  captureView.queue = captureView.queue
-    .then(() => api("/api/capture/input", { method: "POST", body: JSON.stringify(cmd) }))
-    .catch(() => {});
-  return captureView.queue;
+  const view = captureView;
+  if (!view) return;
+  view.pending.push(cmd);
+  if (!view.sending) flushCapture(view);
+}
+
+async function flushCapture(view) {
+  view.sending = true;
+  while (view.pending.length && captureView === view) {
+    const batch = view.pending.splice(0, 64);
+    try { await api("/api/capture/input", { method: "POST", body: JSON.stringify(batch) }); } catch (_) { /* dropped input is retried by the person */ }
+  }
+  view.sending = false;
 }
 
 function closeCaptureView() {
   if (!captureView) return;
-  clearInterval(captureView.timer);
   captureView = null;
   $("#capture-view").classList.add("hidden");
   $("#capture-frame").removeAttribute("src");
 }
 
-function openCaptureView() {
-  closeCaptureView();
-  captureView = { since: 0, queue: Promise.resolve(), timer: null, seen: false };
-  $("#capture-view").classList.remove("hidden");
-  captureView.timer = setInterval(async () => {
-    const view = captureView;
-    if (!view) return;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Long-polls for frames: the server answers as soon as a new one exists, so
+// there is no fixed polling delay (and no polling at all while the page is
+// idle). While no browser runs yet, it backs off to a short sleep.
+async function pollCaptureView(view) {
+  while (captureView === view) {
+    let pause = 0;
     try {
-      const r = await api(`/api/capture/view?since=${view.since}`);
+      const r = await api(`/api/capture/view?since=${view.since}&wait=20`);
       if (captureView !== view) return;
       view.seen = view.seen || r.active;
-      if (view.seen && !r.active) {
+      if (!r.active) {
+        pause = 250;
         // The view also goes inactive while Chromium installs and retries,
         // so only a finished job closes the panel (a reload has no stream).
-        const job = await api("/api/backup/current").catch(() => null);
-        if (captureView === view && (!job || job.status !== "running")) closeCaptureView();
-        return;
+        if (view.seen) {
+          const job = await api("/api/backup/current").catch(() => null);
+          if (captureView === view && (!job || job.status !== "running")) return closeCaptureView();
+        }
+      } else if (r.jpeg) {
+        view.since = r.seq;
+        $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;
       }
-      if (!r.jpeg) return;
-      view.since = r.seq;
-      $("#capture-frame").src = "data:image/jpeg;base64," + r.jpeg;
-    } catch (_) { /* transient; the next poll retries */ }
-  }, 250);
+    } catch (_) { pause = 1000; /* transient; retry */ }
+    if (pause) await sleep(pause);
+  }
+}
+
+function openCaptureView() {
+  closeCaptureView();
+  const view = (captureView = { since: 0, pending: [], sending: false, seen: false });
+  $("#capture-view").classList.remove("hidden");
+  pollCaptureView(view);
 }
 
 (function wireCaptureView() {
@@ -2354,7 +2374,13 @@ $("#progress-hide").addEventListener("click", () => {
 async function resumeIfRunning() {
   try {
     const cur = await api("/api/backup/current");
-    if (cur && cur.status === "running") openProgress(cur);
+    if (!cur || cur.status !== "running") return;
+    // Install and login-capture jobs share the registry but have no
+    // source/stats: reattach them to the setup log, not the backup panel.
+    const kind = cur.spec && cur.spec.kind;
+    if (kind === "capture") streamSetup(cur.id, `${cur.spec.target}: login capture`);
+    else if (kind) streamSetup(cur.id, `Installing ${cur.spec.type || ""}…`);
+    else openProgress(cur);
   } catch (_) {}
 }
 

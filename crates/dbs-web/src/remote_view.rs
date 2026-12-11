@@ -14,8 +14,10 @@
 use std::io::Write;
 use std::process::ChildStdin;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 /// What the capture script prints before a base64 JPEG frame.
 pub(crate) const FRAME_PREFIX: &str = "\u{1}F ";
@@ -25,6 +27,8 @@ pub(crate) const FRAME_PREFIX: &str = "\u{1}F ";
 const MAX_COORD: u16 = 4096;
 const MAX_TEXT_CHARS: usize = 512;
 const MAX_KEY_CHARS: usize = 32;
+/// Most commands one request may carry (a burst of typing or scrolling).
+pub(crate) const MAX_BATCH: usize = 64;
 
 /// One user action forwarded to the capture browser. Unknown fields or
 /// shapes fail to deserialize, so nothing else reaches the script.
@@ -106,12 +110,53 @@ pub(crate) struct Frame {
     pub(crate) jpeg_b64: String,
 }
 
+/// What [`RemoteView::wait_frame`] saw.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct View {
+    pub(crate) active: bool,
+    pub(crate) frame: Option<Frame>,
+}
+
+/// The newest frame plus the pipe back to the browser. `changed` pings
+/// waiting viewers on every frame and on attach/detach, so a request can
+/// sleep until there is something to show instead of being polled.
 #[derive(Default)]
-pub(crate) struct RemoteView(Mutex<Inner>);
+pub(crate) struct RemoteView {
+    inner: Mutex<Inner>,
+    changed: watch::Sender<()>,
+}
 
 impl RemoteView {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The current state, waiting up to `wait` for a frame newer than
+    /// `since` when a browser is running and has none yet. Returns at
+    /// once when no browser is running.
+    pub(crate) async fn wait_frame(&self, since: u64, wait: Duration) -> View {
+        let mut rx = self.changed.subscribe();
+        let look = || View {
+            active: self.is_active(),
+            frame: self.frame_after(since),
+        };
+        let first = look();
+        if wait.is_zero() || !first.active || first.frame.is_some() {
+            return first;
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if tokio::time::timeout_at(deadline, rx.changed())
+                .await
+                .is_err()
+            {
+                return look();
+            }
+            let now = look();
+            if !now.active || now.frame.is_some() {
+                return now;
+            }
+        }
     }
 
     /// Starts a view over `stdin`, dropping any earlier frame.
@@ -119,6 +164,8 @@ impl RemoteView {
         let mut inner = self.lock();
         inner.stdin = Some(stdin);
         inner.jpeg_b64 = None;
+        drop(inner);
+        self.changed.send_replace(());
     }
 
     /// Ends the view and drops the last frame.
@@ -126,6 +173,8 @@ impl RemoteView {
         let mut inner = self.lock();
         inner.stdin = None;
         inner.jpeg_b64 = None;
+        drop(inner);
+        self.changed.send_replace(());
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -137,6 +186,8 @@ impl RemoteView {
         let mut inner = self.lock();
         inner.seq += 1;
         inner.jpeg_b64 = Some(jpeg_b64.to_string());
+        drop(inner);
+        self.changed.send_replace(());
     }
 
     /// The newest frame if it is newer than `since`.
@@ -150,18 +201,31 @@ impl RemoteView {
     }
 
     /// Validates `input` and writes it to the capture browser.
-    ///
-    /// The write is a short line to a pipe the script drains every 40 ms,
-    /// so it does not block in practice.
     pub(crate) fn send(&self, input: &Input) -> Result<(), SendError> {
-        input.validate().map_err(SendError::Invalid)?;
-        let mut line =
-            serde_json::to_string(input).map_err(|_| SendError::Invalid("unencodable"))?;
-        line.push('\n');
+        self.send_all(std::slice::from_ref(input))
+    }
+
+    /// Validates every command, then writes them in order in one go: a
+    /// bad command rejects the whole batch before anything is sent.
+    ///
+    /// The write is a few short lines to a pipe the script drains every
+    /// few ms, so it does not block in practice.
+    pub(crate) fn send_all(&self, inputs: &[Input]) -> Result<(), SendError> {
+        if inputs.len() > MAX_BATCH {
+            return Err(SendError::Invalid("too many commands"));
+        }
+        let mut lines = String::new();
+        for input in inputs {
+            input.validate().map_err(SendError::Invalid)?;
+            lines.push_str(
+                &serde_json::to_string(input).map_err(|_| SendError::Invalid("unencodable"))?,
+            );
+            lines.push('\n');
+        }
         let mut inner = self.lock();
         let stdin = inner.stdin.as_mut().ok_or(SendError::Inactive)?;
         stdin
-            .write_all(line.as_bytes())
+            .write_all(lines.as_bytes())
             .and_then(|()| stdin.flush())
             .map_err(|_| SendError::Gone)
     }
@@ -228,6 +292,65 @@ mod tests {
         assert_eq!(view.frame_after(1), None);
         view.set_frame("BBB");
         assert_eq!(view.frame_after(1).map(|f| f.jpeg_b64), Some("BBB".into()));
+    }
+
+    #[tokio::test]
+    async fn wait_frame_returns_at_once_without_a_browser() {
+        let view = RemoteView::default();
+        let t = std::time::Instant::now();
+        let seen = view.wait_frame(0, Duration::from_secs(5)).await;
+        assert!(!seen.active && seen.frame.is_none());
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn wait_frame_wakes_on_a_new_frame_and_times_out_without_one() {
+        let view = std::sync::Arc::new(RemoteView::default());
+        // Active, but no frame within the wait: comes back empty.
+        let child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { return }; // no `cat` here
+        view.attach(child.stdin.take().unwrap());
+        let idle = view.wait_frame(0, Duration::from_millis(50)).await;
+        assert!(idle.active && idle.frame.is_none());
+        // A frame arriving mid-wait ends it early.
+        let setter = view.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            setter.set_frame("AAA");
+        });
+        let t = std::time::Instant::now();
+        let seen = view.wait_frame(0, Duration::from_secs(5)).await;
+        assert_eq!(seen.frame.map(|f| f.jpeg_b64), Some("AAA".into()));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // Detaching ends a wait with `active: false`.
+        let closer = view.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            closer.detach();
+        });
+        let gone = view.wait_frame(1, Duration::from_secs(5)).await;
+        assert!(!gone.active);
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    #[test]
+    fn a_batch_is_validated_whole_and_bounded() {
+        let view = RemoteView::default();
+        let ok = Input::Text { text: "a".into() };
+        let bad = Input::Down { x: 9999, y: 0 };
+        assert_eq!(
+            view.send_all(&[ok.clone(), bad]),
+            Err(SendError::Invalid("coordinates out of range"))
+        );
+        assert_eq!(
+            view.send_all(&vec![ok.clone(); MAX_BATCH + 1]),
+            Err(SendError::Invalid("too many commands"))
+        );
+        assert_eq!(view.send_all(&[ok]), Err(SendError::Inactive));
     }
 
     #[test]

@@ -28,6 +28,13 @@ yet, so everything so far is under Unreleased.
   cookie contents or paths.
 
 ### Changed
+- **Faster in-app sign-in.** Frames now arrive by long poll (`GET
+  /api/capture/view?since=N&wait=S`) instead of a fixed 250 ms poll (about 4
+  fps, plus up to 250 ms of delay on every change); input is batched
+  (`POST /api/capture/input` also takes an array, max 64) so typing costs one
+  round trip, not one per key; the capture loop runs every 20 ms, not 40
+  (measured against real Chromium: ~23 fps ceiling to ~55 fps, up to 20 ms
+  less input delay).
 - A failed install step's error reports the step and exit status only (never
   the tool's output); a Python with no pip (Debian/Ubuntu) adds a fixed hint
   with steps for a venv on `PATH`. Session cards show "Sign in here" and its
@@ -169,6 +176,8 @@ yet, so everything so far is under Unreleased.
   defaults instead of requiring hand-written JSON in the Advanced textarea.
 
 ### Fixed
+- Reloading the page during a login capture or install no longer shows a
+  "Backing up undefined … undefined" toast; the job reattaches to the setup log.
 - **Duplicates keep their annotations** (`dbs-pipeline`, #1684): an item
   that settles as a duplicate of another note (same URL, same content, a
   near copy, a Raindrop video bookmark Liked wrote first) no longer drops
