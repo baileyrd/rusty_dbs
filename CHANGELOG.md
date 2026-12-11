@@ -28,9 +28,10 @@ yet, so everything so far is under Unreleased.
   cookie contents or paths.
 
 ### Changed
-- A failed `pip install playwright` now reports pip's last line, and a Python
-  with no pip (Debian/Ubuntu) gets steps for a venv on `PATH`. Session cards
-  show the "Sign in here" hint only when the button is available.
+- A failed install step's error reports the step and exit status only (never
+  the tool's output); a Python with no pip (Debian/Ubuntu) adds a fixed hint
+  with steps for a venv on `PATH`. Session cards show "Sign in here" and its
+  hint from one server-side condition (`capture_source` from `/api/secrets`).
 
 ### Security
 - **`dbs serve` auth hardening.** `?token=` is no longer accepted in any
